@@ -82,3 +82,9 @@ def test_detached_head_and_single_commit(repo):
         and "NO EVIDENCE FILE" in out.stdout
         and "fatal" not in out.stderr
     )
+
+
+def test_untracked_path_with_space_is_shown(repo):
+    (repo / "my file.py").write_text("x = 1\n")
+    out = run(repo)
+    assert out.returncode == 0 and "+++ b/my file.py" in out.stdout

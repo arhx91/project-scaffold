@@ -55,6 +55,7 @@ def project(request, tmp_path_factory):
             "HEAD",
             "--src",
             str(REPO),
+            "--allow-local-src",  # the client row renders the unreleased checkout on purpose
         ],
         cwd=base,
     )
@@ -143,3 +144,8 @@ def test_dependencies_present(project):
         "deptry",
     ]:
         assert f'name = "{dep}"' in lock, dep
+
+
+def test_make_hooks_installs_pre_commit(project):
+    sh(["make", "hooks"], cwd=project)
+    assert "pre-commit" in (project / ".git/hooks/pre-commit").read_text()

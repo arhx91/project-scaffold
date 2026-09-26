@@ -7,10 +7,13 @@ AUDIT_TARGETS := core-audit
 {% for p in packs %}
 {% include pathjoin('template', 'packs', p, 'make.mk.jinja') %}
 {% endfor %}
-.PHONY: help lint typecheck test guard audit ci core-audit
+.PHONY: help hooks lint typecheck test guard audit ci core-audit
 
 help: ## List targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "%-18s %s\n", $$1, $$2}' | sort
+
+hooks: ## Install the git pre-commit hooks (run once after cloning)
+	uvx pre-commit@{{ pre_commit_version }} install
 
 lint: $(LINT_TARGETS) ## Lint all packs
 

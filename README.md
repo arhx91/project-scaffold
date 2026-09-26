@@ -50,10 +50,11 @@ The skill interviews you one question at a time, writes the answers to a temp JS
 
 To render a specific tag or an unreleased checkout (e.g. a release candidate), the skill adds `--ref <tag-or-HEAD> --src <path>` to `scaffold.py new`.
 
-After rendering, the skill writes only project-owned files (`docs/rules.project.md`, `.claude/rubric.project.md`), runs `make ci` if you said yes, and hands you a suggested first commit message. It never commits.
+After rendering, the skill writes only project-owned files (`docs/rules.project.md`, `.claude/rubric.project.md`), installs the git pre-commit hooks with `make hooks`, runs `make ci` if you said yes, and hands you a suggested first commit message. It never commits.
 
 ### What you get
 
+- Run `make hooks` once after cloning: it installs the git pre-commit hooks (gitleaks plus each pack's hooks); they do not run on commit until you do.
 - `make help` lists every target that carries a `## comment`; `make ci` (lint typecheck test guard audit) is the definition of done.
 - `/review` (agent layer on): before asking for review, write `.review/evidence.md` with one block per new or changed test (`### test: <id>`, `broken: <what you broke>`, `red: <red output>`). The guard checks its schema whenever the file exists.
 - The ty canary in `tests/canary/typegate.py`: each line is deliberately ill-typed with a `# ty: ignore[...]`. Make a line well-typed and keep the comment → red via `unused-ignore-comment`; drop the comment → red via the type error.
@@ -78,7 +79,7 @@ After rendering, the skill writes only project-owned files (`docs/rules.project.
 
 Keep the newer version (here the Dependabot side, v7.1.0) and delete the markers. For anything that is not a version pin, the skill shows both sides and asks.
 
-**Abandoning an update:** `git reset; git checkout .; git clean -d -i`. `git merge --abort` does not apply, because copier does not leave a merge in progress.
+**Abandoning an update:** `git reset; git checkout .`, then run `git clean -d -n` to preview the untracked files, show the list to the user, and let the user run `git clean -d -f` (or `-i`) themselves. `git merge --abort` does not apply, because copier does not leave a merge in progress.
 
 ## Ownership and extension points
 
@@ -129,6 +130,7 @@ Repo-level targets: `make lint`, `make test`, `make audit` (secret scan of this 
 - **Dependabot vs `pins.yml` SHA conflicts on update.** Dependabot and the template both bump the SHA-pinned lines in `ci.yml` and `.pre-commit-config.yaml`; when both moved to different SHAs you get a conflict on that line every time. Take the newer.
 - **A project rendered from a dirty template tree cannot be updated.** Its `_commit` names a state that exists in no commit, so `copier update` has no base to diff from. Render only from a release tag or a clean commit.
 - **copier update refuses a dirty tree.** Commit or stash first.
+- **`scaffold.py new` exits 2: "client projects must be rendered from the published template".** A client render with a local `--src` would record your local path in the client's `.copier-answers.yml`; render client projects from `gh:arhx91/project-scaffold` (a release tag).
 - **Private repo: `gh:` render fails to clone.** `gh:arhx91/project-scaffold` resolves to `https://github.com/...`, so the machine needs HTTPS git credentials (e.g. `gh auth setup-git`).
 - **`make audit` red locally but green in CI.** The secret scan covers the working tree, including git-ignored top-level files such as `.env` (third-party site-packages are allowlisted by gitleaks' default config). A real token in a local `.env` turns it red, by design.
 - **First `make audit` is slow or fails offline.** pre-commit fetches the hook repos and bootstraps Go (about 25 s) on the first run, which needs network.

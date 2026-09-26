@@ -176,3 +176,37 @@ def test_cli_exit_codes(proj):
         check=False,
     )
     assert bad.returncode == 1 and "GUARD:" in bad.stdout
+
+
+def test_untracked_file_is_scanned(proj):
+    f = proj / "scripts/untracked_extra.py"
+    f.write_text(f"x = 1  {_noqa()}\n")  # deliberately never `git add`ed
+    assert any("untracked_extra.py" in e for e in load(proj).check_suppressions(proj))
+
+
+def test_gitignored_untracked_file_is_not_scanned(
+    proj,
+):  # sibling: .gitignore still honoured
+    (proj / ".gitignore").write_text("ignored_extra.py\n")
+    (proj / "ignored_extra.py").write_text(f"x = 1  {_noqa()}\n")
+    assert not any("ignored_extra.py" in e for e in load(proj).check_suppressions(proj))
+
+
+def test_directory_entry_is_skipped(proj):
+    # a submodule gitlink is listed by git ls-files but is a directory on disk
+    sub = proj / "vendored"
+    sub.mkdir()
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+            cwd=sub,
+            check=True,
+        )
+    subprocess.run(
+        ["git", "add", "vendored"], cwd=proj, check=True, capture_output=True
+    )
+    listed = subprocess.run(
+        ["git", "ls-files"], cwd=proj, capture_output=True, text=True, check=True
+    ).stdout
+    assert "vendored" in listed.splitlines()  # precondition: git lists the directory
+    assert load(proj).check_suppressions(proj) == []

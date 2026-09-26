@@ -232,14 +232,67 @@ def test_matrix_render(tmp_path, answers):
         assert not adr.exists(), (
             "egress ADR only for client + logfire"
         )  # absence sibling
+    scaffold_doc = (p / "docs/scaffold.md").read_text()
+    assert str(REPO) not in scaffold_doc, (
+        "local template path leaked into docs/scaffold.md"
+    )
+    assert "a local checkout of project-scaffold" in scaffold_doc  # presence sibling
+    assert "`.copier-answers.yml`" in scaffold_doc
+    if answers["agent_layer"]:
+        assert "/scaffold:update-project" in scaffold_doc
+    else:
+        assert "/scaffold:" not in scaffold_doc  # tool-neutral repo: no plugin commands
+        assert "uvx copier@" in scaffold_doc
     if answers["audience"] == "client":
         for rel in rendered_files(p):
             if rel == ".copier-answers.yml":
-                continue  # _src_path carries the public GitHub handle (spec §6, R5-I5)
+                # tests render from the local checkout by construction; scaffold.py refuses that for real
+                # client renders, so there _src_path is the public GitHub handle (spec §6, R5-I5)
+                continue
             low = (p / rel).read_text(errors="ignore").lower()
-            low = low.replace(
-                str(REPO).lower(), ""
-            )  # test renders use the local checkout as _src_path
             for a in ALLOWLIST:
                 low = low.replace(a, "")
             assert not [m for m in PERSONAL_MARKERS if m in low], rel
+
+
+def test_makefile_has_pinned_hooks_target(proj):
+    pin = yaml.safe_load((REPO / "template/pins.yml").read_text())[
+        "pre_commit_version"
+    ]["default"]
+    text = (proj / "Makefile").read_text()
+    assert re.search(r"^hooks: .*## ", text, re.MULTILINE), (
+        "hooks target missing or not in make help"
+    )
+    assert f"\tuvx pre-commit@{pin} install\n" in text
+
+
+@pytest.mark.parametrize(
+    ("src", "shown"),
+    [
+        ("gh:arhx91/project-scaffold", "`gh:arhx91/project-scaffold`"),
+        (
+            "https://github.com/arhx91/project-scaffold.git",
+            "`https://github.com/arhx91/project-scaffold.git`",
+        ),
+        (
+            "git@github.com:arhx91/project-scaffold.git",
+            "`git@github.com:arhx91/project-scaffold.git`",
+        ),
+        ("/home/someone/src/project-scaffold", "a local checkout of project-scaffold"),
+    ],
+)
+def test_scaffold_doc_src_path_only_when_remote(src, shown):
+    import jinja2
+
+    tmpl = jinja2.Template(
+        (REPO / "template/project/docs/scaffold.md.jinja").read_text()
+    )
+    out = tmpl.render(
+        _copier_answers={"_src_path": src, "_commit": "v1.0.0"},
+        packs=["python"],
+        agent_layer=True,
+        claude_commits="never",
+        copier_version="9.18.2",
+    )
+    assert shown in out
+    assert "/home/someone" not in out

@@ -231,3 +231,35 @@ def test_personal_skill_subcommand_writes_overlay(tmp_path, monkeypatch):
         "review_model"
     ]
     assert f"model: {model}" in target.read_text()
+
+
+CLIENT = {**OK, "audience": "client", "agent_layer": True, "claude_commits": "never"}
+
+
+def _run_new(tmp_path, answers: dict, src: str) -> int:
+    af = tmp_path / "answers.json"
+    af.write_text(json.dumps(answers))
+    argv = ["new", "--answers", str(af), "--dest", str(tmp_path / "d"), "--ref", "HEAD"]
+    return sc.main([*argv, "--src", src, "--dry-run"])
+
+
+def test_client_render_from_local_src_refused(tmp_path, capsys):
+    assert _run_new(tmp_path, CLIENT, str(REPO)) == 2
+    assert (
+        "client projects must be rendered from the published template"
+        in capsys.readouterr().err
+    )
+
+
+def test_personal_render_from_local_src_accepted(
+    tmp_path, capsys
+):  # sibling: only client is refused
+    assert _run_new(tmp_path, OK, str(REPO)) == 0
+    assert str(REPO) in capsys.readouterr().out
+
+
+def test_client_render_from_published_src_accepted(
+    tmp_path, capsys
+):  # sibling: remote src is fine
+    assert _run_new(tmp_path, CLIENT, "gh:arhx91/project-scaffold") == 0
+    assert "gh:arhx91/project-scaffold" in capsys.readouterr().out

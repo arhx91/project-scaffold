@@ -24,6 +24,12 @@ COPIER = (
     ]
 )
 DEFAULT_SRC = "gh:arhx91/project-scaffold"
+# same prefixes docs/scaffold.md.jinja treats as publishable; anything else is a local checkout
+REMOTE_PREFIXES = ("gh:", "https://", "git@")
+LOCAL_SRC_REFUSAL = (
+    "client projects must be rendered from the published template (gh:…), not a local checkout"
+    " — it would record your local path in .copier-answers.yml"
+)
 # answers the skill consumes itself; never passed to copier
 SKILL_ONLY = frozenset({"personal_overlay", "run_ci"})
 
@@ -174,6 +180,11 @@ def main(argv: list[str] | None = None) -> int:
     new.add_argument("--ref")
     new.add_argument("--src", default=DEFAULT_SRC)
     new.add_argument("--dry-run", action="store_true")
+    new.add_argument(
+        "--allow-local-src",
+        action="store_true",
+        help="testing only: let a client render use a local --src (records the local path)",
+    )
     ps = sub.add_parser("personal-skill")
     ps.add_argument("--dest", type=Path, required=True)
     args = ap.parse_args(argv)
@@ -188,6 +199,13 @@ def main(argv: list[str] | None = None) -> int:
     answers = json.loads(args.answers.read_text())
     if errors := validate(answers):
         print("\n".join(errors), file=sys.stderr)
+        return 2
+    if (
+        answers.get("audience") == "client"
+        and not args.src.startswith(REMOTE_PREFIXES)
+        and not args.allow_local_src
+    ):
+        print(LOCAL_SRC_REFUSAL, file=sys.stderr)
         return 2
     ref = args.ref or latest_release()
     # steps run with cwd=dest.parent: a relative local --src must be anchored to the caller's cwd

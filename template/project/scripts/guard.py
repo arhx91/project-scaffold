@@ -110,8 +110,13 @@ def check_evidence(root: Path) -> list[str]:
 
 
 def check_suppressions(root: Path) -> list[str]:
+    # tracked plus untracked-but-not-ignored: a suppression must not escape the guard until `git add`
     files = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.split("\0")
     errors = []
     for rel in filter(None, files):
@@ -119,7 +124,7 @@ def check_suppressions(root: Path) -> list[str]:
             continue
         try:
             text = (root / rel).read_text()
-        except (UnicodeDecodeError, FileNotFoundError):
+        except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError, PermissionError):
             continue
         for n, line in enumerate(text.splitlines(), 1):
             if SUPPRESSION.search(line) and not ("why:" in line and "until:" in line):
