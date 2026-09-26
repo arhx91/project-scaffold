@@ -1,5 +1,5 @@
 ---
-name: review
+name: isolated-review
 description: Independent review of the current change against its base branch, isolated from this conversation.
 context: fork
 agent: reviewer

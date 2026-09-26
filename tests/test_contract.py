@@ -71,13 +71,15 @@ def _frontmatter(text: str) -> dict:
 
 def test_review_skill_commands_are_allowed():
     """L1 static proxy (spec §6): every `!` preprocessing command is pre-approved."""
-    skill = (AGENT_DIR / "skills/review/SKILL.md").read_text()
+    skill = (AGENT_DIR / "skills/isolated-review/SKILL.md").read_text()
     fm = _frontmatter(skill)
     allowed = [a.strip() for a in str(fm["allowed-tools"]).split(",")]
     for cmd in SKILL_CMD.findall(skill.split("---", 2)[2]):
         assert f"Bash({cmd})" in allowed, f"uncovered preprocessing command: {cmd}"
     assert fm["context"] == "fork" and fm["background"] is False
     assert fm["agent"] == "reviewer"
+    # not `review`: Claude Code's bundled /review alias always wins over a project skill of that name
+    assert fm["name"] == "isolated-review"
 
 
 def test_reviewer_is_read_only():
@@ -187,3 +189,38 @@ def test_plugin_skills_copier_pin_matches_pins_yml():
     }
     for name, text in {**files, "README.md": readme}.items():
         assert set(re.findall(r"copier@[\w.]+", text)) <= {pin}, name
+
+
+def test_runner_image_pinned_everywhere():
+    """A floating runner label moves under you; the image is pinned (pins.yml runner_image) and
+    bumped by hand, since Dependabot does not bump `runs-on`."""
+    image = load_yaml_docs(REPO / "template/pins.yml")[0]["runner_image"]["default"]
+    files = [*(REPO / ".github/workflows").glob("*.yml")]
+    files += [f for f in (REPO / "template").rglob("*") if f.is_file()]
+    assert len(files) > 2
+    for f in files:
+        assert "-latest" not in f.read_text(errors="ignore"), f
+    labels = []
+    for wf in (REPO / ".github/workflows").glob("*.yml"):
+        labels += re.findall(r"runs-on:\s*(\S+)", wf.read_text())
+    assert labels and set(labels) == {image}  # presence sibling: repo jobs use the pin
+    tmpl = (REPO / "template/project/.github/workflows/ci.yml.jinja").read_text()
+    assert "runs-on: {{ runner_image }}" in tmpl
+
+
+def test_new_project_ends_by_pointing_at_a_session_in_the_project():
+    """Project skills load from the session's start directory (and parents), not the one it was
+    rendered from; without this hint /isolated-review looks missing after /scaffold:new-project."""
+    text = (SKILLS_DIR / "new-project/SKILL.md").read_text()
+    last = [ln for ln in text.splitlines() if ln.strip()][-1]
+    assert "cd <dir> && claude" in last and "/isolated-review" in last
+
+
+def test_readme_install_covers_reload_and_https_auth():
+    readme = (REPO / "README.md").read_text()
+    install = readme.split("## Install and update the plugin", 1)[1].split("\n## ", 1)[
+        0
+    ]
+    assert "/plugin install" in install  # presence sibling: the right section
+    assert "/reload-plugins" in install
+    assert "gh auth setup-git" in install

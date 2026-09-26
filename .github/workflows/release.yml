@@ -11,7 +11,7 @@ jobs:
     name: verify (make ci + make e2e)
     # releases only from main: a dispatch on any other branch would tag an unmerged commit
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions: {contents: read}
     env:
       SCAFFOLD_RELEASE_VERSION: ${{ inputs.version }}
@@ -26,7 +26,7 @@ jobs:
   release:
     name: create GitHub release
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write  # gh release create: creates the tag and the release
     steps:

@@ -6,7 +6,7 @@ template:
   - CLAUDE.md
   - .claude/settings.json
   - .claude/agents/**
-  - .claude/skills/review/**
+  - .claude/skills/isolated-review/**
   - .claude/rules/**
   - docs/constitution.md
   - docs/testing.md

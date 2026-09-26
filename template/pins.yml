@@ -14,3 +14,4 @@ setup_uv_version: {type: str, default: "v10.2.0", when: false}
 setup_uv_sha: {type: str, default: "c18668ad3cf93ea998bef934396af7bb5c839dc7", when: false}
 structlog_min: {type: str, default: "25.1", when: false}
 pydantic_settings_min: {type: str, default: "2.10", when: false}
+runner_image: {type: str, default: "ubuntu-24.04", when: false}

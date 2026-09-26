@@ -1,4 +1,8 @@
 line-length = 120
+# scripts/ are PEP 723 scripts run via `uv run --script` under their own requires-python (>=3.11),
+# not the project's python; without this, a project on 3.14+ makes ruff rewrite them into syntax
+# 3.11-3.13 reject (e.g. PEP 758 unparenthesised `except A, B:`).
+per-file-target-version = { "scripts/**" = "py311" }
 
 [lint]
 select = ["E", "F", "W", "I", "B", "UP", "T20", "BLE", "TRY400", "G004", "LOG015", "PGH003", "PGH004", "TID251"]
