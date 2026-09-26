@@ -45,3 +45,20 @@ def test_make_patterns_cover_inline_args_and_fenced_lines():
         "Run `make test ARGS=x`.\n```sh\n$ make lint\nmake ci\n```\nnot make-believe\n"
     )
     assert sorted(make_targets(text)) == ["ci", "lint", "test"]
+
+
+def test_docs_name_the_isolated_review_skill(tmp_path):
+    # Claude Code's bundled /review alias shadows a project skill named `review`; an old name
+    # may appear only on a line that explains the rename (i.e. also names the new one)
+    p = render(tmp_path / "p")
+    texts = {
+        "CLAUDE.md": (p / "CLAUDE.md").read_text(),
+        "README.md": (REPO / "README.md").read_text(),
+        "update-project": (REPO / "skills/update-project/SKILL.md").read_text(),
+    }
+    old = ("`/review`", "skills/review/", "skills/review-personal/")
+    for name, text in texts.items():
+        assert "isolated-review" in text, name  # presence sibling
+        for line in text.splitlines():
+            if any(o in line for o in old):
+                assert "isolated-review" in line, f"{name}: {line}"

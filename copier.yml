@@ -16,6 +16,18 @@ _tasks:
     when: "{{ _copier_operation == 'copy' and 'python' in packs }}"
   - command: uv add --dev "ty=={{ ty_version }}" "ruff=={{ ruff_version }}" pytest pytest-randomly deptry
     when: "{{ _copier_operation == 'copy' and 'python' in packs }}"
+# run on `copier update --trust` only, when crossing the named version (default stage: after)
+_migrations:
+  # v0.1.1 renamed the review skills (Claude Code's bundled /review shadows a project skill named
+  # review). copier removes the old template-owned skill itself; the gitignored personal overlay is
+  # moved (never deleted) and its name line rewritten; update-project's step 6 still regenerates it.
+  - version: v0.1.1
+    command: >-
+      if [ -d .claude/skills/review-personal ] && [ ! -e .claude/skills/isolated-review-personal ];
+      then mv .claude/skills/review-personal .claude/skills/isolated-review-personal; fi;
+      f=.claude/skills/isolated-review-personal/SKILL.md;
+      if [ -f "$f" ] && grep -q "^name: review-personal$" "$f";
+      then sed "s/^name: review-personal$/name: isolated-review-personal/" "$f" > "$f.tmp" && mv "$f.tmp" "$f"; fi
 
 project_name:
   type: str

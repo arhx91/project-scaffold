@@ -34,7 +34,8 @@ def project(request, tmp_path_factory):
         "observability": "none",
     }
     if request.param == "personal":
-        answers |= {"audience": "personal"}
+        # 3.14: PEP 723 scripts must stay 3.11-valid under a newer project python (ruff target)
+        answers |= {"audience": "personal", "python_version": "3.14"}
     else:
         answers |= {"audience": "client", "agent_layer": False}
     af = base / "answers.json"
@@ -125,7 +126,7 @@ def test_gitignore_block_and_overlay_ignored(project):
         ".review/x",
         ".claude/settings.local.json",
         "CLAUDE.local.md",
-        ".claude/skills/review-personal/SKILL.md",
+        ".claude/skills/isolated-review-personal/SKILL.md",
     ]:
         assert (
             sh(["git", "check-ignore", "-q", path], cwd=project, ok=False).returncode

@@ -99,9 +99,9 @@ def test_copier_argv_exact(tmp_path):
 
 def test_personal_review_skill_derived_from_rendered(tmp_path):
     p = render(tmp_path / "p")
-    text = (p / ".claude/skills/review/SKILL.md").read_text()
+    text = (p / ".claude/skills/isolated-review/SKILL.md").read_text()
     out = sc.personal_review_skill(text, "some-model")
-    assert "name: review-personal" in out and "model: some-model" in out
+    assert "name: isolated-review-personal" in out and "model: some-model" in out
     assert out.split("---", 2)[2] == text.split("---", 2)[2]
 
 
@@ -111,7 +111,7 @@ def test_overlay_only_written_when_requested(tmp_path):
     )
     assert sc.write_overlay(p, None) == []
     written = sc.write_overlay(p, "some-model")
-    assert written == [p / ".claude/skills/review-personal/SKILL.md"]
+    assert written == [p / ".claude/skills/isolated-review-personal/SKILL.md"]
 
 
 BAD_NAMES = ["My.Proj", "3d-app", "", "My  Demo", "My Demo ", "my\tproj", "class"]
@@ -134,8 +134,8 @@ def test_derive_names_matches_copier_expression():
 
 
 def test_personal_review_skill_crlf_raises():
-    with pytest.raises(ValueError, match="review-personal"):
-        sc.personal_review_skill("---\r\nname: review\r\n---\r\nbody\r\n", "m")
+    with pytest.raises(ValueError, match="isolated-review-personal"):
+        sc.personal_review_skill("---\r\nname: isolated-review\r\n---\r\nbody\r\n", "m")
 
 
 def test_personal_audience_refuses_agent_layer_false():
@@ -223,7 +223,7 @@ def test_personal_skill_subcommand_writes_overlay(tmp_path, monkeypatch):
     p = render(
         tmp_path / "p", audience="client", agent_layer=True, claude_commits="never"
     )
-    target = p / ".claude/skills/review-personal/SKILL.md"
+    target = p / ".claude/skills/isolated-review-personal/SKILL.md"
     assert not target.exists()
     monkeypatch.chdir(p)  # update-project calls it with --dest .
     assert sc.main(["personal-skill", "--dest", "."]) == 0

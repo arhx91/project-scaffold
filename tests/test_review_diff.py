@@ -88,3 +88,21 @@ def test_untracked_path_with_space_is_shown(repo):
     (repo / "my file.py").write_text("x = 1\n")
     out = run(repo)
     assert out.returncode == 0 and "+++ b/my file.py" in out.stdout
+
+
+def test_untracked_non_ascii_path_is_shown(repo):
+    # git quotes non-ASCII paths ("caf\303\251.py") unless core.quotePath=false; the quoted
+    # name is not a file, so diff --no-index could not access it and the file vanished
+    (repo / "café.py").write_text("x = 1\n")
+    out = run(repo)
+    assert out.returncode == 0 and "+++ b/café.py" in out.stdout
+    assert "Could not access" not in out.stderr
+
+
+def test_tracked_non_ascii_path_is_shown_unquoted(
+    repo,
+):  # sibling: the diff "$base" call
+    (repo / "naïve.txt").write_text("a\n")
+    git(repo, "add", "naïve.txt")
+    git(repo, "commit", "-qm", "feature work")
+    assert "+++ b/naïve.txt" in run(repo).stdout

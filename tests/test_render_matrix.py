@@ -181,7 +181,7 @@ def test_agent_layer_on_renders_agent_files(tmp_path):  # presence sibling
         tmp_path / "c", audience="client", agent_layer=True, claude_commits="ask"
     )
     assert (p / "CLAUDE.md").exists() and (
-        p / ".claude/skills/review/SKILL.md"
+        p / ".claude/skills/isolated-review/SKILL.md"
     ).exists()
     assert json.loads((p / ".claude/settings.json").read_text()) == {
         "permissions": {"ask": ["Bash(git commit *)"]}
@@ -296,3 +296,31 @@ def test_scaffold_doc_src_path_only_when_remote(src, shown):
     )
     assert shown in out
     assert "/home/someone" not in out
+
+
+def test_scripts_ruff_format_stable_under_newer_project_python(proj):
+    """PEP 723 scripts run under their own requires-python (>=3.11): a project on 3.14 must not
+    make ruff rewrite them into 3.14-only syntax (PEP 758 unparenthesised except)."""
+    pin = yaml.safe_load((REPO / "template/pins.yml").read_text())["ruff_version"][
+        "default"
+    ]
+    (proj / "pyproject.toml").write_text(
+        '[project]\nname = "p"\nversion = "0"\nrequires-python = ">=3.14"\n'
+    )
+    scripts = sorted(str(p.relative_to(proj)) for p in (proj / "scripts").glob("*.py"))
+    assert "scripts/guard.py" in scripts  # presence sibling: the check saw guard.py
+    r = subprocess.run(
+        ["uvx", f"ruff@{pin}", "format", "--check", *scripts],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_rendered_ci_uses_pinned_runner(proj):
+    image = yaml.safe_load((REPO / "template/pins.yml").read_text())["runner_image"][
+        "default"
+    ]
+    assert f"runs-on: {image}\n" in (proj / ".github/workflows/ci.yml").read_text()

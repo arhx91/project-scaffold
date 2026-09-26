@@ -149,10 +149,14 @@ def latest_release() -> str:
 
 def personal_review_skill(rendered: str, model: str) -> str:
     _, fm, body = rendered.split("---", 2)
-    fm = fm.replace("name: review\n", "name: review-personal\n") + f"model: {model}\n"
-    if "name: review-personal" not in fm:
+    fm = (
+        fm.replace("name: isolated-review\n", "name: isolated-review-personal\n")
+        + f"model: {model}\n"
+    )
+    if "name: isolated-review-personal" not in fm:
         raise ValueError(
-            "could not derive review-personal skill: frontmatter 'name: review' not found"
+            "could not derive isolated-review-personal skill:"
+            " frontmatter 'name: isolated-review' not found"
         )
     return f"---{fm}---{body}"
 
@@ -160,12 +164,12 @@ def personal_review_skill(rendered: str, model: str) -> str:
 def write_overlay(dest: Path, model: str | None) -> list[Path]:
     if model is None:
         return []
-    src = dest / ".claude/skills/review/SKILL.md"
+    src = dest / ".claude/skills/isolated-review/SKILL.md"
     if not src.exists():
         raise SystemExit(
             f"cannot write personal overlay: {src} not found (agent layer off?)"
         )
-    target = dest / ".claude/skills/review-personal/SKILL.md"
+    target = dest / ".claude/skills/isolated-review-personal/SKILL.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(personal_review_skill(src.read_text(), model))
     return [target]
