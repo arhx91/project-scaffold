@@ -7,6 +7,8 @@ ruff_version: {type: str, default: "0.16.9", when: false}
 ruff_pre_commit_version: {type: str, default: "v0.16.9", when: false}
 pre_commit_version: {type: str, default: "4.6.2", when: false}
 copier_version: {type: str, default: "9.18.2", when: false}
+# sources docs/scaffold.md and scripts/scaffold.py treat as published; anything else is a local checkout
+remote_src_prefixes: {type: yaml, default: ["gh:", "https://", "git@"], when: false}
 ruff_pre_commit_rev: {type: str, default: "a56c0b927e6465d37cae3e97d35d4d18ab2b96cd", when: false}
 checkout_version: {type: str, default: "v7.0.1", when: false}
 checkout_sha: {type: str, default: "3d3c42e5aac5ba805825da76410c181273ba90b1", when: false}

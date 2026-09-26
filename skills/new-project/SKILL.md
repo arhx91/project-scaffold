@@ -25,5 +25,5 @@ description: Start a new project from the scaffold template (constitution, gates
    - For client+logfire the egress ADR is already rendered; point the user at it rather than writing one.
 4. Run `make hooks` in the new project to install the git pre-commit hooks.
 5. If `run_ci` is true, run `make ci` in the new project and fix until green. Otherwise ask which validation to run.
-6. Never commit. Hand the user a suggested first commit message.
+6. Never commit. Tell the user to make the initial commit now — copier refuses to update a dirty tree, and before the first commit every file counts as dirty — and hand them a suggested first commit message.
 7. End with: "Start your next Claude Code session inside the project (`cd <dir> && claude`) — project skills such as /isolated-review load from the directory a session starts in (and its parents)."

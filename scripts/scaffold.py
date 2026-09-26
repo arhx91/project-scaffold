@@ -17,15 +17,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKS_DIR = ROOT / "template/packs"
-COPIER = (
-    "copier@"
-    + yaml.safe_load((ROOT / "template/pins.yml").read_text())["copier_version"][
-        "default"
-    ]
-)
+PINS = yaml.safe_load((ROOT / "template/pins.yml").read_text())
+COPIER = "copier@" + PINS["copier_version"]["default"]
 DEFAULT_SRC = "gh:arhx91/project-scaffold"
-# same prefixes docs/scaffold.md.jinja treats as publishable; anything else is a local checkout
-REMOTE_PREFIXES = ("gh:", "https://", "git@")
+# one source with docs/scaffold.md.jinja; tuple because str.startswith takes a tuple, not a list
+REMOTE_PREFIXES = tuple(PINS["remote_src_prefixes"]["default"])
 LOCAL_SRC_REFUSAL = (
     "client projects must be rendered from the published template (gh:…), not a local checkout"
     " — it would record your local path in .copier-answers.yml"

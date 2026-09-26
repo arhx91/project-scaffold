@@ -147,6 +147,14 @@ def test_constitution_rules_have_enforcement(proj):
     assert all("Enforced by:" in ln for ln in lines)
 
 
+def test_template_owned_rule_exempts_copier_update(proj):
+    """copier update rewrites template-owned files; the rule must not forbid the update itself."""
+    text = (proj / "docs/constitution.md").read_text()
+    rule = [ln for ln in text.splitlines() if ln.startswith("- **Template-owned files")]
+    assert len(rule) == 1  # presence sibling: the rule rendered
+    assert "copier update" in rule[0]
+
+
 def test_commit_rule_only_with_agent_layer(tmp_path):
     client_no = render(tmp_path / "a", audience="client", agent_layer=False)
     assert (
@@ -279,6 +287,11 @@ def test_makefile_has_pinned_hooks_target(proj):
             "`git@github.com:arhx91/project-scaffold.git`",
         ),
         ("/home/someone/src/project-scaffold", "a local checkout of project-scaffold"),
+        # prefix, not substring: a local path containing "git@" stays local
+        (
+            "/home/someone/git@work/project-scaffold",
+            "a local checkout of project-scaffold",
+        ),
     ],
 )
 def test_scaffold_doc_src_path_only_when_remote(src, shown):
@@ -293,6 +306,9 @@ def test_scaffold_doc_src_path_only_when_remote(src, shown):
         agent_layer=True,
         claude_commits="never",
         copier_version="9.18.2",
+        remote_src_prefixes=yaml.safe_load((REPO / "template/pins.yml").read_text())[
+            "remote_src_prefixes"
+        ]["default"],
     )
     assert shown in out
     assert "/home/someone" not in out

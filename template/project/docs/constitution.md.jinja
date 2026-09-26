@@ -9,7 +9,7 @@ Every rule names what enforces it; `scripts/guard.py` checks that each reference
 - **Every absence assertion has a presence sibling.** "Not in the result" also passes when the feature is broken or the input is empty. Enforced by: review.
 - **Guard, parity and canary files are load-bearing; never delete one.** They have no feature, and they are what keeps the rest honest. Enforced by: review.
 - **Decisions go in `docs/decisions/`; reversed decisions are marked superseded, never deleted.** The reason for a reversal is the most valuable part of the record. Enforced by: review.
-- **Template-owned files change only through their extension points, except version pins bumped by Dependabot.** Direct edits conflict at the next template update. Enforced by: review.
+- **Template-owned files change only through their extension points or a template update (`copier update`), except version pins bumped by Dependabot.** Direct edits conflict at the next template update. Enforced by: review.
 - **Every suppression carries `why:` and `until:`.** A bare suppression is indistinguishable from forgotten debt. Enforced by: gate(make guard).
 {%- if agent_layer and claude_commits != 'allowed' %}
 - **Claude does not commit.** The human owns the history. Enforced by: permission(Bash(git commit *)).

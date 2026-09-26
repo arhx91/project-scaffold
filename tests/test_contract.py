@@ -1,7 +1,9 @@
+import importlib.util
 import re
 
+import pytest
 import yaml
-from helpers import ALLOWLIST, PERSONAL_MARKERS, REPO, load_yaml_docs, ownership
+from helpers import ALLOWLIST, PERSONAL_MARKERS, REPO, load_yaml_docs, ownership, render
 
 PACKS_DIR = REPO / "template/packs"
 AGENT_DIR = REPO / "template/project/{% if agent_layer %}.claude{% endif %}"
@@ -224,3 +226,54 @@ def test_readme_install_covers_reload_and_https_auth():
     assert "/plugin install" in install  # presence sibling: the right section
     assert "/reload-plugins" in install
     assert "gh auth setup-git" in install
+
+
+SKILL_FIRST_COMMIT = (
+    "Never commit. Tell the user to make the initial commit now — copier refuses to update a dirty"
+    " tree, and before the first commit every file counts as dirty — and hand them a suggested"
+    " first commit message."
+)
+DOC_FIRST_COMMIT = "Updates need a clean, committed tree — commit the initial render before the first update."
+
+
+def test_new_project_tells_user_to_commit_the_initial_render():
+    """copier refuses to update a dirty tree; before the first commit every file is dirty."""
+    assert SKILL_FIRST_COMMIT in (SKILLS_DIR / "new-project/SKILL.md").read_text()
+
+
+@pytest.mark.parametrize("agent_layer", [True, False])
+def test_scaffold_doc_updating_needs_committed_tree(tmp_path, agent_layer):
+    p = render(tmp_path / "p", audience="client", agent_layer=agent_layer)
+    updating = (p / "docs/scaffold.md").read_text().split("## Updating", 1)[1]
+    updating = updating.split("\n## ", 1)[0]
+    assert (
+        "update --trust --defaults" in updating
+    )  # presence sibling: the right section
+    assert DOC_FIRST_COMMIT in updating
+
+
+def _remote_prefixes() -> tuple[str, ...]:
+    return tuple(
+        load_yaml_docs(REPO / "template/pins.yml")[0]["remote_src_prefixes"]["default"]
+    )
+
+
+def test_remote_prefixes_have_one_source():
+    """pins.yml owns the remote-prefix list; scaffold.py and scaffold.md.jinja both read it."""
+    prefixes = _remote_prefixes()
+    assert "gh:" in prefixes  # presence sibling: the pin exists and carries the default
+    spec = importlib.util.spec_from_file_location(
+        "scaffold", REPO / "scripts/scaffold.py"
+    )
+    sc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sc)
+    assert sc.REMOTE_PREFIXES == prefixes
+    scanned = [
+        REPO / "scripts/scaffold.py",
+        *(p for p in (REPO / "template").rglob("*") if p.is_file()),
+    ]
+    scanned = [p for p in scanned if p != REPO / "template/pins.yml"]
+    assert len(scanned) > 10
+    for f in scanned:
+        text = f.read_text(errors="ignore")
+        assert "'gh:'" not in text and '"gh:"' not in text, f

@@ -236,11 +236,11 @@ def test_personal_skill_subcommand_writes_overlay(tmp_path, monkeypatch):
 CLIENT = {**OK, "audience": "client", "agent_layer": True, "claude_commits": "never"}
 
 
-def _run_new(tmp_path, answers: dict, src: str) -> int:
+def _run_new(tmp_path, answers: dict, src: str, *extra: str) -> int:
     af = tmp_path / "answers.json"
     af.write_text(json.dumps(answers))
     argv = ["new", "--answers", str(af), "--dest", str(tmp_path / "d"), "--ref", "HEAD"]
-    return sc.main([*argv, "--src", src, "--dry-run"])
+    return sc.main([*argv, "--src", src, "--dry-run", *extra])
 
 
 def test_client_render_from_local_src_refused(tmp_path, capsys):
@@ -263,3 +263,42 @@ def test_client_render_from_published_src_accepted(
 ):  # sibling: remote src is fine
     assert _run_new(tmp_path, CLIENT, "gh:arhx91/project-scaffold") == 0
     assert "gh:arhx91/project-scaffold" in capsys.readouterr().out
+
+
+def test_client_render_from_local_src_allowed_with_flag(tmp_path, monkeypatch, capsys):
+    # testing escape hatch; sibling test_client_render_from_local_src_refused covers no flag
+    (tmp_path / "work/tmpl").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "work")
+    assert _run_new(tmp_path, CLIENT, "tmpl", "--allow-local-src") == 0
+    copier_line = next(
+        ln for ln in capsys.readouterr().out.splitlines() if "copier@" in ln
+    )
+    assert f" {(tmp_path / 'work/tmpl').resolve()} " in copier_line
+
+
+def _pinned_remote_prefixes() -> list[str]:
+    import yaml
+
+    return yaml.safe_load((REPO / "template/pins.yml").read_text())[
+        "remote_src_prefixes"
+    ]["default"]
+
+
+@pytest.mark.parametrize("prefix", _pinned_remote_prefixes())
+def test_every_pinned_prefix_is_remote_on_both_sides(tmp_path, capsys, prefix):
+    """scaffold.py and docs/scaffold.md.jinja must classify every pinned prefix as remote."""
+    import jinja2
+
+    src = f"{prefix}example/project-scaffold"
+    assert _run_new(tmp_path, CLIENT, src) == 0, capsys.readouterr().err
+    out = jinja2.Template(
+        (REPO / "template/project/docs/scaffold.md.jinja").read_text()
+    ).render(
+        _copier_answers={"_src_path": src, "_commit": "v1.0.0"},
+        packs=["python"],
+        agent_layer=True,
+        claude_commits="never",
+        copier_version="9.18.2",
+        remote_src_prefixes=_pinned_remote_prefixes(),
+    )
+    assert f"`{src}`" in out

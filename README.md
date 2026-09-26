@@ -52,7 +52,7 @@ The skill interviews you one question at a time, writes the answers to a temp JS
 
 To render a specific tag or an unreleased checkout (e.g. a release candidate), the skill adds `--ref <tag-or-HEAD> --src <path>` to `scaffold.py new`.
 
-After rendering, the skill writes only project-owned files (`docs/rules.project.md`, `.claude/rubric.project.md`), installs the git pre-commit hooks with `make hooks`, runs `make ci` if you said yes, and hands you a suggested first commit message. It never commits. Start your next Claude Code session inside the new project (`cd <dir> && claude`): project skills such as `/isolated-review` load from the directory a session starts in (and its parents).
+After rendering, the skill writes only project-owned files (`docs/rules.project.md`, `.claude/rubric.project.md`), installs the git pre-commit hooks with `make hooks`, runs `make ci` if you said yes, and hands you a suggested first commit message and tells you to commit it right away (updates need a committed baseline). It never commits. Start your next Claude Code session inside the new project (`cd <dir> && claude`): project skills such as `/isolated-review` load from the directory a session starts in (and its parents).
 
 ### What you get
 
