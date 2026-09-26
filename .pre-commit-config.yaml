@@ -1,0 +1,27 @@
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: local
+    hooks:
+      # no pinned gitleaks action exists: the pinned Go module scans the working tree (make audit)
+      - id: gitleaks-tree
+        name: gitleaks (working tree scan, run by make audit)
+        language: golang
+        additional_dependencies: ["github.com/zricethezav/gitleaks/v8@v8.30.1"]
+        entry: gitleaks dir . --redact
+        pass_filenames: false
+        always_run: true
+        stages: [manual]
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: "a56c0b927e6465d37cae3e97d35d4d18ab2b96cd"  # frozen: v0.16.9
+    hooks:
+      - id: ruff-check
+        files: ^(scripts|tests|template/project/scripts)/
+      - id: ruff-format
+        files: ^(scripts|tests)/
+      # template scripts ship into projects whose ruff.toml sets line-length = 120 (matches make lint)
+      - id: ruff-format
+        files: ^template/project/scripts/
+        args: [--line-length, "120"]

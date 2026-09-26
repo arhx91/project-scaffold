@@ -1,0 +1,23 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: {% raw %}${{ github.workflow }}-${{ github.ref }}{% endraw %}
+  cancel-in-progress: true
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'ci-setup.yml.jinja') %}
+{%- endfor %}
+      - run: make ci

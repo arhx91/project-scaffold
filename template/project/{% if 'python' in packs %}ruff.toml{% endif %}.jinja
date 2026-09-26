@@ -1,0 +1,16 @@
+line-length = 120
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "T20", "BLE", "TRY400", "G004", "LOG015", "PGH003", "PGH004", "TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"logging.getLogger".msg = "Use get_logger() from {{ pkg }}._scaffold.logging_setup"
+"structlog.configure".msg = "Logging is configured only in _scaffold/logging_setup.py"
+"logfire.configure".msg = "Logfire is configured only in _scaffold/logging_setup.py"
+"os.environ".msg = "Read configuration through Settings"
+"os.getenv".msg = "Read configuration through Settings"
+
+[lint.per-file-ignores]
+"src/*/_scaffold/*" = ["TID251"]
+"tests/**" = ["TID251"]
+"scripts/**" = ["T201"]

@@ -1,0 +1,18 @@
+python_version:
+  type: str
+  default: "3.12"
+  when: "{{ 'python' in packs }}"
+observability:
+  type: str
+  choices: [none, logfire, otel]
+  help: "Always asked, no default (spec D7). none | logfire (Pydantic Logfire; client repos get an egress ADR) | otel (renders only the OTEL_EXPORTER_OTLP_ENDPOINT setting — `uv add opentelemetry-sdk opentelemetry-exporter-otlp-proto-http` when you wire tracing)"
+  when: "{{ 'python' in packs }}"
+_skip_if_exists:
+  - scrub_keys.txt
+  - src/*/settings.py
+  - tests/conftest.py
+  - tests/test_logging_setup.py
+  - pyproject.toml
+  - uv.lock
+  - .python-version
+  - src/*/__init__.py

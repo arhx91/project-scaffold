@@ -1,0 +1,34 @@
+# Template-owned: extend via project.mk, never edit here (docs/scaffold.md).
+.DEFAULT_GOAL := help
+LINT_TARGETS :=
+TYPECHECK_TARGETS :=
+TEST_TARGETS :=
+AUDIT_TARGETS := core-audit
+{% for p in packs %}
+{% include pathjoin('template', 'packs', p, 'make.mk.jinja') %}
+{% endfor %}
+.PHONY: help hooks lint typecheck test guard audit ci core-audit
+
+help: ## List targets
+	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "%-18s %s\n", $$1, $$2}' | sort
+
+hooks: ## Install the git pre-commit hooks (run once after cloning)
+	uvx pre-commit@{{ pre_commit_version }} install
+
+lint: $(LINT_TARGETS) ## Lint all packs
+
+typecheck: $(TYPECHECK_TARGETS) ## Typecheck all packs
+
+test: $(TEST_TARGETS) ## Test all packs
+
+guard: ## Constitution, evidence and suppression guard
+	uv run --script scripts/guard.py
+
+core-audit: ## Secret scan of the working tree
+	uvx pre-commit@{{ pre_commit_version }} run gitleaks-tree --all-files --hook-stage manual
+
+audit: $(AUDIT_TARGETS) ## Security and dependency audits
+
+ci: lint typecheck test guard audit ## Everything CI runs
+
+-include project.mk

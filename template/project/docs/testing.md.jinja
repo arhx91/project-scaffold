@@ -1,0 +1,20 @@
+# Testing doctrine
+
+## From commit one
+- **Mutation prediction.** Each plan task names the break its test must go red against. Perform it, see red, restore, see green, attach the red output as evidence.
+- **Presence siblings.** Every `assert x not in …` gets a sibling asserting `x` *is* there when it should be.
+- **Guard, parity and canary files are load-bearing.** Never delete one because it has no obvious feature.
+- **Where does a new test go?** Unit test beside the code it checks; guard tests in `tests/guards/`; the type canary in `tests/canary/`.
+
+## When the trigger appears
+| Trigger | Add |
+|---|---|
+| The same rule is answered in two places | A parity test asserting both agree |
+| A rule with several branches (a CHECK, a status derivation) | An arm ledger: one case per branch, including refused ones |
+| A cached read path | A read-your-writes test |
+
+## Fixtures
+Deliberately broken fixtures are built in `tmp_path` inside the test, never committed.
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'doctrine.md.jinja') %}
+{%- endfor %}

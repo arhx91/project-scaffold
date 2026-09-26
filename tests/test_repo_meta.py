@@ -1,0 +1,107 @@
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def _versions() -> tuple[str, str]:
+    plugin = json.loads((REPO / ".claude-plugin/plugin.json").read_text())
+    market = json.loads((REPO / ".claude-plugin/marketplace.json").read_text())
+    entry = next(p for p in market["plugins"] if p["name"] == "scaffold")
+    return plugin["version"], entry["version"]
+
+
+def test_manifest_versions_agree():
+    plugin_v, market_v = _versions()
+    assert plugin_v == market_v
+
+
+def test_manifest_version_matches_release_input():
+    """Release workflow sets SCAFFOLD_RELEASE_VERSION from its dispatch input (spec §6, SPEC-I3)."""
+    wanted = os.environ.get("SCAFFOLD_RELEASE_VERSION")
+    if wanted is None:
+        pytest.skip("SCAFFOLD_RELEASE_VERSION not set")
+    assert _versions() == (wanted, wanted)
+
+
+def test_release_wires_version_input_into_make_ci():
+    """Without this wiring the version==input gate above silently skips in the release run."""
+    wf = yaml.safe_load((REPO / ".github/workflows/release.yml").read_text())
+    ci_jobs = [
+        job
+        for job in wf["jobs"].values()
+        if any(step.get("run") == "make ci" for step in job.get("steps", []))
+    ]
+    assert ci_jobs, "no release job runs `make ci`"
+    for job in ci_jobs:
+        env = {**wf.get("env", {}), **job.get("env", {})}
+        assert env.get("SCAFFOLD_RELEASE_VERSION") == "${{ inputs.version }}"
+
+
+MAIN_ONLY = "github.ref == 'refs/heads/main'"
+
+
+def test_release_runs_only_from_main():
+    """A dispatch from another branch must not tag and release an unmerged commit."""
+    jobs = yaml.safe_load((REPO / ".github/workflows/release.yml").read_text())["jobs"]
+
+    def gated(name: str) -> bool:
+        job = jobs[name]
+        if job.get("if") == MAIN_ONLY:
+            return True
+        # a job with no `if` is skipped when a job it needs is skipped
+        needs = job.get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        return "if" not in job and any(gated(n) for n in needs)
+
+    assert [n for n in jobs if not gated(n)] == []
+
+
+def test_ci_runs_secret_scan():
+    """Spec §6: the repo scans itself for secrets once, via pre-commit, in `make ci`."""
+    make = (REPO / "Makefile").read_text().splitlines()
+    ci_prereqs = (
+        next(ln for ln in make if ln.startswith("ci:")).split(":", 1)[1].split()
+    )
+    assert "audit" in ci_prereqs
+    audit = make[make.index("audit:") + 1]
+    assert "pre-commit run gitleaks-tree --all-files --hook-stage manual" in audit
+    cfg = yaml.safe_load((REPO / ".pre-commit-config.yaml").read_text())
+    hooks = {h["id"]: h for r in cfg["repos"] for h in r["hooks"]}
+    tree = hooks["gitleaks-tree"]
+    assert tree["entry"] == "gitleaks dir . --redact"
+    assert tree["stages"] == ["manual"] and tree["always_run"] is True
+    assert tree["additional_dependencies"] == [
+        "github.com/zricethezav/gitleaks/v8@v8.30.1"
+    ]
+
+
+def _run(*cmd: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["uv", "run", *cmd], cwd=REPO, capture_output=True, text=True, check=False
+    )
+
+
+def test_repo_workflows_and_precommit_config_lint_clean():
+    workflows = sorted(str(p) for p in (REPO / ".github/workflows").glob("*.yml"))
+    assert workflows, "no workflows found"
+    for cmd in [
+        ("actionlint", *workflows),
+        (
+            "zizmor",
+            "--offline",
+            "--persona",
+            "auditor",
+            "--min-severity",
+            "low",
+            ".github/workflows/",
+        ),
+        ("pre-commit", "validate-config", ".pre-commit-config.yaml"),
+    ]:
+        r = _run(*cmd)
+        assert r.returncode == 0, f"{cmd[0]}:\n{r.stdout}{r.stderr}"

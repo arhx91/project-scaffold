@@ -1,0 +1,38 @@
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      version: {description: "Version without v, e.g. 0.1.0", required: true}
+permissions: {}
+# one release at a time; never cancel a release half-way
+concurrency: {group: "${{ github.workflow }}", cancel-in-progress: false}
+jobs:
+  verify:
+    name: verify (make ci + make e2e)
+    # releases only from main: a dispatch on any other branch would tag an unmerged commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    env:
+      SCAFFOLD_RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10.2.0
+      - run: git config --global user.email ci@local && git config --global user.name ci
+      - run: uv sync --locked
+      - run: make ci
+      - run: make e2e
+  release:
+    name: create GitHub release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # gh release create: creates the tag and the release
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: gh release create "v$VERSION" --repo "$REPO" --target "$SHA" --title "v$VERSION" --generate-notes

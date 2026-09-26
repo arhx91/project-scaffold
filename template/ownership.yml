@@ -1,0 +1,35 @@
+template:
+  - .copier-answers.yml
+  - Makefile
+  - .github/**
+  - .pre-commit-config.yaml
+  - CLAUDE.md
+  - .claude/settings.json
+  - .claude/agents/**
+  - .claude/skills/review/**
+  - .claude/rules/**
+  - docs/constitution.md
+  - docs/testing.md
+  - docs/scaffold.md
+  - scripts/**
+  - ruff.toml
+  - ty.toml
+  - pytest.ini
+  - src/*/_scaffold/**
+  - tests/canary/**
+project:
+  - project.mk
+  - docs/rules.project.md
+  - .claude/rubric.project.md
+  - docs/decisions/**
+  - docs/handovers/**
+  - README.md
+  - scrub_keys.txt
+  - src/*/settings.py
+  - tests/conftest.py
+  - tests/test_logging_setup.py
+framework:
+  - pyproject.toml
+  - uv.lock
+  - .python-version
+  - src/*/__init__.py

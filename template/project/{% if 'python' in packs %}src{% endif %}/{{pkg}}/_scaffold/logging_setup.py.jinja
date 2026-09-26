@@ -1,0 +1,71 @@
+"""Template-owned logging setup: structlog routed through stdlib (spec §5.1)."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from collections.abc import Callable, MutableMapping
+from pathlib import Path
+from typing import Any
+
+{% if observability == 'logfire' %}import logfire
+{% endif %}import structlog
+
+from .settings_base import ScaffoldSettings
+
+Processor = Callable[[Any, str, MutableMapping[str, Any]], MutableMapping[str, Any]]
+
+
+def load_scrub_keys(path: Path) -> frozenset[str]:
+    if not path.exists():
+        return frozenset()
+    return frozenset(ln.strip().lower() for ln in path.read_text().splitlines() if ln.strip())
+
+
+def scrub_processor(keys: frozenset[str]) -> Processor:
+    """Return a structlog processor that masks the values of the listed keys (case-insensitive) with "***"."""
+
+    def process(_: Any, __: str, event_dict: MutableMapping[str, Any]) -> MutableMapping[str, Any]:
+        for key in list(event_dict):  # snapshot of the keys: safe even if the dict is changed
+            if key.lower() in keys:
+                event_dict[key] = "***"
+        return event_dict
+
+    return process
+
+
+def configure_logging(settings: ScaffoldSettings, scrub_keys: frozenset[str] = frozenset()) -> None:
+    fmt = settings.log_format
+    if fmt == "auto":
+        fmt = "console" if sys.stderr.isatty() else "json"
+    renderer: Any = structlog.dev.ConsoleRenderer() if fmt == "console" else structlog.processors.JSONRenderer()
+    shared: list[Any] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        scrub_processor(scrub_keys),
+    ]
+{%- if observability == 'logfire' %}
+    token = settings.logfire_token.get_secret_value() if settings.logfire_token else None
+    logfire.configure(send_to_logfire=settings.logfire_send_to_logfire, token=token)
+    shared.append(logfire.StructlogProcessor())
+{%- endif %}
+    structlog.configure(
+        processors=[*shared, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=True,
+    )
+    formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared,
+        processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
+    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(formatter)
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(settings.log_level)
+
+
+def get_logger(name: str | None = None) -> Any:
+    return structlog.stdlib.get_logger(name)

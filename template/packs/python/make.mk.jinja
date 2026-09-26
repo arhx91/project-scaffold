@@ -1,0 +1,19 @@
+LINT_TARGETS += python-lint
+TYPECHECK_TARGETS += python-typecheck
+TEST_TARGETS += python-test
+AUDIT_TARGETS += python-audit
+.PHONY: python-sync python-lint python-typecheck python-test python-audit
+python-sync:
+	uv sync --locked
+python-lint: python-sync ## Ruff lint + format check
+	uv run ruff check .
+	uv run ruff format --check .
+python-typecheck: python-sync ## ty over src and tests (includes the canary)
+	uv run ty check src tests
+python-test: python-sync ## pytest in random order
+	uv run pytest
+python-audit: python-sync ## Dependency audit
+{%- if uv_audit_enabled %}
+	uv audit --preview-features audit
+{%- endif %}
+	uv run deptry src --known-first-party {{ pkg }}

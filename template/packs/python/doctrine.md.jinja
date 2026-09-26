@@ -1,0 +1,8 @@
+
+## Python
+- Assert logs with `structlog.testing.capture_logs()`{% if observability == 'logfire' %} and spans with Logfire's `capfire` fixture{% endif %}.
+- Call `configure_logging(Settings(), load_scrub_keys(Path("scrub_keys.txt")))` once at the entry point, before any logger is used (loggers cache on first use).
+- Every error path logs: a test asserts the error event is present (presence sibling).
+- pytest-randomly shuffles test order; an order-dependent test fails intermittently — fix it, don't pin the seed.
+- The type canary in `tests/canary/typegate.py` has two mutations per case: make a line well-typed (red via `unused-ignore-comment`), or drop its comment (red via the error code).
+- `observability: otel` renders only the `OTEL_EXPORTER_OTLP_ENDPOINT` setting; `uv add opentelemetry-sdk opentelemetry-exporter-otlp-proto-http` when you wire tracing.

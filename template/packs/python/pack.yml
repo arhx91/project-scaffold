@@ -1,0 +1,10 @@
+name: python
+mode: in_place
+bootstrap:  # --bare: no README and no print() in __init__.py (a print would fail T201 on the first make ci)
+  - "uv init --package --bare --name {pkg} --python {python_version}"
+  - "uv python pin {python_version}"
+  - "mkdir -p src/{pkg}"
+  - "touch src/{pkg}/__init__.py"
+marker: pyproject.toml
+framework_owned: [pyproject.toml, uv.lock, .python-version, "src/*/__init__.py"]
+requires: [uv]

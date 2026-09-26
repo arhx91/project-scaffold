@@ -1,0 +1,4 @@
+{% if observability == 'logfire' %}import os
+
+os.environ.setdefault("LOGFIRE_SEND_TO_LOGFIRE", "false")
+{% endif %}

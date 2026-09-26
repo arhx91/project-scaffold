@@ -1,0 +1,66 @@
+{% if observability == 'logfire' %}import logging
+
+import logfire
+import structlog
+{% endif %}from structlog.testing import capture_logs
+
+from {{ pkg }}._scaffold.logging_setup import {% if observability == 'logfire' %}configure_logging, {% endif %}get_logger, load_scrub_keys, scrub_processor
+{%- if observability == 'logfire' %}
+from {{ pkg }}.settings import Settings
+{%- endif %}
+
+
+def test_error_path_logs():
+    """Presence sibling: an error is logged, with its fields."""
+    with capture_logs() as logs:
+        get_logger("demo").error("boom", code=1)
+    assert logs == [{"event": "boom", "code": 1, "log_level": "error"}]
+
+
+def test_scrubber_masks_listed_keys_only():
+    event = {"password": "hunter2", "user": "alice"}
+    assert scrub_processor(frozenset({"password"}))(None, "info", event) == {"password": "***", "user": "alice"}
+
+
+def test_scrubber_is_case_insensitive():
+    """scrub_keys.txt is lower-case; code may log `Password=` or `TOKEN=`."""
+    event = {"Password": "hunter2", "TOKEN": "abc", "user": "alice"}
+    scrubbed = scrub_processor(frozenset({"password", "token"}))(None, "info", event)
+    assert scrubbed == {"Password": "***", "TOKEN": "***", "user": "alice"}
+
+
+def test_load_scrub_keys_lowercases_and_skips_blank_lines(tmp_path):
+    keys = tmp_path / "scrub_keys.txt"
+    keys.write_text("Password\n\n  TOKEN  \napi_key\n")
+    assert load_scrub_keys(keys) == frozenset({"password", "token", "api_key"})
+
+
+def test_load_scrub_keys_missing_file_is_empty(tmp_path):
+    assert load_scrub_keys(tmp_path / "absent.txt") == frozenset()
+{%- if observability == 'logfire' %}
+
+
+def test_conftest_disables_sending_to_logfire():
+    """tests/conftest.py sets LOGFIRE_SEND_TO_LOGFIRE=false; Settings must pick it up."""
+    assert Settings().logfire_send_to_logfire is False
+
+
+def test_send_to_logfire_reads_env(monkeypatch):
+    monkeypatch.setenv("LOGFIRE_SEND_TO_LOGFIRE", "false")
+    assert Settings().logfire_send_to_logfire is False
+
+
+def test_configure_logging_passes_the_send_switch_to_logfire(monkeypatch):
+    """An explicit send_to_logfire kwarg would override LOGFIRE_SEND_TO_LOGFIRE and the conftest safety."""
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(logfire, "configure", lambda **kwargs: captured.update(kwargs))
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    monkeypatch.setenv("LOGFIRE_SEND_TO_LOGFIRE", "false")
+    try:
+        configure_logging(Settings())
+    finally:
+        structlog.reset_defaults()
+    assert captured["send_to_logfire"] is False
+{%- endif %}
