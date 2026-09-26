@@ -1,0 +1,53 @@
+_min_copier_version: "9.1.0"
+_subdirectory: template/project
+_templates_suffix: .jinja
+_skip_if_exists:
+  - project.mk
+  - docs/rules.project.md
+  - .claude/rubric.project.md
+  - docs/decisions/**
+  - docs/handovers/**
+  - README.md
+_tasks:
+  - command: "uv run --script scripts/sync_gitignore.py"
+  - command: >-
+      uv add "structlog>={{ structlog_min }}" "pydantic-settings>={{ pydantic_settings_min }}"
+      {%- if observability == 'logfire' %} logfire "pydantic>=2"{% endif %}
+    when: "{{ _copier_operation == 'copy' and 'python' in packs }}"
+  - command: uv add --dev "ty=={{ ty_version }}" "ruff=={{ ruff_version }}" pytest pytest-randomly deptry
+    when: "{{ _copier_operation == 'copy' and 'python' in packs }}"
+
+project_name:
+  type: str
+  help: Human-readable project name
+  validator: "{% if not project_name %}project_name is required{% endif %}"
+slug:
+  type: str
+  default: "{{ project_name | lower | replace(' ', '-') | replace('_', '-') }}"
+  when: false
+pkg:
+  type: str
+  default: "{{ slug | replace('-', '_') }}"
+  when: false
+packs:
+  type: str
+  multiselect: true
+  choices: [python]
+  default: [python]
+  validator: "{% if not packs %}select at least one pack{% endif %}"
+audience:
+  type: str
+  choices: [personal, client]
+agent_layer:
+  type: bool
+  default: true
+  when: "{{ audience == 'client' }}"
+claude_commits:
+  type: str
+  choices: [never, ask, allowed]
+  default: never
+  when: "{{ agent_layer }}"
+---
+!include template/pins.yml
+---
+!include template/packs/*/questions.yml

@@ -1,0 +1,23 @@
+# 0001 — Pydantic Logfire as a sub-processor for logs and traces (rendered by the scaffold; confirm date and owner)
+**Status:** proposed — confirm DPA and region with the client
+**Supersedes:** —
+**Spec:** —
+
+## Context
+{{ project_name }} was scaffolded with `observability: logfire`. When a Logfire token is configured, `configure_logging()` sends logs and spans to Logfire, the SaaS observability platform run by Pydantic. Pydantic then receives the client's operational data and becomes a sub-processor of it.
+
+## Options considered
+- **none**: structlog output to stdout/stderr only. No data leaves the client's infrastructure, and there are no hosted traces.
+- **otel to the client's own backend**: OpenTelemetry exporting to an endpoint the client operates. There is no new sub-processor, but tracing needs wiring and a backend.
+- **logfire (EU or US region)**: hosted logs and traces with little setup. It adds Pydantic as a sub-processor, in the region the Logfire project is created in.
+
+## Choice
+logfire. Sending stays off until `LOGFIRE_TOKEN` is set (`send_to_logfire` defaults to `if-token-present`), and it is off under pytest (`tests/conftest.py`).
+
+## Consequences accepted
+- Data egress: log events and spans leave the client's infrastructure for Pydantic's Logfire service.
+- A data processing agreement with Pydantic is needed, and the region (EU or US) must be chosen and recorded before the first token is issued.
+- The scrubber masks only the keys listed in `scrub_keys.txt`, and only when they appear as structured event fields.
+
+## Recorded consequences (accepted, not fixed)
+- Message strings are not scrubbed: a secret interpolated into an event message is sent unmasked. Log secrets only as named fields, and list those names in `scrub_keys.txt`.

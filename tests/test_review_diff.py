@@ -1,0 +1,84 @@
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+from helpers import render
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture
+def repo(tmp_path):
+    p = render(tmp_path / "p")
+    git(p, "init", "-q", "-b", "main")
+    git(p, "add", "-A")
+    git(p, "commit", "-qm", "base")
+    git(p, "checkout", "-qb", "feature")
+    return p
+
+
+def run(p: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["./scripts/review-diff.sh"], cwd=p, capture_output=True, text=True, check=False
+    )
+
+
+def test_executable(repo):
+    assert os.stat(repo / "scripts/review-diff.sh").st_mode & stat.S_IXUSR
+
+
+def test_untracked_new_file_is_shown(repo):
+    (repo / "brand_new.py").write_text("x = 1\n")
+    out = run(repo)
+    assert out.returncode == 0 and "brand_new.py" in out.stdout
+
+
+def test_modified_tracked_file_is_shown(repo):  # presence sibling of the untracked case
+    (repo / "project.mk").write_text("# changed\n")
+    assert "project.mk" in run(repo).stdout
+
+
+def test_no_evidence_file(repo):
+    assert "NO EVIDENCE FILE" in run(repo).stdout
+
+
+def test_master_default_branch(tmp_path):
+    # Committed on a branch off master: only a master merge-base shows it
+    # (diff against HEAD would be empty and the file is no longer untracked).
+    p = render(tmp_path / "m")
+    git(p, "init", "-q", "-b", "master")
+    git(p, "add", "-A")
+    git(p, "commit", "-qm", "base")
+    git(p, "checkout", "-qb", "feature")
+    (p / "new.txt").write_text("n\n")
+    git(p, "add", "new.txt")
+    git(p, "commit", "-qm", "feature work")
+    out = run(p)
+    assert out.returncode == 0 and "new.txt" in out.stdout
+
+
+def test_committed_change_against_main(repo):  # sibling of the master case
+    (repo / "committed.txt").write_text("c\n")
+    git(repo, "add", "committed.txt")
+    git(repo, "commit", "-qm", "feature work")
+    out = run(repo)
+    assert out.returncode == 0 and "committed.txt" in out.stdout
+
+
+def test_detached_head_and_single_commit(repo):
+    git(repo, "checkout", "-q", "--detach")
+    out = run(repo)
+    assert (
+        out.returncode == 0
+        and "NO EVIDENCE FILE" in out.stdout
+        and "fatal" not in out.stderr
+    )

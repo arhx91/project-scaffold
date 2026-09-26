@@ -1,0 +1,19 @@
+"""Template-owned base settings. Subclass in src/{{ pkg }}/settings.py; never edit here."""
+
+from typing import Literal
+
+{% if observability == 'logfire' %}from pydantic import SecretStr
+{% endif %}from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ScaffoldSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_format: Literal["auto", "json", "console"] = "auto"
+{%- if observability == 'logfire' %}
+    logfire_token: SecretStr | None = None
+    logfire_send_to_logfire: bool | Literal["if-token-present"] = "if-token-present"
+{%- elif observability == 'otel' %}
+    otel_exporter_otlp_endpoint: str | None = None
+{%- endif %}

@@ -1,0 +1,5 @@
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: "{{ ruff_pre_commit_rev }}"  # frozen: {{ ruff_pre_commit_version }}
+    hooks:
+      - id: ruff
+      - id: ruff-format

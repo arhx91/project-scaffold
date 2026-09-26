@@ -1,0 +1,7 @@
+.review/
+.claude/settings.local.json
+CLAUDE.local.md
+.claude/skills/review-personal/
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'gitignore.lines') %}
+{%- endfor %}

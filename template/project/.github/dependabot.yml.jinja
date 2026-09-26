@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}
+    ignore:
+      - dependency-name: "*gitleaks*"
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'dependabot.yml.jinja') %}
+{%- endfor %}
