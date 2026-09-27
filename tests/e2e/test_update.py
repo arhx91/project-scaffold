@@ -1,4 +1,4 @@
-"""L4: `copier update` of a project rendered from v0.1.0 to this checkout (the v0.1.1 skill rename).
+"""L4: `scaffold.py update` of a project rendered from v0.1.0 to this checkout (the v0.1.1 skill rename).
 
 Migrations only fire when the target is a tag newer than the project's `_commit`, so the test works
 in a throwaway clone: it commits the current working tree there and tags it `v<plugin.json version>`.
@@ -31,12 +31,6 @@ def sh(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
     )
     assert r.returncode == 0, f"{cmd}\n{r.stdout}{r.stderr}"
     return r
-
-
-def _copier() -> str:
-    pins = (REPO / "template/pins.yml").read_text()
-    line = next(ln for ln in pins.splitlines() if ln.startswith("copier_version:"))
-    return "copier@" + line.split('default: "')[1].split('"')[0]
 
 
 def _commit_working_tree(clone: Path) -> None:
@@ -114,18 +108,16 @@ def test_update_from_v010_renames_review_skills(tmp_path):
 
     _commit_working_tree(clone)
     sh(["git", "tag", "-f", f"v{version}"], clone)
-    sh(
-        [
-            "uvx",
-            _copier(),
-            "update",
-            "--trust",
-            "--defaults",
-            "--vcs-ref",
-            f"v{version}",
-        ],
-        proj,
+    # the way /scaffold:update-project runs it: this checkout is the installed plugin, so the
+    # target is v<plugin.json version>; _src_path is the local clone, so no ls-remote pre-check
+    out = sh(
+        ["uv", "run", "--script", str(REPO / "scripts/scaffold.py"), "update"]
+        + ["--dest", str(proj)],
+        tmp_path,
     )
+    assert "nothing to update" not in out.stdout
+    answers_after = (proj / ".copier-answers.yml").read_text()
+    assert f"_commit: v{version}\n" in answers_after
 
     assert (skills / "isolated-review/SKILL.md").is_file()
     assert not (skills / "review").exists()
@@ -138,3 +130,12 @@ def test_update_from_v010_renames_review_skills(tmp_path):
     assert model_line in text
     assert not (skills / "review-personal").exists()
     sh(["git", "check-ignore", "-q", str(moved.relative_to(proj))], proj)
+
+    sh(["git", "add", "-A"], proj)
+    sh(["git", "commit", "-qm", "update"], proj)
+    again = sh(
+        ["uv", "run", "--script", str(REPO / "scripts/scaffold.py"), "update"]
+        + ["--dest", str(proj)],
+        tmp_path,
+    )
+    assert f"already at plugin version v{version} — nothing to update" in again.stdout

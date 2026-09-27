@@ -28,9 +28,12 @@ Pick up a new plugin release with:
 
 ```text
 /plugin marketplace update arhx91-scaffold
+/plugin update scaffold@arhx91-scaffold
 ```
 
-Prerequisites on the machine: `uv`, `git`, and `gh` logged in (`gh auth status` must succeed), because a new project renders the latest published GitHub release of `arhx91/project-scaffold`.
+The plugin version decides the template version: `/scaffold:new-project` renders, and `/scaffold:update-project` updates to, the template release `v<plugin version>`. Updating the plugin is the only way to get a newer template.
+
+Prerequisites on the machine: `uv` and `git`, with HTTPS git credentials for `github.com` while the repo is private (see `gh auth setup-git` above).
 
 ## `/scaffold:new-project` walkthrough
 
@@ -50,9 +53,9 @@ The skill interviews you one question at a time, writes the answers to a temp JS
 | Run `make ci` after rendering? | Stored as `run_ci` (skill-only). Yes is your up-front approval for the fix-until-green loop. |
 | Destination directory | Its parent directory must already exist. |
 
-To render a specific tag or an unreleased checkout (e.g. a release candidate), the skill adds `--ref <tag-or-HEAD> --src <path>` to `scaffold.py new`.
+Without `--ref`, `scaffold.py new` renders tag `v<plugin version>` and first checks that the tag exists (`git ls-remote`); if it does not, it exits 2 before creating anything. To render a specific tag or an unreleased checkout (e.g. a release candidate), the skill adds `--ref <tag-or-HEAD> --src <path>` to `scaffold.py new`.
 
-After rendering, the skill writes only project-owned files (`docs/rules.project.md`, `.claude/rubric.project.md`), installs the git pre-commit hooks with `make hooks`, runs `make ci` if you said yes, and hands you a suggested first commit message and tells you to commit it right away (updates need a committed baseline). It never commits. Start your next Claude Code session inside the new project (`cd <dir> && claude`): project skills such as `/isolated-review` load from the directory a session starts in (and its parents).
+After rendering, the skill writes only project-owned files (`docs/rules.project.md`, `.claude/rubric.project.md`), installs the git pre-commit hooks with `make hooks`, runs `make ci` if you said yes, hands you a suggested first commit message and tells you to commit it right away (updates need a committed baseline). It never commits. Start your next Claude Code session inside the new project (`cd <dir> && claude`): project skills such as `/isolated-review` load from the directory a session starts in (and its parents).
 
 ### What you get
 
@@ -65,7 +68,10 @@ After rendering, the skill writes only project-owned files (`docs/rules.project.
 
 1. The working tree must be clean (`git status --porcelain` empty); copier refuses to update a dirty tree, so commit or stash first.
 2. The skill asks whether to run `make ci` afterwards (your fix-until-green approval).
-3. It creates a branch `scaffold-update-<date>` and runs `uvx copier@9.18.2 update --trust --defaults`, a 3-way merge that leaves inline conflict markers.
+3. It creates a branch `scaffold-update-<date>` and runs `scaffold.py update --dest .`, which reads the project's template version from `_commit` in `.copier-answers.yml` and compares it with the plugin version (plugin version = template version):
+   - project older: it runs copier update to `v<plugin version>` (`--vcs-ref`), a 3-way merge that leaves inline conflict markers;
+   - project equal: "nothing to update" — update the plugin to get a newer template;
+   - project newer, `_commit` unreadable, or the plugin's tag not released yet: exit 2 with the reason, and the skill stops.
 4. It finds conflicts with `git diff --name-only --diff-filter=U` and `grep -rl '<<<<<<< before updating' .`.
 5. After every conflict is resolved, it regenerates `.claude/skills/isolated-review-personal/` if present (`scaffold.py personal-skill --dest .`), then runs `make ci` if approved and hands over a suggested commit message.
 
@@ -113,8 +119,8 @@ Keep the newer version (here the Dependabot side, v7.1.0) and delete the markers
 
 ## Release procedure
 
-1. Bump `version` in both `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (a test asserts they agree) and merge to `main`.
-2. Run the `release` workflow from `main` with the version as input (no `v` prefix), e.g. `gh workflow run release.yml --ref main -f version=0.2.0`.
+1. Bump `version` in both `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (plain `X.Y.Z`; tests assert the format and that they agree) and merge to `main`.
+2. Immediately after merging, run the `release` workflow from `main` with the version as input (no `v` prefix), e.g. `gh workflow run release.yml --ref main -f version=0.2.0`. The marketplace serves `main`, so until the tag exists a freshly installed plugin has no template to render: `scaffold.py` refuses with "has no template release yet".
 3. The workflow runs `make ci` (which asserts both manifests equal the input) and `make e2e`, then creates tag `v<version>` and the GitHub release.
 
 The CI runner image is pinned (`runs-on: ubuntu-24.04` here, `runner_image` in `template/pins.yml` for rendered projects) and bumped by hand: Dependabot does not update `runs-on` labels.
@@ -135,6 +141,9 @@ Repo-level targets: `make lint`, `make test`, `make audit` (secret scan of this 
 - **A project rendered from a dirty template tree cannot be updated.** Its `_commit` names a state that exists in no commit, so `copier update` has no base to diff from. Render only from a release tag or a clean commit.
 - **copier update refuses a dirty tree.** Commit or stash first.
 - **`scaffold.py new` exits 2: "client projects must be rendered from the published template".** A client render with a local `--src` would record your local path in the client's `.copier-answers.yml`; render client projects from `gh:arhx91/project-scaffold` (a release tag).
+- **`/scaffold:update-project` says "update the plugin first".** The project was rendered or updated from a newer template than the installed plugin. Run `/plugin marketplace update arhx91-scaffold`, then `/plugin update scaffold@arhx91-scaffold`, and retry.
+- **"plugin vX has no template release yet".** The plugin was installed from `main` before the release workflow tagged it. Run the release workflow, or reinstall the released plugin.
+- **Re-applying the same template version.** `--ref` does not re-apply a version the project is already on (copier keeps it). Use `copier recopy`, or the abandon steps above and a fresh update.
 - **Private repo: `gh:` render fails to clone.** `gh:arhx91/project-scaffold` resolves to `https://github.com/...`, so the machine needs HTTPS git credentials (e.g. `gh auth setup-git`).
 - **`make audit` red locally but green in CI.** The secret scan covers the working tree, including git-ignored top-level files such as `.env` (third-party site-packages are allowlisted by gitleaks' default config). A real token in a local `.env` turns it red, by design.
 - **First `make audit` is slow or fails offline.** pre-commit fetches the hook repos and bootstraps Go (about 25 s) on the first run, which needs network.

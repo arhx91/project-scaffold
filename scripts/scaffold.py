@@ -2,13 +2,17 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml>=6"]
 # ///
-"""Deterministic logic for /scaffold:new-project (spec §2.2). The skill only interviews and calls this."""
+"""Deterministic logic for /scaffold:new-project and /scaffold:update-project (spec §2.2).
+
+The skills only interview and call this."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import keyword
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +24,15 @@ PACKS_DIR = ROOT / "template/packs"
 PINS = yaml.safe_load((ROOT / "template/pins.yml").read_text())
 COPIER = "copier@" + PINS["copier_version"]["default"]
 DEFAULT_SRC = "gh:arhx91/project-scaffold"
+# plugin version = template version: the installed plugin renders and updates to its own tag
+PLUGIN_VERSION = json.loads((ROOT / ".claude-plugin/plugin.json").read_text())[
+    "version"
+]
+GH_ALIAS = re.compile(r"gh:(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?")
+TEMPLATE_COMMIT = re.compile(
+    r"v(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-\d+-g[0-9a-f]+)?"
+)
+PLUGIN_UPDATE = "/plugin marketplace update arhx91-scaffold, then /plugin update scaffold@arhx91-scaffold"
 # one source with docs/scaffold.md.jinja; tuple because str.startswith takes a tuple, not a list
 REMOTE_PREFIXES = tuple(PINS["remote_src_prefixes"]["default"])
 LOCAL_SRC_REFUSAL = (
@@ -123,24 +136,55 @@ def copier_argv(
     ]
 
 
-def latest_release() -> str:
-    out = subprocess.run(
-        [
-            "gh",
-            "release",
-            "view",
-            "--repo",
-            "arhx91/project-scaffold",
-            "--json",
-            "tagName",
-            "--jq",
-            ".tagName",
-        ],
+def ls_remote_tag(url: str, ref: str) -> int:
+    """Exit code of `git ls-remote --exit-code`: 0 found, 2 no such ref, else unreachable.
+
+    Module-level so the unit tests replace it and never touch the network."""
+    return subprocess.run(
+        ["git", "ls-remote", "--exit-code", "--tags", url, ref],
         capture_output=True,
-        text=True,
-        check=True,
+        # never hang on a credential prompt; a private repo without HTTPS auth fails fast instead
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        check=False,
+    ).returncode
+
+
+def remote_url(src: str) -> str:
+    """copier's `gh:owner/repo` alias as the URL git itself understands; other remotes pass through."""
+    if m := GH_ALIAS.fullmatch(src):
+        return f"https://github.com/{m['repo']}.git"
+    return src
+
+
+def missing_release(src: str) -> str | None:
+    """V3-B1: the marketplace serves main, so a plugin version can be installed before its tag
+    exists. Checked before any side effect; returns the refusal, or None when the tag exists."""
+    tag = f"v{PLUGIN_VERSION}"
+    url = remote_url(src)
+    rc = ls_remote_tag(url, f"refs/tags/{tag}")
+    if rc == 0:
+        return None
+    if rc == 2:
+        return (
+            f"plugin {tag} has no template release yet (tag {tag} missing at {url}) — it was"
+            " installed from an unreleased main; run the release workflow, or reinstall the"
+            " released plugin"
+        )
+    return (
+        f"could not check {url} for tag {tag} (git ls-remote exit {rc}) — check network access"
+        " and HTTPS git credentials (e.g. `gh auth setup-git`)"
     )
-    return out.stdout.strip()
+
+
+def parse_template_version(commit: str) -> tuple[int, int, int]:
+    """`_commit` as copier records it: `v0.1.2`, or the describe form `v0.1.2-2-gc94f9a5` of an
+    untagged render (→ its base version). Anything else is refused, never guessed."""
+    if m := TEMPLATE_COMMIT.fullmatch(commit):
+        return int(m["major"]), int(m["minor"]), int(m["patch"])
+    raise ValueError(
+        f"cannot read the template version from _commit {commit!r} in .copier-answers.yml"
+        " (expected vX.Y.Z or vX.Y.Z-N-g<hash>)"
+    )
 
 
 def personal_review_skill(rendered: str, model: str) -> str:
@@ -171,13 +215,57 @@ def write_overlay(dest: Path, model: str | None) -> list[Path]:
     return [target]
 
 
+def update(dest: Path, ref: str | None, dry_run: bool) -> int:
+    """Bring a project to the installed plugin's template version (or an explicit --ref)."""
+    answers_file = dest / ".copier-answers.yml"
+    if not answers_file.is_file():
+        print(f"{answers_file} not found — not a scaffolded project", file=sys.stderr)
+        return 2
+    recorded = yaml.safe_load(answers_file.read_text()) or {}
+    try:
+        project = parse_template_version(str(recorded.get("_commit", "")))
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    plugin = parse_template_version(f"v{PLUGIN_VERSION}")
+    project_v = "v" + ".".join(map(str, project))
+    if project > plugin:
+        print(
+            f"project is on template {project_v} but the installed plugin is v{PLUGIN_VERSION}"
+            f" — update the plugin first: {PLUGIN_UPDATE}",
+            file=sys.stderr,
+        )
+        return 2
+    if project == plugin and ref is None:
+        print(
+            f"already at plugin version v{PLUGIN_VERSION} — nothing to update. Update the plugin"
+            f" to get a newer template ({PLUGIN_UPDATE}); to redo a bad update use"
+            " `copier recopy` or the abandon steps"
+        )
+        return 0
+    src = str(recorded.get("_src_path", DEFAULT_SRC))
+    if (
+        ref is None
+        and src.startswith(REMOTE_PREFIXES)
+        and (err := missing_release(src))
+    ):
+        print(err, file=sys.stderr)
+        return 2
+    cmd = ["uvx", COPIER, "update", "--trust", "--defaults", "--vcs-ref"]
+    cmd.append(ref or f"v{PLUGIN_VERSION}")
+    if dry_run:
+        print(dest, " ".join(cmd))
+        return 0
+    return subprocess.run(cmd, cwd=dest, check=False).returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     new = sub.add_parser("new")
     new.add_argument("--answers", type=Path, required=True)
     new.add_argument("--dest", type=Path, required=True)
-    new.add_argument("--ref")
+    new.add_argument("--ref", help="template ref; default v<plugin version>")
     new.add_argument("--src", default=DEFAULT_SRC)
     new.add_argument("--dry-run", action="store_true")
     new.add_argument(
@@ -185,6 +273,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="testing only: let a client render use a local --src (records the local path)",
     )
+    upd = sub.add_parser("update")
+    upd.add_argument("--dest", type=Path, required=True)
+    upd.add_argument(
+        "--ref",
+        help="template ref; default v<plugin version>; does not override the"
+        " project-newer-than-plugin refusal",
+    )
+    upd.add_argument("--dry-run", action="store_true")
     ps = sub.add_parser("personal-skill")
     ps.add_argument("--dest", type=Path, required=True)
     args = ap.parse_args(argv)
@@ -195,19 +291,22 @@ def main(argv: list[str] | None = None) -> int:
         ]
         write_overlay(args.dest, model)
         return 0
+    if args.cmd == "update":
+        return update(args.dest, args.ref, args.dry_run)
 
     answers = json.loads(args.answers.read_text())
     if errors := validate(answers):
         print("\n".join(errors), file=sys.stderr)
         return 2
-    if (
-        answers.get("audience") == "client"
-        and not args.src.startswith(REMOTE_PREFIXES)
-        and not args.allow_local_src
-    ):
+    remote = args.src.startswith(REMOTE_PREFIXES)
+    if answers.get("audience") == "client" and not remote and not args.allow_local_src:
         print(LOCAL_SRC_REFUSAL, file=sys.stderr)
         return 2
-    ref = args.ref or latest_release()
+    # before git init / bootstrap: a missing tag must not leave a half-made destination
+    if args.ref is None and remote and (err := missing_release(args.src)):
+        print(err, file=sys.stderr)
+        return 2
+    ref = args.ref or f"v{PLUGIN_VERSION}"
     # steps run with cwd=dest.parent: a relative local --src must be anchored to the caller's cwd
     src = str(Path(args.src).resolve()) if Path(args.src).exists() else args.src
     steps: list[tuple[Path, list[str]]] = [

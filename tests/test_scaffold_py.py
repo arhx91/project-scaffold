@@ -3,7 +3,7 @@ import json
 import subprocess
 
 import pytest
-from helpers import REPO, render
+from helpers import REPO, remote_src_prefixes, render
 
 spec = importlib.util.spec_from_file_location("scaffold", REPO / "scripts/scaffold.py")
 sc = importlib.util.module_from_spec(spec)
@@ -276,15 +276,7 @@ def test_client_render_from_local_src_allowed_with_flag(tmp_path, monkeypatch, c
     assert f" {(tmp_path / 'work/tmpl').resolve()} " in copier_line
 
 
-def _pinned_remote_prefixes() -> list[str]:
-    import yaml
-
-    return yaml.safe_load((REPO / "template/pins.yml").read_text())[
-        "remote_src_prefixes"
-    ]["default"]
-
-
-@pytest.mark.parametrize("prefix", _pinned_remote_prefixes())
+@pytest.mark.parametrize("prefix", remote_src_prefixes())
 def test_every_pinned_prefix_is_remote_on_both_sides(tmp_path, capsys, prefix):
     """scaffold.py and docs/scaffold.md.jinja must classify every pinned prefix as remote."""
     import jinja2
@@ -299,6 +291,284 @@ def test_every_pinned_prefix_is_remote_on_both_sides(tmp_path, capsys, prefix):
         agent_layer=True,
         claude_commits="never",
         copier_version="9.18.2",
-        remote_src_prefixes=_pinned_remote_prefixes(),
+        remote_src_prefixes=remote_src_prefixes(),
     )
     assert f"`{src}`" in out
+
+
+# --- v0.1.3: the plugin's own version decides the template version ---------------------------
+
+PLUGIN_V = json.loads((REPO / ".claude-plugin/plugin.json").read_text())["version"]
+# captured at import, before the autouse _no_network fixture replaces it
+REAL_LS_REMOTE_TAG = sc.ls_remote_tag
+MISSING_TAG = "has no template release yet"
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """Unit tests never reach a remote: an un-faked ls-remote call fails the test."""
+
+    def refuse(url, tag):
+        raise AssertionError(f"unexpected ls-remote {url} {tag}")
+
+    monkeypatch.setattr(sc, "ls_remote_tag", refuse)
+
+
+def _fake_ls_remote(monkeypatch, rc: int) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+
+    def fake(url, tag):
+        calls.append((url, tag))
+        return rc
+
+    monkeypatch.setattr(sc, "ls_remote_tag", fake)
+    return calls
+
+
+def test_plugin_version_read_from_plugin_json():
+    assert sc.PLUGIN_VERSION == PLUGIN_V
+
+
+def test_new_without_ref_renders_the_plugin_version(tmp_path, monkeypatch, capsys):
+    calls = _fake_ls_remote(monkeypatch, 0)
+    af = _answers_file(tmp_path)
+    argv = ["new", "--answers", str(af), "--dest", str(tmp_path / "d"), "--dry-run"]
+    assert sc.main(argv) == 0
+    copier_line = next(
+        ln for ln in capsys.readouterr().out.splitlines() if "copier@" in ln
+    )
+    assert f" --vcs-ref v{PLUGIN_V} " in copier_line
+    # presence sibling: the pre-check asked the published repo for exactly that tag
+    assert calls == [
+        ("https://github.com/arhx91/project-scaffold.git", f"refs/tags/v{PLUGIN_V}")
+    ]
+
+
+def test_scaffold_py_no_longer_asks_gh_for_the_latest_release():
+    assert not hasattr(sc, "latest_release")
+
+
+@pytest.mark.parametrize(
+    ("commit", "want"),
+    [
+        ("v0.1.2", (0, 1, 2)),
+        ("v0.1.1-3-gabc123", (0, 1, 1)),
+        ("v10.20.30", (10, 20, 30)),
+    ],
+)
+def test_parse_template_version(commit, want):
+    assert sc.parse_template_version(commit) == want
+
+
+@pytest.mark.parametrize(
+    "commit", ["c94f9a5", "0.1.2", "v0.1", "v0.1.2rc1", "v0.1.2-dirty", "", "vX.Y.Z"]
+)
+def test_parse_template_version_refuses_garbage(commit):
+    with pytest.raises(ValueError, match="cannot read the template version"):
+        sc.parse_template_version(commit)
+
+
+@pytest.mark.parametrize(
+    ("src", "url"),
+    [
+        (
+            "gh:arhx91/project-scaffold",
+            "https://github.com/arhx91/project-scaffold.git",
+        ),
+        ("https://example.com/x/y.git", "https://example.com/x/y.git"),
+        ("git@github.com:x/y.git", "git@github.com:x/y.git"),
+    ],
+)
+def test_remote_url(src, url):
+    assert sc.remote_url(src) == url
+
+
+def test_new_missing_tag_stops_before_any_side_effect(tmp_path, monkeypatch, capsys):
+    """V3-B1: a plugin installed from unreleased main must not half-make the destination."""
+    calls = _fake_ls_remote(monkeypatch, 2)
+
+    def spy(cmd, **kw):
+        raise AssertionError(f"side effect attempted: {cmd}")
+
+    monkeypatch.setattr(sc.subprocess, "run", spy)
+    af = _answers_file(tmp_path)
+    dest = tmp_path / "d"
+    assert sc.main(["new", "--answers", str(af), "--dest", str(dest)]) == 2
+    err = capsys.readouterr().err
+    assert f"plugin v{PLUGIN_V} {MISSING_TAG}" in err and "release workflow" in err
+    assert calls  # presence sibling: the check ran
+    assert not dest.exists() and not (tmp_path / ".d-answers.json").exists()
+
+
+def test_new_missing_tag_refused_in_dry_run_too(tmp_path, monkeypatch, capsys):
+    _fake_ls_remote(monkeypatch, 2)
+    af = _answers_file(tmp_path)
+    argv = ["new", "--answers", str(af), "--dest", str(tmp_path / "d"), "--dry-run"]
+    assert sc.main(argv) == 2
+    captured = capsys.readouterr()
+    assert MISSING_TAG in captured.err and "git init" not in captured.out
+
+
+def test_new_unreachable_remote_is_not_reported_as_missing_tag(
+    tmp_path, monkeypatch, capsys
+):
+    _fake_ls_remote(monkeypatch, 128)
+    af = _answers_file(tmp_path)
+    argv = ["new", "--answers", str(af), "--dest", str(tmp_path / "d"), "--dry-run"]
+    assert sc.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "could not check" in err and MISSING_TAG not in err
+
+
+def test_new_explicit_ref_or_local_src_skips_the_tag_check(tmp_path, capsys):
+    # the autouse _no_network fixture fails the test if ls-remote is called
+    assert _run_new(tmp_path, OK, "gh:arhx91/project-scaffold") == 0  # --ref HEAD
+    af = tmp_path / "answers.json"
+    argv = ["new", "--answers", str(af), "--dest", str(tmp_path / "d2")]
+    assert sc.main([*argv, "--src", str(REPO), "--dry-run"]) == 0
+    assert f"--vcs-ref v{PLUGIN_V} {REPO}" in capsys.readouterr().out
+
+
+def _project(tmp_path, commit: str, src: str = "gh:arhx91/project-scaffold"):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".copier-answers.yml").write_text(
+        f"# Changes here will be overwritten by Copier\n_commit: {commit}\n_src_path: {src}\n"
+    )
+    return proj
+
+
+def _older(version: str) -> str:
+    major, minor, patch = (int(x) for x in version.split("."))
+    return f"v{major}.{minor}.{patch - 1}" if patch else f"v{major}.{minor - 1}.9"
+
+
+def test_update_older_project_runs_copier_at_the_plugin_version(
+    tmp_path, monkeypatch, capsys
+):
+    calls = _fake_ls_remote(monkeypatch, 0)
+    proj = _project(tmp_path, _older(PLUGIN_V))
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    copier_cmd = f"uvx {sc.COPIER} update --trust --defaults --vcs-ref v{PLUGIN_V}"
+    assert out == [f"{proj} {copier_cmd}"]  # cwd is the project
+    assert calls == [
+        ("https://github.com/arhx91/project-scaffold.git", f"refs/tags/v{PLUGIN_V}")
+    ]
+
+
+def test_update_describe_form_of_older_version_updates(tmp_path, monkeypatch, capsys):
+    _fake_ls_remote(monkeypatch, 0)
+    proj = _project(tmp_path, _older(PLUGIN_V) + "-2-gc94f9a5")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    assert f"--vcs-ref v{PLUGIN_V}" in capsys.readouterr().out
+
+
+def test_update_equal_version_has_nothing_to_do(tmp_path, capsys):
+    proj = _project(tmp_path, f"v{PLUGIN_V}")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert f"already at plugin version v{PLUGIN_V} — nothing to update" in captured.out
+    assert (
+        "/plugin marketplace update" in captured.out and "copier recopy" in captured.out
+    )
+    assert "copier@" not in captured.out
+
+
+def test_update_newer_project_asks_to_update_the_plugin(tmp_path, capsys):
+    proj = _project(tmp_path, "v999.0.0")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
+    captured = capsys.readouterr()
+    assert (
+        f"project is on template v999.0.0 but the installed plugin is v{PLUGIN_V}"
+        in captured.err
+    )
+    assert "/plugin update scaffold@arhx91-scaffold" in captured.err
+    assert "copier@" not in captured.out
+
+
+def test_update_unparseable_commit_refused(tmp_path, capsys):
+    proj = _project(tmp_path, "c94f9a5")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
+    assert "cannot read the template version" in capsys.readouterr().err
+
+
+def test_update_without_answers_file_refused(tmp_path, capsys):
+    (tmp_path / "proj").mkdir()
+    assert sc.main(["update", "--dest", str(tmp_path / "proj"), "--dry-run"]) == 2
+    assert ".copier-answers.yml" in capsys.readouterr().err
+
+
+def test_update_missing_tag_refused(tmp_path, monkeypatch, capsys):
+    _fake_ls_remote(monkeypatch, 2)
+    proj = _project(tmp_path, _older(PLUGIN_V))
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
+    captured = capsys.readouterr()
+    assert MISSING_TAG in captured.err and "copier@" not in captured.out
+
+
+def test_update_local_src_skips_the_tag_check(tmp_path, capsys):
+    proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    assert f"--vcs-ref v{PLUGIN_V}" in capsys.readouterr().out
+
+
+def test_update_explicit_ref_runs_copier_at_that_ref_and_skips_the_tag_check(
+    tmp_path, capsys
+):
+    proj = _project(tmp_path, f"v{PLUGIN_V}")
+    argv = ["update", "--dest", str(proj), "--ref", "HEAD", "--dry-run"]
+    assert sc.main(argv) == 0
+    assert "--vcs-ref HEAD" in capsys.readouterr().out
+
+
+def test_update_relative_dest_runs_copier_in_the_project(tmp_path, monkeypatch):
+    proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
+    ran = []
+
+    def fake_run(cmd, **kw):
+        ran.append((kw["cwd"], cmd))
+        return subprocess.CompletedProcess(cmd, 3)
+
+    monkeypatch.setattr(sc.subprocess, "run", fake_run)
+    monkeypatch.chdir(proj)  # update-project calls it with --dest .
+    assert (
+        sc.main(["update", "--dest", "."]) == 3
+    )  # copier's exit code is passed through
+    assert ran and ran[0][0] == proj.resolve() and "update" in ran[0][1]
+
+
+def _git(*args: str, cwd) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ]
+        + ["-c", "tag.gpgsign=false", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_missing_tag_precheck_against_a_real_repo(tmp_path, monkeypatch):
+    """V3-B1 with the real `git ls-remote` against a local tmp repo (offline; the other unit tests
+    fake it): 0 tagged, 2 missing, other exit codes (unreachable) not reported as a missing release."""
+    monkeypatch.setattr(sc, "ls_remote_tag", REAL_LS_REMOTE_TAG)
+    tag = f"refs/tags/v{PLUGIN_V}"
+    repo = tmp_path / "tmpl"
+    _git("init", "-q", str(repo), cwd=tmp_path)
+    _git("commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
+    assert sc.ls_remote_tag(str(repo), tag) == 2
+    assert MISSING_TAG in sc.missing_release(str(repo))
+    _git("tag", f"v{PLUGIN_V}", cwd=repo)
+    assert sc.ls_remote_tag(str(repo), tag) == 0
+    assert sc.missing_release(str(repo)) is None
+    nowhere = str(tmp_path / "nowhere")
+    assert sc.ls_remote_tag(nowhere, tag) not in (0, 2)
+    assert "could not check" in sc.missing_release(nowhere)
