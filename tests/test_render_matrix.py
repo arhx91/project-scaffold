@@ -10,6 +10,7 @@ from helpers import (
     PERSONAL_MARKERS,
     REPO,
     ownership,
+    remote_src_prefixes,
     render,
     rendered_files,
     spec_for,
@@ -306,9 +307,7 @@ def test_scaffold_doc_src_path_only_when_remote(src, shown):
         agent_layer=True,
         claude_commits="never",
         copier_version="9.18.2",
-        remote_src_prefixes=yaml.safe_load((REPO / "template/pins.yml").read_text())[
-            "remote_src_prefixes"
-        ]["default"],
+        remote_src_prefixes=remote_src_prefixes(),
     )
     assert shown in out
     assert "/home/someone" not in out

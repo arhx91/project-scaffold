@@ -3,7 +3,15 @@ import re
 
 import pytest
 import yaml
-from helpers import ALLOWLIST, PERSONAL_MARKERS, REPO, load_yaml_docs, ownership, render
+from helpers import (
+    ALLOWLIST,
+    PERSONAL_MARKERS,
+    REPO,
+    load_yaml_docs,
+    ownership,
+    remote_src_prefixes,
+    render,
+)
 
 PACKS_DIR = REPO / "template/packs"
 AGENT_DIR = REPO / "template/project/{% if agent_layer %}.claude{% endif %}"
@@ -180,17 +188,53 @@ def test_plugin_skill_script_paths_exist():
     assert found  # presence sibling: the check examined at least one path
 
 
+def _load_scaffold_py():
+    spec = importlib.util.spec_from_file_location(
+        "scaffold", REPO / "scripts/scaffold.py"
+    )
+    sc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sc)
+    return sc
+
+
 def test_plugin_skills_copier_pin_matches_pins_yml():
+    """V3-I1: the copier pin's single source is scaffold.py's COPIER (read from pins.yml); the
+    skills no longer name it, so docs may mention it but never a different one."""
     pin = f"copier@{load_yaml_docs(REPO / 'template/pins.yml')[0]['copier_version']['default']}"
-    update = (SKILLS_DIR / "update-project/SKILL.md").read_text()
-    assert pin in update
-    readme = (REPO / "README.md").read_text()
-    assert pin in readme  # presence sibling for the README
-    files = {
+    assert (
+        _load_scaffold_py().COPIER == pin
+    )  # presence sibling: the one source carries the pin
+    texts = {
         name: (SKILLS_DIR / name / "SKILL.md").read_text() for name in PLUGIN_SKILLS
     }
-    for name, text in {**files, "README.md": readme}.items():
+    texts["README.md"] = (REPO / "README.md").read_text()
+    for name, text in texts.items():
         assert set(re.findall(r"copier@[\w.]+", text)) <= {pin}, name
+
+
+GH_RELEASE = re.compile(r"latest_release|gh release")
+CODE_SPAN = re.compile(r"`([^`\n]+)`")
+COPIER_UPDATE = re.compile(r"copier(?:@[\w.]+)?\s+update")
+
+
+def _raw_copier_update(text: str) -> list[str]:
+    """Code spans that call copier update; prose such as "copier refuses to update" is fine."""
+    return [c for c in CODE_SPAN.findall(text) if COPIER_UPDATE.search(c)]
+
+
+def test_template_ref_never_comes_from_the_latest_release():
+    """Plugin version = template version: nothing asks GitHub for the newest release any more."""
+    files = [*(REPO / "scripts").rglob("*.py"), *SKILLS_DIR.rglob("*.md")]
+    assert len(files) >= 3
+    for f in files:
+        assert not GH_RELEASE.search(f.read_text()), f
+
+
+def test_update_skill_updates_through_scaffold_py():
+    """A raw `copier update` takes the newest template, whatever plugin is installed."""
+    text = (SKILLS_DIR / "update-project/SKILL.md").read_text()
+    assert "scripts/scaffold.py update --dest ." in text  # presence sibling
+    assert _raw_copier_update(text) == []
 
 
 def test_runner_image_pinned_everywhere():
@@ -252,22 +296,11 @@ def test_scaffold_doc_updating_needs_committed_tree(tmp_path, agent_layer):
     assert DOC_FIRST_COMMIT in updating
 
 
-def _remote_prefixes() -> tuple[str, ...]:
-    return tuple(
-        load_yaml_docs(REPO / "template/pins.yml")[0]["remote_src_prefixes"]["default"]
-    )
-
-
 def test_remote_prefixes_have_one_source():
     """pins.yml owns the remote-prefix list; scaffold.py and scaffold.md.jinja both read it."""
-    prefixes = _remote_prefixes()
+    prefixes = remote_src_prefixes()
     assert "gh:" in prefixes  # presence sibling: the pin exists and carries the default
-    spec = importlib.util.spec_from_file_location(
-        "scaffold", REPO / "scripts/scaffold.py"
-    )
-    sc = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sc)
-    assert sc.REMOTE_PREFIXES == prefixes
+    assert _load_scaffold_py().REMOTE_PREFIXES == prefixes
     scanned = [
         REPO / "scripts/scaffold.py",
         *(p for p in (REPO / "template").rglob("*") if p.is_file()),
@@ -276,4 +309,37 @@ def test_remote_prefixes_have_one_source():
     assert len(scanned) > 10
     for f in scanned:
         text = f.read_text(errors="ignore")
+        # quote-bounded on purpose: it catches a re-hardcoded prefix literal ('gh:' / "gh:"), not
+        # prose or a full source such as "gh:arhx91/project-scaffold" (DEFAULT_SRC, the docs)
         assert "'gh:'" not in text and '"gh:"' not in text, f
+
+
+def _readme_section(heading: str) -> str:
+    readme = (REPO / "README.md").read_text()
+    return readme.split(f"\n## {heading}", 1)[1].split("\n## ", 1)[0]
+
+
+def test_readme_documents_plugin_version_equals_template_version():
+    """V3-I2: raw `copier update` without --vcs-ref reproduces the skew for plugin users."""
+    update = _readme_section("`/scaffold:update-project` walkthrough")
+    assert "scaffold.py update --dest ." in update
+    assert "plugin version = template version" in update
+    assert _raw_copier_update(update) == []
+    readme = (REPO / "README.md").read_text()
+    assert (
+        "gh auth status" not in readme
+    )  # `new` no longer asks gh for the latest release
+    assert "gh auth setup-git" in _readme_section("Install and update the plugin")
+    release = _readme_section("Release procedure").lower()
+    assert "immediately after merging" in release
+    assert "update the plugin first" in _readme_section("Troubleshooting")
+
+
+@pytest.mark.parametrize("agent_layer", [True, False])
+def test_scaffold_doc_updating_points_plugin_users_at_the_skill(tmp_path, agent_layer):
+    p = render(tmp_path / "p", audience="client", agent_layer=agent_layer)
+    updating = (p / "docs/scaffold.md").read_text().split("## Updating", 1)[1]
+    updating = updating.split("\n## ", 1)[0]
+    assert "update --trust --defaults" in updating  # projects without the plugin
+    pinned = "pins the template to the plugin version"
+    assert (pinned in updating) is agent_layer

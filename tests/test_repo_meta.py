@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -19,6 +20,13 @@ def _versions() -> tuple[str, str]:
 def test_manifest_versions_agree():
     plugin_v, market_v = _versions()
     assert plugin_v == market_v
+
+
+def test_plugin_version_is_plain_semver():
+    """scaffold.py turns the plugin version into the template tag v<X.Y.Z> and compares it with
+    the project's _commit as an int tuple; a suffix (rc1, dev) would break both."""
+    plugin_v, _ = _versions()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", plugin_v), plugin_v
 
 
 def test_manifest_version_matches_release_input():

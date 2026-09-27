@@ -57,6 +57,12 @@ def render(dst: Path, **answers) -> Path:
     return dst
 
 
+def remote_src_prefixes() -> tuple[str, ...]:
+    """pins.yml's remote_src_prefixes: the one list scaffold.py and docs/scaffold.md.jinja share."""
+    pins = yaml.safe_load((REPO / "template/pins.yml").read_text())
+    return tuple(pins["remote_src_prefixes"]["default"])
+
+
 def ownership() -> dict[str, list[str]]:
     return yaml.safe_load((REPO / "template/ownership.yml").read_text())
 
