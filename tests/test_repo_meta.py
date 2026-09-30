@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from helpers import load_yaml_docs, version_tuple
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -27,6 +28,20 @@ def test_plugin_version_is_plain_semver():
     the project's _commit as an int tuple; a suffix (rc1, dev) would break both."""
     plugin_v, _ = _versions()
     assert re.fullmatch(r"\d+\.\d+\.\d+", plugin_v), plugin_v
+
+
+def test_migration_versions_not_ahead_of_the_plugin():
+    """R15: the upper bound of D17's (previous release, HEAD]: no migration for a version this plugin is not."""
+    plugin_v, _ = _versions()
+    versions = {
+        e["version"]
+        for e in yaml.safe_load((REPO / "template/migrations.yml").read_text())
+    }
+    versions |= {
+        m["version"] for m in load_yaml_docs(REPO / "copier.yml")[0]["_migrations"]
+    }
+    assert "v0.2.0" in versions  # presence sibling
+    assert [v for v in versions if version_tuple(v) > version_tuple(plugin_v)] == []
 
 
 def test_manifest_version_matches_release_input():

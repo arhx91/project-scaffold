@@ -1,4 +1,4 @@
-- **Parse at the IO border; config only through `Settings`.** Untyped values inside the program are where bugs hide. Enforced by: gate(make python-lint).
-- **Log only through `get_logger()`; one place configures logging.** Two configurations silently disagree. Enforced by: gate(make python-lint).
-- **No blind `except`.** A broad catch reports the wrong failure. Enforced by: gate(make python-lint).
+- **Parse at the IO border; config only through `Settings`.** Untyped values inside the program are where bugs hide. Enforced by: gate(make scaffold-python-lint).
+- **Log only through `get_logger()`; one place configures logging.** Two configurations silently disagree. Enforced by: gate(make scaffold-python-lint).
+- **No blind `except`.** A broad catch reports the wrong failure. Enforced by: gate(make scaffold-python-lint).
 - **ty stays exact-pinned and the canary stays red-capable.** A type gate that stopped flagging errors is green for the wrong reason. Enforced by: test(tests/canary/typegate.py).

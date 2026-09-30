@@ -1,7 +1,0 @@
-{%- if claude_commits == 'never' -%}
-{"permissions": {"deny": ["Bash(git commit *)"]}}
-{%- elif claude_commits == 'ask' -%}
-{"permissions": {"ask": ["Bash(git commit *)"]}}
-{%- else -%}
-{}
-{%- endif %}

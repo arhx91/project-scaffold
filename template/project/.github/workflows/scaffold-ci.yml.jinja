@@ -1,4 +1,4 @@
-name: ci
+name: scaffold-ci
 on:
   pull_request:
   push:
@@ -8,7 +8,7 @@ concurrency:
   group: {% raw %}${{ github.workflow }}-${{ github.ref }}{% endraw %}
   cancel-in-progress: true
 jobs:
-  ci:
+  scaffold-ci:
     runs-on: {{ runner_image }}
     permissions:
       contents: read
@@ -20,4 +20,4 @@ jobs:
 {%- for p in packs %}
 {% include pathjoin('template', 'packs', p, 'ci-setup.yml.jinja') %}
 {%- endfor %}
-      - run: make ci
+      - run: make scaffold-ci

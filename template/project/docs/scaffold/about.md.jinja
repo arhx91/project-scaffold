@@ -1,0 +1,32 @@
+# About this scaffold
+
+{% set src = _copier_answers._src_path %}{% set ns = namespace(remote=false) %}{% for p in remote_src_prefixes %}{% set ns.remote = ns.remote or src.startswith(p) %}{% endfor %}Generated from {% if ns.remote %}`{{ src }}`{% else %}a local checkout of project-scaffold{% endif %} at `{{ _copier_answers._commit }}` with packs: {{ packs | join(', ') if packs else 'none (core only)' }}.
+
+Your answers are recorded in `.copier-answers.scaffold.yml`; copier reads them on update — do not edit by hand.
+
+## Prerequisites
+uv, git and make. On Windows, work inside WSL: native Windows is not supported. Everything else is installed by `make` targets through uv. Run `make scaffold-hooks` once after cloning to install the git pre-commit hooks.
+
+## Updating
+{% if agent_layer %}With the scaffold plugin installed, run `/scaffold:update-project`: it pins the template to the plugin version, so the update and the plugin's skills stay in step (update the plugin to get a newer template). Without the plugin, run `uvx copier@{{ copier_version }} update --trust --defaults -a .copier-answers.scaffold.yml`.{% else %}Run `uvx copier@{{ copier_version }} update --trust --defaults -a .copier-answers.scaffold.yml`.{% endif %} Updates need a clean, committed tree — commit the initial render before the first update. Copier can leave conflict markers and still exit 0; `make scaffold-guard` fails until every one is resolved.
+
+## Secret scan
+`make scaffold-audit` scans the whole working tree, including files that git ignores such as `.env`: a real token in a local `.env` turns it red. The first run needs network (pre-commit fetches the hook repos and bootstraps Go).
+
+## File classes
+Every path the scaffold writes is in exactly one class.
+- **Owned** — changed only by a template update, except version pins bumped by Dependabot: `.copier-answers.scaffold.yml`, `scaffold.mk`, `.github/workflows/scaffold-ci.yml`, `docs/scaffold/constitution.md`, `docs/scaffold/testing.md`, `docs/scaffold/about.md`, `scripts/scaffold/**`{% if agent_layer %}, `.claude/agents/scaffold-reviewer.md`, `.claude/skills/isolated-review/**`, `.claude/rules/scaffold-*.md`{% endif %}{% if 'python' in packs %}, `ruff.toml`, `ty.toml`, `pytest.ini`, `src/*/_scaffold/**`, `tests/canary/**`{% endif %}.
+- **Managed** — only the text between the `>>> scaffold:<part>` markers is the scaffold's; the rest is yours: `Makefile`, `.gitignore`, `.pre-commit-config.yaml`, `.github/dependabot.yml`, `.github/PULL_REQUEST_TEMPLATE.md`{% if agent_layer %}, `CLAUDE.md`, `.claude/settings.json` (only the entries in `scripts/scaffold/settings.lines`){% endif %}.
+- **Seed** — created once if missing, and not overwritten by an update: `docs/scaffold/rules.project.md`, `{{ decisions_dir }}/**`, `docs/handovers/**`, `README.md`{% if agent_layer %}, `.claude/rubric.project.md`{% endif %}{% if 'python' in packs %}, `scrub_keys.txt`, `src/*/settings.py`, `tests/conftest.py`, `tests/test_logging_setup.py`{% endif %}. One exception: with a decisions folder other than `docs/decisions`, an update can merge an edited record in that folder with the template's version, but nothing is lost and the update reports every conflict.
+- **Framework** — created once by the pack bootstrap, never rendered{% if 'python' in packs %}: `pyproject.toml`, `uv.lock`, `.python-version`, `src/*/__init__.py`{% else %}: none in a core-only project{% endif %}.
+{%- if agent_layer %}
+- **Local** — written by the plugin, ignored by git: `.claude/skills/isolated-review-personal/**`.
+{%- endif %}
+
+## Extension points
+Your own `Makefile` (anywhere above the scaffold block) · `docs/scaffold/rules.project.md` (rules, omissions){% if agent_layer %} · `.claude/rubric.project.md` (review rubric){% endif %}.
+{%- if agent_layer and claude_commits == 'ask' %}
+
+## Permissions note
+Commit prompts are `ask`; a personal `settings.local.json` cannot silence them (deny → ask → allow across scopes).
+{%- endif %}

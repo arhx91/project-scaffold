@@ -1,0 +1,32 @@
+# One entry per path a release stops rendering (spec §5.1, D17); tests/test_migrations.py fails on a path the
+# previous release tag rendered that is missing here. scripts/migrate.py reads this file in both stages.
+#   move     before-stage `git mv path to` when path exists and `to` does not, for a source that is edited OR has
+#            no pristine.json hash (a plain `copier update`); a source equal to its hash stays for copier to
+#            replace. copier has no base for the new path (it merges against an empty file), so a moved owned file
+#            ends in a whole-file conflict that update reports, not a 3-way merge; a moved seed (rules.project.md)
+#            is kept as it is through _skip_if_exists, with no conflict
+#   restore  after-stage: write the file back from HEAD when copier deleted it; untouched v0.1.x forms
+#            (sha256 in <git-dir>/scaffold/pristine.json) are replaced by the fresh form
+#   delete   after-stage: remove the old path
+#   fold     after-stage: restore, move its content (beyond the shipped header) into `to`, delete it
+# performed_by: scaffold.py — done by scaffold.py before copier runs; declarative only, skipped by migrate.py
+- {version: v0.2.0, path: .copier-answers.yml, action: move, to: .copier-answers.scaffold.yml, performed_by: scaffold.py}
+- {version: v0.2.0, path: docs/constitution.md, action: move, to: docs/scaffold/constitution.md}
+- {version: v0.2.0, path: docs/testing.md, action: move, to: docs/scaffold/testing.md}
+- {version: v0.2.0, path: docs/scaffold.md, action: move, to: docs/scaffold/about.md}
+- {version: v0.2.0, path: docs/rules.project.md, action: move, to: docs/scaffold/rules.project.md}
+- {version: v0.2.0, path: scripts/guard.py, action: move, to: scripts/scaffold/guard.py}
+- {version: v0.2.0, path: scripts/review-diff.sh, action: move, to: scripts/scaffold/review-diff.sh}
+- {version: v0.2.0, path: .github/workflows/ci.yml, action: move, to: .github/workflows/scaffold-ci.yml}
+- {version: v0.2.0, path: .claude/agents/reviewer.md, action: move, to: .claude/agents/scaffold-reviewer.md}
+- {version: v0.2.0, path: .claude/rules/python.md, action: move, to: .claude/rules/scaffold-python.md}
+- {version: v0.2.0, path: scripts/sync_gitignore.py, action: delete}
+- {version: v0.2.0, path: scripts/gitignore.lines, action: delete}
+- {version: v0.2.0, path: Makefile, action: restore}
+- {version: v0.2.0, path: CLAUDE.md, action: restore}
+- {version: v0.2.0, path: .gitignore, action: restore}
+- {version: v0.2.0, path: .pre-commit-config.yaml, action: restore}
+- {version: v0.2.0, path: .claude/settings.json, action: restore}
+- {version: v0.2.0, path: .github/dependabot.yml, action: restore}
+- {version: v0.2.0, path: .github/PULL_REQUEST_TEMPLATE.md, action: restore}
+- {version: v0.2.0, path: project.mk, action: fold, to: Makefile}

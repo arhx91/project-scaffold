@@ -1,35 +1,43 @@
-template:
-  - .copier-answers.yml
-  - Makefile
-  - .github/**
-  - .pre-commit-config.yaml
-  - CLAUDE.md
-  - .claude/settings.json
-  - .claude/agents/**
+# Five classes (spec §1.2); every path the scaffold writes is in exactly one. seed == ⋃ _skip_if_exists.
+owned:        # rendered by copier; changed only by a template update (3-way merged)
+  - .copier-answers.scaffold.yml
+  - scaffold.mk
+  - .github/workflows/scaffold-ci.yml
+  - .claude/agents/scaffold-reviewer.md
   - .claude/skills/isolated-review/**
-  - .claude/rules/**
-  - docs/constitution.md
-  - docs/testing.md
-  - docs/scaffold.md
-  - scripts/**
+  - .claude/rules/scaffold-*.md
+  - docs/scaffold/constitution.md
+  - docs/scaffold/testing.md
+  - docs/scaffold/about.md
+  - scripts/scaffold/**
   - ruff.toml
   - ty.toml
   - pytest.ini
   - src/*/_scaffold/**
   - tests/canary/**
-project:
-  - project.mk
-  - docs/rules.project.md
+managed:      # written only by scripts/scaffold/sync_blocks.py; only the scaffold:<part> blocks are ours
+  - Makefile
+  - .gitignore
+  - .pre-commit-config.yaml
+  - .github/dependabot.yml
+  - .github/PULL_REQUEST_TEMPLATE.md
+  - CLAUDE.md
+  - .claude/settings.json
+seed:         # rendered once if missing (copier _skip_if_exists); never merged
+  - docs/scaffold/rules.project.md
   - .claude/rubric.project.md
-  - docs/decisions/**
+  - "{{ decisions_dir | default('docs/decisions', true) }}/**"
   - docs/handovers/**
   - README.md
   - scrub_keys.txt
   - src/*/settings.py
   - tests/conftest.py
   - tests/test_logging_setup.py
-framework:
+framework:    # created once by scaffold.py (a pack bootstrap or adopt); never rendered, but a pack migration can bump
+              # its pinned dev tools in pyproject.toml/uv.lock (bump_tools.py)
   - pyproject.toml
   - uv.lock
   - .python-version
   - src/*/__init__.py
+local:        # written by the plugin, gitignored
+  - .claude/skills/isolated-review-personal/**

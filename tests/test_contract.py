@@ -1,16 +1,29 @@
-import importlib.util
+import fnmatch
+import json
 import re
+import shutil
+import subprocess
+import textwrap
+from pathlib import Path, PureWindowsPath
 
+import jinja2
 import pytest
 import yaml
+from copier._main import Worker
 from helpers import (
     ALLOWLIST,
+    BASE_ANSWERS,
     PERSONAL_MARKERS,
     REPO,
+    load_module,
     load_yaml_docs,
     ownership,
+    previous_tag,
     remote_src_prefixes,
     render,
+    rendered_files,
+    spec_for,
+    version_tuple,
 )
 
 PACKS_DIR = REPO / "template/packs"
@@ -29,9 +42,168 @@ def _skip_if_exists_union() -> set[str]:
 
 
 def test_ownership_invariant():
-    """⋃ _skip_if_exists == project ∪ framework (spec §2.4, equality not subset)."""
-    own = ownership()
-    assert _skip_if_exists_union() == set(own["project"]) | set(own["framework"])
+    """Nit (whole-spec review): ⋃ _skip_if_exists == seed, equality not subset."""
+    own = ownership(decisions_dir=None)
+    assert list(own) == ["owned", "managed", "seed", "framework", "local"]
+    assert "README.md" in own["seed"]  # presence sibling
+    assert _skip_if_exists_union() == set(own["seed"])
+
+
+def test_skip_if_exists_rendered_without_answers_stays_narrow(tmp_path):
+    """Critical (Task 15 e2e): copier 9.18.2 caches Worker.match_skip on its first call, which in an update can
+    come before the answers load (files_removed, _main.py:1455). A templated pattern then renders with no
+    answers, and `{{ decisions_dir }}/**` became `/**`: `git apply` excluded every edited file, exit 0.
+
+    The answer-less matcher must agree with the default-answers matcher on every path of a fresh default render
+    and on synthetic paths, so a partial collapse (`{{ pkg }}/tests/**` -> `/tests/**`) fails too. Both are
+    copier's own Worker, so the Jinja env, Undefined and path matcher are the real ones. The template is copied
+    without .git, so copier reads it in place instead of cloning."""
+    src = tmp_path / "src"
+    shutil.copytree(REPO / "template", src / "template")
+    shutil.copy2(REPO / "copier.yml", src / "copier.yml")
+    fresh = tmp_path / "fresh"
+    with Worker(
+        src_path=str(src),
+        dst_path=fresh,
+        data=BASE_ANSWERS,
+        defaults=True,
+        skip_tasks=True,
+        unsafe=True,
+        quiet=True,
+    ) as answered:
+        answered.run_copy()
+        assert answered.answers.combined["decisions_dir"] == "docs/decisions"
+        # built afresh, after the answers loaded (not the cached property)
+        with_answers = answered._path_matcher(
+            map(answered._render_string, answered.all_skip_if_exists)
+        )
+    rendered_paths = rendered_files(fresh)
+    # presence sibling: a seed and an owned file of the fresh render
+    assert {"README.md", "docs/scaffold/constitution.md"} <= set(rendered_paths)
+    paths = [
+        *rendered_paths,
+        "Makefile",  # written by the sync task, not rendered
+        "tests/test_x.py",
+        "src/pkg/x.py",
+        "scripts/x.py",
+        "docs/scaffold/constitution.md",
+        "docs/decisions/0001-x.md",
+        "x/docs/decisions/y.md",
+    ]
+    with Worker(
+        src_path=str(src), dst_path=tmp_path / "dst", defaults=True, quiet=True
+    ) as bare:
+        assert (
+            not bare.answers.user and not bare.answers.last
+        )  # the early, answer-less state
+        assert [
+            p for p in bare.all_skip_if_exists if "{{" in p
+        ]  # a templated entry exists
+        rendered = [bare._render_string(p) for p in bare.all_skip_if_exists]
+        differ = [
+            p
+            for p in paths
+            if bool(bare.match_skip(Path(p))) != bool(with_answers(Path(p)))
+        ]
+    assert differ == [], (differ, rendered)
+    assert with_answers(
+        Path("docs/decisions/0001-x.md")
+    )  # the default still protects records
+    assert not with_answers(Path("docs/scaffold/constitution.md"))
+
+
+def test_decisions_dir_fallback_is_the_question_default():
+    """The answer-less fallback in _skip_if_exists names the same folder as decisions_dir's own default, in every
+    place that spells it."""
+    default = load_yaml_docs(REPO / "copier.yml")[0]["decisions_dir"]["default"]
+    sc = load_module(REPO / "scripts/scaffold.py", "scaffold_fallback_parity")
+    fallback = re.compile(r"decisions_dir \| default\('([^']*)', true\)")
+    found = {
+        name: fallback.findall(text)
+        for name, text in {
+            "copier.yml": (REPO / "copier.yml").read_text(),
+            "template/ownership.yml": (REPO / "template/ownership.yml").read_text(),
+            "scripts/scaffold.py DECISIONS_DIR_EXPR": sc.DECISIONS_DIR_EXPR,
+        }.items()
+    }
+    assert all(found.values()), found  # presence sibling: each file spells the fallback
+    assert {v for vals in found.values() for v in vals} == {default}, found
+    assert sc.DEFAULT_DECISIONS_DIR == default
+
+
+def test_every_task_is_replay_guarded():
+    tasks = load_yaml_docs(REPO / "copier.yml")[0]["_tasks"]
+    assert len(tasks) >= 3
+    for t in tasks:
+        assert "scaffold_real_dst" in str(t.get("when", "")), t
+
+
+def _computed_questions() -> dict[str, dict]:
+    docs = [
+        *load_yaml_docs(REPO / "copier.yml"),
+        *(d for q in PACKS_DIR.glob("*/questions.yml") for d in load_yaml_docs(q)),
+    ]
+    return {
+        k: v
+        for d in docs
+        for k, v in d.items()
+        if isinstance(v, dict) and v.get("when") is False
+    }
+
+
+def test_no_computed_question_starts_with_underscore():
+    names = set(_computed_questions()) | set(
+        load_yaml_docs(REPO / "template/pins.yml")[0]
+    )
+    assert "scaffold_real_dst" in names  # presence sibling
+    assert [n for n in names if n.startswith("_")] == []
+
+
+@pytest.mark.parametrize(
+    ("dst", "real"),
+    [
+        ("/home/me/proj", "True"),
+        ("/tmp/copier._main.old_copy.k3j2/", "False"),
+        ("/tmp/copier._main.new_copy.a1b2/sub", "False"),
+        (
+            PureWindowsPath(
+                r"C:\Users\me\AppData\Local\Temp\copier._main.old_copy.ab12"
+            ),
+            "False",
+        ),
+        (PureWindowsPath(r"C:\work\proj"), "True"),
+    ],
+)
+def test_replay_guard_expression(dst, real):
+    default = _computed_questions()["scaffold_real_dst"]["default"]
+    assert jinja2.Template(default).render(_copier_conf={"dst_path": dst}) == real
+
+
+@pytest.mark.parametrize("answers", [{}, {"audience": "client", "agent_layer": False}])
+def test_about_names_every_path_class(tmp_path, answers):
+    """v0.1.4 drift item: docs/scaffold/about.md lists every class path that applies to the render."""
+    p = render(tmp_path / "p", sync=True, **answers)
+    about = (p / "docs/scaffold/about.md").read_text()
+    files = rendered_files(p)
+    full = {**BASE_ANSWERS, **answers}
+    agent = full["audience"] == "personal" or full.get("agent_layer", True)
+    checked = 0
+    for cls, patterns in ownership().items():
+        for pat in patterns:
+            if (
+                cls == "framework"
+            ):  # never rendered: listed whenever the pack that bootstraps it is selected
+                applies = "python" in full["packs"]
+            elif (
+                cls == "local"
+            ):  # never rendered: the plugin writes it only with the agent layer
+                applies = agent
+            else:
+                applies = any(spec_for([pat]).match_file(f) for f in files)
+            if applies:
+                assert f"`{pat}`" in about, (cls, pat)
+                checked += 1
+    assert checked > 15
 
 
 def test_every_pin_is_computed_and_filled():
@@ -51,13 +223,6 @@ def test_no_tasks_in_pack_files():
     """copier merges _tasks last-document-wins; pack tasks would silently drop core tasks (decision 0001)."""
     for qfile in PACKS_DIR.glob("*/questions.yml"):
         assert all("_tasks" not in doc for doc in load_yaml_docs(qfile)), qfile
-
-
-def test_ruff_pins_agree():
-    pins = load_yaml_docs(REPO / "template/pins.yml")[0]
-    assert pins["ruff_version"]["default"] == pins["ruff_pre_commit_version"][
-        "default"
-    ].lstrip("v")
 
 
 def test_no_exclude_override():
@@ -87,13 +252,13 @@ def test_review_skill_commands_are_allowed():
     for cmd in SKILL_CMD.findall(skill.split("---", 2)[2]):
         assert f"Bash({cmd})" in allowed, f"uncovered preprocessing command: {cmd}"
     assert fm["context"] == "fork" and fm["background"] is False
-    assert fm["agent"] == "reviewer"
+    assert fm["agent"] == "scaffold-reviewer"
     # not `review`: Claude Code's bundled /review alias always wins over a project skill of that name
     assert fm["name"] == "isolated-review"
 
 
 def test_reviewer_is_read_only():
-    agent = (AGENT_DIR / "agents/reviewer.md").read_text()
+    agent = (AGENT_DIR / "agents/scaffold-reviewer.md").read_text()
     tools = {t.strip() for t in _frontmatter(agent)["tools"].split(",")}
     assert tools == {"Read", "Grep", "Glob"}
     assert "model" not in _frontmatter(agent)
@@ -170,7 +335,7 @@ def test_template_and_skills_have_no_personal_markers():
 
 SKILLS_DIR = REPO / "skills"
 PLUGIN_SCRIPT = re.compile(r"\$\{CLAUDE_PLUGIN_ROOT\}/(scripts/[\w./-]+)")
-PLUGIN_SKILLS = ("new-project", "update-project")
+PLUGIN_SKILLS = ("new-project", "update-project", "adopt")
 
 
 def test_plugin_skills_have_frontmatter():
@@ -189,12 +354,7 @@ def test_plugin_skill_script_paths_exist():
 
 
 def _load_scaffold_py():
-    spec = importlib.util.spec_from_file_location(
-        "scaffold", REPO / "scripts/scaffold.py"
-    )
-    sc = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sc)
-    return sc
+    return load_module(REPO / "scripts/scaffold.py", "scaffold")
 
 
 def test_plugin_skills_copier_pin_matches_pins_yml():
@@ -250,7 +410,9 @@ def test_runner_image_pinned_everywhere():
     for wf in (REPO / ".github/workflows").glob("*.yml"):
         labels += re.findall(r"runs-on:\s*(\S+)", wf.read_text())
     assert labels and set(labels) == {image}  # presence sibling: repo jobs use the pin
-    tmpl = (REPO / "template/project/.github/workflows/ci.yml.jinja").read_text()
+    tmpl = (
+        REPO / "template/project/.github/workflows/scaffold-ci.yml.jinja"
+    ).read_text()
     assert "runs-on: {{ runner_image }}" in tmpl
 
 
@@ -288,7 +450,7 @@ def test_new_project_tells_user_to_commit_the_initial_render():
 @pytest.mark.parametrize("agent_layer", [True, False])
 def test_scaffold_doc_updating_needs_committed_tree(tmp_path, agent_layer):
     p = render(tmp_path / "p", audience="client", agent_layer=agent_layer)
-    updating = (p / "docs/scaffold.md").read_text().split("## Updating", 1)[1]
+    updating = (p / "docs/scaffold/about.md").read_text().split("## Updating", 1)[1]
     updating = updating.split("\n## ", 1)[0]
     assert (
         "update --trust --defaults" in updating
@@ -338,8 +500,220 @@ def test_readme_documents_plugin_version_equals_template_version():
 @pytest.mark.parametrize("agent_layer", [True, False])
 def test_scaffold_doc_updating_points_plugin_users_at_the_skill(tmp_path, agent_layer):
     p = render(tmp_path / "p", audience="client", agent_layer=agent_layer)
-    updating = (p / "docs/scaffold.md").read_text().split("## Updating", 1)[1]
+    updating = (p / "docs/scaffold/about.md").read_text().split("## Updating", 1)[1]
     updating = updating.split("\n## ", 1)[0]
     assert "update --trust --defaults" in updating  # projects without the plugin
     pinned = "pins the template to the plugin version"
     assert (pinned in updating) is agent_layer
+
+
+def test_reviewer_stops_on_an_unresolved_base():
+    script = (REPO / "template/project/scripts/scaffold/review-diff.sh").read_text()
+    agent = (AGENT_DIR / "agents/scaffold-reviewer.md").read_text()
+    assert (
+        'echo "BASE UNRESOLVED: main, master"' in script
+    )  # presence: the script emits it
+    assert "BASE UNRESOLVED:" in agent and "DO NOT SHIP" in agent
+
+
+def test_reviewer_stop_keys_on_the_review_diff_output():
+    """C6: the skill puts an instruction before the script's output, so the stop must name that output."""
+    cmd = "!`./scripts/scaffold/review-diff.sh`"
+    skill = (AGENT_DIR / "skills/isolated-review/SKILL.md").read_text()
+    body = skill.split("---", 2)[2]
+    assert cmd in body  # presence: the skill injects the script's output
+    assert body.split(cmd, 1)[
+        0
+    ].strip()  # ...after a preamble: the input's first line is never the script's
+    agent = (AGENT_DIR / "agents/scaffold-reviewer.md").read_text()
+    stop = [ln for ln in agent.splitlines() if "BASE UNRESOLVED:" in ln]
+    assert len(stop) == 1 and "first line of the `review-diff.sh` output" in stop[0]
+    assert "DO NOT SHIP" in stop[0]
+    assert "the input's first line" not in agent
+
+
+def _block_entries(p, source: str) -> list[dict]:
+    sb = load_module(p / "scripts/scaffold/sync_blocks.py", "sb_contract")
+    parts = sb.parse_source((p / sb.BLOCKS / source).read_text(), source)
+    parts.pop(sb.PREAMBLE, None)
+    return [
+        e
+        for body in parts.values()
+        for e in (yaml.safe_load(textwrap.dedent(body)) or [])
+    ]
+
+
+def test_every_rev_in_a_managed_block_is_dependabot_ignored(tmp_path):
+    """C3/D22: a managed block is refreshed on every update, so a Dependabot bump inside it would be undone."""
+    p = render(tmp_path / "p")
+    revs = [r["repo"] for r in _block_entries(p, "pre-commit.yaml") if "rev" in r]
+    assert revs  # presence sibling: gitleaks carries a rev
+    ignored = [
+        i["dependency-name"]
+        for e in _block_entries(p, "dependabot.yml")
+        if e["package-ecosystem"] == "pre-commit"
+        for i in e.get("ignore", [])
+    ]
+    for repo in revs:
+        assert any(fnmatch.fnmatch(repo, pat) for pat in ignored), (
+            f"{repo}: rev in a managed block, not ignored"
+        )
+
+
+def test_every_uv_ignored_tool_has_a_bump_migration(tmp_path):
+    p = render(tmp_path / "p")
+    bump = load_module(p / "scripts/scaffold/bump_tools.py", "bump_contract")
+    ignored = {
+        i["dependency-name"]
+        for e in _block_entries(p, "dependabot.yml")
+        if e["package-ecosystem"] == "uv"
+        for i in e.get("ignore", [])
+    }
+    assert ignored == {"ty", "ruff"}  # presence sibling
+    assert set(bump.TOOLS) == ignored
+    pins = load_yaml_docs(REPO / "template/pins.yml")[0]
+    assert all(key in pins for key in bump.TOOLS.values())
+    runs = [
+        m
+        for m in load_yaml_docs(REPO / "copier.yml")[0]["_migrations"]
+        if "bump_tools.py" in str(m.get("command"))
+    ]
+    assert runs
+    for m in runs:
+        for tool, key in bump.TOOLS.items():
+            assert f'"{tool}=={{{{ {key} }}}}"' in m["command"], (tool, m)
+
+
+def test_a_changed_tool_pin_ships_a_bump_migration():
+    """C3 mutation: bump ruff_version in pins.yml without the migration → red. The migration must carry
+    the upcoming release (v<plugin.json version>, R15): a later version would never fire on this update."""
+    prev = previous_tag()
+    upcoming = (
+        "v" + json.loads((REPO / ".claude-plugin/plugin.json").read_text())["version"]
+    )
+    old = yaml.safe_load(
+        subprocess.run(
+            ["git", "show", f"{prev}:template/pins.yml"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    new = load_yaml_docs(REPO / "template/pins.yml")[0]
+    bump = load_module(
+        REPO
+        / "template/project/scripts/scaffold/{% if 'python' in packs %}bump_tools.py{% endif %}",
+        "bump_src",
+    )
+    assert set(bump.TOOLS.values()) <= set(new)  # presence sibling
+    changed = [
+        k
+        for k in bump.TOOLS.values()
+        if old.get(k, {}).get("default") != new[k]["default"]
+    ]
+    shipped = [
+        m
+        for m in load_yaml_docs(REPO / "copier.yml")[0]["_migrations"]
+        if "bump_tools.py" in str(m.get("command")) and m["version"] == upcoming
+    ]
+    for key in changed:
+        # a pin changed before the version bump: a migration at the previous release never fires again
+        assert version_tuple(upcoming) > version_tuple(prev), (
+            f"{key} changed since {prev} but plugin.json is still {upcoming}; bump the version first"
+        )
+        assert shipped, (
+            f"{key} changed since {prev} but no {upcoming} _migrations entry runs bump_tools.py"
+        )
+
+
+def test_update_skill_leaves_branch_and_rename_to_scaffold_py():
+    text = (SKILLS_DIR / "update-project/SKILL.md").read_text()
+    assert "scripts/scaffold.py update --dest ." in text  # presence sibling
+    assert "git switch -c" not in text and "scaffold-update-$(date" not in text
+    assert "exits 1" in text  # conflicts left by the update
+    # copier failed: the user is left on the update branch and must be told how to leave it
+    assert "exits 3" in text and "git branch -D" in text
+
+
+def test_adopt_skill_previews_before_it_writes():
+    text = (SKILLS_DIR / "adopt/SKILL.md").read_text()
+    preview = text.index("scaffold.py adopt --answers <file> --dest . --dry-run")
+    real = text.index("scaffold.py adopt --answers <file> --dest .`")
+    assert (
+        preview < real
+    )  # the plan is shown and approved before anything is written (spec §1.6 step 1)
+    assert "scaffold.py detect --dest ." in text and "make scaffold-hooks" in text
+    assert "Never commit" in text and "`packs` is `[]`" in text
+
+
+def test_skills_use_the_scaffold_targets():
+    for name in PLUGIN_SKILLS:
+        text = (SKILLS_DIR / name / "SKILL.md").read_text()
+        assert not re.findall(r"`make (hooks|guard|help|audit|typecheck)`", text), name
+        assert "make scaffold-" in text, name  # presence sibling
+
+
+def test_update_skill_keys_on_the_leftovers_header():
+    """scaffold.py update prints the v0.1.x leftovers under one header; the skill and the e2e proof key on it."""
+    header = _load_scaffold_py().LEFTOVERS_HEADER
+    assert (
+        "nothing was lost" in header
+    )  # neutral: a listed line is not necessarily a team edit
+    assert header.rstrip(":") in (SKILLS_DIR / "update-project/SKILL.md").read_text()
+    e2e = (REPO / "tests/e2e/test_migrate_v020.py").read_text()
+    assert f'LEFTOVERS_HEADER = "{header}"' in e2e
+
+
+def test_every_pack_has_a_guide():
+    packs = sorted(p.name for p in PACKS_DIR.iterdir() if p.is_dir())
+    assert "python" in packs  # presence sibling
+    for name in packs:
+        assert (REPO / "docs/packs" / f"{name}.md").is_file(), (
+            f"docs/packs/{name}.md missing"
+        )
+
+
+def test_add_a_pack_checklist_requires_the_guide():
+    assert "docs/packs/<name>.md" in _readme_section("Add-a-pack checklist")
+
+
+def test_readme_names_the_five_file_classes():
+    own = _readme_section("Ownership and extension points")
+    for cls in ("Owned", "Managed", "Seed", "Framework", "Local"):
+        assert f"| {cls} |" in own, cls
+
+
+def test_readme_documents_adopt_and_the_timestamped_update_branch():
+    adopt = _readme_section("`/scaffold:adopt` walkthrough")
+    assert "--dry-run" in adopt and "scaffold-adopt-<YYYYMMDD-HHMM>" in adopt
+    update = _readme_section("`/scaffold:update-project` walkthrough")
+    assert (
+        "scaffold-update-<YYYYMMDD-HHMM>" in update
+        and "scaffold-update-<YYYYMMDD>`" not in update
+    )
+    assert "BASE UNRESOLVED" in _readme_section("Troubleshooting")
+
+
+V01X_NAMES = ("scripts/guard.py", "sync_gitignore", "# >>> scaffold >>>")
+
+
+def test_readme_uses_v01x_names_only_in_the_migration_section():
+    """The v0.1.x layout is gone; its names belong only where the README explains the migration."""
+    readme = (REPO / "README.md").read_text()
+    migration = readme.split("\n### Updating a v0.1.x project", 1)[1].split("\n## ", 1)[
+        0
+    ]
+    assert "project.mk" in migration  # presence sibling: the section that may name them
+    rest = readme.replace(migration, "")
+    assert [n for n in V01X_NAMES if n in rest] == []
+    assert "project.mk" not in rest
+
+
+def test_readme_quotes_the_leftovers_header_exactly():
+    header = _load_scaffold_py().LEFTOVERS_HEADER.rstrip(":")
+    quoted = re.findall(
+        r'"([^"]*v0\.1\.x leftovers[^"]*)"', (REPO / "README.md").read_text()
+    )
+    assert quoted  # presence sibling
+    assert set(quoted) == {header}

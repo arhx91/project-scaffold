@@ -1,0 +1,46 @@
+# Owned by project-scaffold: it changes only through a template update (docs/scaffold/about.md).
+# Every target is scaffold-* and every variable SCAFFOLD_*, so nothing collides with the team's Makefile.
+SCAFFOLD_LINT_TARGETS :=
+SCAFFOLD_TYPECHECK_TARGETS :=
+SCAFFOLD_TEST_TARGETS :=
+SCAFFOLD_AUDIT_TARGETS := scaffold-core-audit
+{% for p in packs %}
+{% include pathjoin('template', 'packs', p, 'make.mk.jinja') %}
+{% endfor %}
+{%- if not packs %}
+# No stack pack selected (spec C1): each gate is a deliberate omission that says so and passes.
+# v0.2.1 generates these from core gates_na data; until then they are hard-coded here.
+SCAFFOLD_LINT_TARGETS += scaffold-core-lint-na
+SCAFFOLD_TYPECHECK_TARGETS += scaffold-core-typecheck-na
+SCAFFOLD_TEST_TARGETS += scaffold-core-test-na
+.PHONY: scaffold-core-lint-na scaffold-core-typecheck-na scaffold-core-test-na
+scaffold-core-lint-na: ## Deliberate omission: no stack pack selected
+	@echo "scaffold-core-lint-na: lint not applicable — no stack pack selected (trigger to revisit: select a pack)"
+scaffold-core-typecheck-na: ## Deliberate omission: no stack pack selected
+	@echo "scaffold-core-typecheck-na: typecheck not applicable — no stack pack selected (trigger to revisit: select a pack)"
+scaffold-core-test-na: ## Deliberate omission: no stack pack selected
+	@echo "scaffold-core-test-na: test not applicable — no stack pack selected (trigger to revisit: select a pack)"
+{%- endif %}
+.PHONY: scaffold-help scaffold-hooks scaffold-lint scaffold-typecheck scaffold-test scaffold-guard scaffold-core-audit scaffold-audit scaffold-ci
+
+scaffold-help: ## List the scaffold's targets
+	@grep -hE '^scaffold-[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "%-28s %s\n", $$1, $$2}' | sort
+
+scaffold-hooks: ## Install the git pre-commit hooks (run once after cloning)
+	uvx pre-commit@{{ pre_commit_version }} install
+
+scaffold-lint: $(SCAFFOLD_LINT_TARGETS) ## Lint all packs
+
+scaffold-typecheck: $(SCAFFOLD_TYPECHECK_TARGETS) ## Typecheck all packs
+
+scaffold-test: $(SCAFFOLD_TEST_TARGETS) ## Test all packs
+
+scaffold-guard: ## Constitution, evidence, suppression and conflict-marker guard
+	uv run --script scripts/scaffold/guard.py
+
+scaffold-core-audit: ## Secret scan of the working tree
+	uvx pre-commit@{{ pre_commit_version }} run gitleaks-tree --all-files --hook-stage manual
+
+scaffold-audit: $(SCAFFOLD_AUDIT_TARGETS) ## Security and dependency audits
+
+scaffold-ci: scaffold-lint scaffold-typecheck scaffold-test scaffold-guard scaffold-audit ## Everything CI runs
