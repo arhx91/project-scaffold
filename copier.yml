@@ -1,21 +1,28 @@
 _min_copier_version: "9.1.0"
 _subdirectory: template/project
 _templates_suffix: .jinja
+_answers_file: .copier-answers.scaffold.yml
+# == the seed class of template/ownership.yml (contract test); framework files are never rendered.
+# A templated entry must stay narrow with NO answers: copier 9.18.2 caches match_skip on its first call, which in
+# an update can come before the answers load; a bare `{{ decisions_dir }}/**` then became `/**` and `git apply`
+# excluded every edited file (contract test). The default mirrors decisions_dir's own default.
 _skip_if_exists:
-  - project.mk
-  - docs/rules.project.md
+  - docs/scaffold/rules.project.md
   - .claude/rubric.project.md
-  - docs/decisions/**
+  - "{{ decisions_dir | default('docs/decisions', true) }}/**"
   - docs/handovers/**
   - README.md
+# Every task carries scaffold_real_dst: copier also runs _tasks in its old/new replay copies (spec §1.5).
 _tasks:
-  - command: "uv run --script scripts/sync_gitignore.py"
+  # --copier-task: deferred while the v0.2.0 migration runs; migrate.py after syncs itself
+  - command: uv run --script scripts/scaffold/sync_blocks.py --copier-task
+    when: "{{ scaffold_real_dst }}"
   - command: >-
       uv add "structlog>={{ structlog_min }}" "pydantic-settings>={{ pydantic_settings_min }}"
       {%- if observability == 'logfire' %} logfire "pydantic>=2"{% endif %}
-    when: "{{ _copier_operation == 'copy' and 'python' in packs }}"
+    when: "{{ scaffold_real_dst and _copier_operation == 'copy' and 'python' in packs }}"
   - command: uv add --dev "ty=={{ ty_version }}" "ruff=={{ ruff_version }}" pytest pytest-randomly deptry
-    when: "{{ _copier_operation == 'copy' and 'python' in packs }}"
+    when: "{{ scaffold_real_dst and _copier_operation == 'copy' and 'python' in packs }}"
 # run on `copier update --trust` only, when crossing the named version (default stage: after)
 _migrations:
   # v0.1.1 renamed the review skills (Claude Code's bundled /review shadows a project skill named
@@ -28,6 +35,19 @@ _migrations:
       f=.claude/skills/isolated-review-personal/SKILL.md;
       if [ -f "$f" ] && grep -q "^name: review-personal$" "$f";
       then sed "s/^name: review-personal$/name: isolated-review-personal/" "$f" > "$f.tmp" && mv "$f.tmp" "$f"; fi
+  # v0.2.0 one-shape layout (spec §5.1): moves before copier's diff, restore/fold/delete after its deletions.
+  # A before-stage `when`/command may use only _stage, _version_* and _copier_conf: answers are undefined there (0002 P3).
+  - version: v0.2.0
+    when: "{{ _stage == 'before' }}"
+    command: >-
+      uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" before --version v0.2.0
+  - version: v0.2.0
+    command: >-
+      uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" after --version v0.2.0
+  # C3: exact-pinned tools Dependabot ignores are bumped here; skipped when the lock is at or above the pin
+  - version: v0.2.0
+    when: "{{ _stage == 'after' and 'python' in packs }}"
+    command: uv run --script scripts/scaffold/bump_tools.py "ty=={{ ty_version }}" "ruff=={{ ruff_version }}"
 
 project_name:
   type: str
@@ -46,7 +66,6 @@ packs:
   multiselect: true
   choices: [python]
   default: [python]
-  validator: "{% if not packs %}select at least one pack{% endif %}"
 audience:
   type: str
   choices: [personal, client]
@@ -59,6 +78,21 @@ claude_commits:
   choices: [never, ask, allowed]
   default: never
   when: "{{ agent_layer }}"
+decisions_dir:
+  type: str
+  default: docs/decisions
+  help: Folder of the repo's decision records (ADRs), relative to the repo root
+  # mirrored by scripts/scaffold.py decisions_dir_error (parity test). A scaffold-owned folder, or a folder above one
+  # (docs, scripts), would turn its owned files into never-updated seeds; a `.` segment would put `./**` into
+  # _skip_if_exists.
+  validator: "{% if decisions_dir.split() | length != 1 or decisions_dir.startswith('/') or decisions_dir.endswith('/') or '.' in decisions_dir.split('/') or '..' in decisions_dir.split('/') or (decisions_dir ~ '/').startswith(('docs/scaffold/', 'scripts/scaffold/', '.claude/', '.github/')) or 'docs/scaffold/'.startswith(decisions_dir ~ '/') or 'scripts/scaffold/'.startswith(decisions_dir ~ '/') or '.claude/'.startswith(decisions_dir ~ '/') or '.github/'.startswith(decisions_dir ~ '/') %}decisions_dir must be a relative path inside the repo, without a trailing slash, spaces or ./.. segments, and neither inside nor above docs/scaffold, scripts/scaffold, .claude and .github{% endif %}"
+# Computed, never asked or stored. Must NOT start with `_`: copier treats `_` keys as settings and renders
+# them empty, which would silently disable every task (spec §1.5, decision 0002 P4). Relies on copier's
+# private temp-dir prefix, so copier stays exact-pinned. No path separator: the prefix is on the basename.
+scaffold_real_dst:
+  type: bool
+  default: "{{ 'copier._main.old_copy.' not in (_copier_conf.dst_path | string) and 'copier._main.new_copy.' not in (_copier_conf.dst_path | string) }}"
+  when: false
 ---
 !include template/pins.yml
 ---

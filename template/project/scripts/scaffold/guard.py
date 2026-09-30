@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Constitution, evidence and suppression guard. Stdlib only (runs offline via uv run --script)."""
+"""Constitution, evidence, suppression and conflict-marker guard. Stdlib only (runs offline via uv run --script)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-RULE_FILES = ("docs/constitution.md", "docs/rules.project.md")
+RULE_FILES = ("docs/scaffold/constitution.md", "docs/scaffold/rules.project.md")
 REF = re.compile(
     r"Enforced by: (test\((?P<test>[^)]+)\)|gate\(make (?P<gate>[\w.-]+)\)"
     r"|permission\((?P<perm>.+)\)|(?P<review>review))\.?\s*$"
@@ -21,6 +21,9 @@ TARGET_TMPL = r"^{}:(?!=)"
 EXEMPT_PREFIXES = ("tests/canary/",)
 _MARKERS = ("no" + "qa", "type: " + "ignore", "ty: " + "ignore", "eslint-" + "disable")
 SUPPRESSION = re.compile(r"(#|//|--)\s*(" + "|".join(re.escape(m) for m in _MARKERS) + r")")
+# spec §1.6: copier exits 0 with these left in files. `=======` is excluded on purpose: it is also a
+# Markdown heading underline. Built from parts so this file never matches its own scan.
+CONFLICT_PATTERN = "^(" + "<" * 7 + " before updating|" + ">" * 7 + " after updating)"
 
 
 def _rule_lines(root: Path) -> list[tuple[str, str]]:
@@ -132,9 +135,31 @@ def check_suppressions(root: Path) -> list[str]:
     return errors
 
 
+def check_conflicts(root: Path) -> list[str]:
+    grep = subprocess.run(
+        ["git", "grep", "--untracked", "-nIE", CONFLICT_PATTERN],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if grep.returncode > 1:
+        return [f"conflict-marker scan failed: {grep.stderr.strip()}"]
+    errors = []
+    for line in grep.stdout.splitlines():
+        path, n, _ = line.split(":", 2)
+        errors.append(f"{path}:{n}: conflict marker left by a template update")
+    diff = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=U"], cwd=root, capture_output=True, text=True, check=False
+    )
+    if diff.returncode != 0:
+        return [*errors, f"conflict-marker scan failed: {diff.stderr.strip()}"]
+    return errors + [f"{p}: unmerged (git status UU) — resolve it, then git add" for p in diff.stdout.splitlines()]
+
+
 def main() -> int:
     root = Path.cwd()
-    errors = check_rules(root) + check_evidence(root) + check_suppressions(root)
+    errors = check_rules(root) + check_evidence(root) + check_suppressions(root) + check_conflicts(root)
     for e in errors:
         print(f"GUARD: {e}")
     print(f"review-only rules: {review_only_count(root)}")

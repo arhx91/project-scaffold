@@ -1,4 +1,9 @@
+import importlib.machinery
+import importlib.util
+import subprocess
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pathspec
 import yaml
@@ -42,7 +47,41 @@ def load_yaml_docs(path: Path) -> list[dict]:
     return [d for d in yaml.load_all(path.read_text(), Loader=_Loader) if d]
 
 
-def render(dst: Path, **answers) -> Path:
+MANAGED = [
+    "Makefile",
+    ".gitignore",
+    ".pre-commit-config.yaml",
+    ".github/dependabot.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    "CLAUDE.md",
+    ".claude/settings.json",
+]
+
+
+def load_module(path: Path, name: str) -> ModuleType:
+    """Import a file by path without leaving a __pycache__ behind: a rendered project must hold only
+    what copier and its tasks write (the .pyc would also carry this machine's paths). The explicit loader
+    also imports a template source whose name ends in `{% endif %}` rather than `.py`."""
+    spec = importlib.util.spec_from_file_location(
+        name, path, loader=importlib.machinery.SourceFileLoader(name, str(path))
+    )
+    mod = importlib.util.module_from_spec(spec)
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def sync_blocks(root: Path) -> list[str]:
+    """What copier's first task does in a real destination: write the managed blocks."""
+    return load_module(
+        root / "scripts/scaffold/sync_blocks.py", "rendered_sync_blocks"
+    ).sync(root)
+
+
+def render(dst: Path, sync: bool = False, **answers) -> Path:
     data = {**BASE_ANSWERS, **answers}
     run_copy(
         str(REPO),
@@ -54,21 +93,39 @@ def render(dst: Path, **answers) -> Path:
         skip_tasks=True,
         quiet=True,
     )
+    if sync:
+        sync_blocks(dst)
     return dst
 
 
 def remote_src_prefixes() -> tuple[str, ...]:
-    """pins.yml's remote_src_prefixes: the one list scaffold.py and docs/scaffold.md.jinja share."""
+    """pins.yml's remote_src_prefixes: the one list scaffold.py and docs/scaffold/about.md.jinja share."""
     pins = yaml.safe_load((REPO / "template/pins.yml").read_text())
     return tuple(pins["remote_src_prefixes"]["default"])
 
 
-def ownership() -> dict[str, list[str]]:
-    return yaml.safe_load((REPO / "template/ownership.yml").read_text())
+def ownership(decisions_dir: str | None = "docs/decisions") -> dict[str, list[str]]:
+    """The five file classes; `None` returns the raw patterns (still templated where the template is)."""
+    raw = yaml.safe_load((REPO / "template/ownership.yml").read_text())
+    if decisions_dir is None:
+        return raw
+    return {
+        k: [
+            p.replace(
+                "{{ decisions_dir | default('docs/decisions', true) }}", decisions_dir
+            )
+            for p in v
+        ]
+        for k, v in raw.items()
+    }
 
 
 def spec_for(patterns: list[str]) -> pathspec.PathSpec:
-    return pathspec.PathSpec.from_lines("gitignore", patterns)
+    """ownership.yml lists root-relative paths: anchor each one, or a slash-less `Makefile` or `CLAUDE.md`
+    would also match the block sources in scripts/scaffold/blocks/ (gitignore semantics float it)."""
+    return pathspec.PathSpec.from_lines(
+        "gitignore", [p if p.startswith("/") else f"/{p}" for p in patterns]
+    )
 
 
 def rendered_files(root: Path) -> list[str]:
@@ -77,3 +134,18 @@ def rendered_files(root: Path) -> list[str]:
         for p in root.rglob("*")
         if p.is_file() and ".git" not in p.relative_to(root).parts
     )
+
+
+def previous_tag() -> str:
+    """The latest release tag reachable from HEAD (the checkout must have tags: CI uses fetch-depth 0)."""
+    return subprocess.run(
+        ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.lstrip("v").split("."))

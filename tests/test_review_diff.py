@@ -28,12 +28,16 @@ def repo(tmp_path):
 
 def run(p: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["./scripts/review-diff.sh"], cwd=p, capture_output=True, text=True, check=False
+        ["./scripts/scaffold/review-diff.sh"],
+        cwd=p,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
 def test_executable(repo):
-    assert os.stat(repo / "scripts/review-diff.sh").st_mode & stat.S_IXUSR
+    assert os.stat(repo / "scripts/scaffold/review-diff.sh").st_mode & stat.S_IXUSR
 
 
 def test_untracked_new_file_is_shown(repo):
@@ -43,8 +47,8 @@ def test_untracked_new_file_is_shown(repo):
 
 
 def test_modified_tracked_file_is_shown(repo):  # presence sibling of the untracked case
-    (repo / "project.mk").write_text("# changed\n")
-    assert "project.mk" in run(repo).stdout
+    (repo / "README.md").write_text("# changed\n")
+    assert "README.md" in run(repo).stdout
 
 
 def test_no_evidence_file(repo):
@@ -106,3 +110,14 @@ def test_tracked_non_ascii_path_is_shown_unquoted(
     git(repo, "add", "naïve.txt")
     git(repo, "commit", "-qm", "feature work")
     assert "+++ b/naïve.txt" in run(repo).stdout
+
+
+def test_unresolvable_base_prints_the_marker_first_and_exits_0(tmp_path):
+    p = render(tmp_path / "d")
+    git(p, "init", "-q", "-b", "develop")
+    git(p, "add", "-A")
+    git(p, "commit", "-qm", "base")
+    (p / "x.txt").write_text("x\n")
+    out = run(p)
+    assert out.returncode == 0  # a non-zero exit would abort the whole skill (C6)
+    assert out.stdout.splitlines() == ["BASE UNRESOLVED: main, master"]

@@ -1,0 +1,21 @@
+@@ preamble @@
+repos:
+@@ core @@
+- repo: https://github.com/gitleaks/gitleaks
+  rev: "{{ gitleaks_rev }}"  # frozen: {{ gitleaks_version }}
+  hooks:
+    - id: gitleaks
+- repo: local
+  hooks:
+    - id: gitleaks-tree
+      name: gitleaks (working tree scan, run by make scaffold-audit)
+      language: golang
+      additional_dependencies: ["{{ gitleaks_go_module }}@{{ gitleaks_version }}"]
+      entry: gitleaks dir . --redact
+      pass_filenames: false
+      always_run: true
+      stages: [manual]
+{% for p in packs %}
+@@ {{ p }} @@
+{% include pathjoin('template', 'packs', p, 'precommit.yml.jinja') %}
+{% endfor %}

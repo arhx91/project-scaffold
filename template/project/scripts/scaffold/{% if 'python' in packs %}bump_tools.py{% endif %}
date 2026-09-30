@@ -1,0 +1,58 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["packaging>=24"]
+# ///
+"""Bump the exact-pinned dev tools to the template's pins (spec C3). Never downgrades.
+
+Dependabot ignores these tools (the python pack's `uv` ignore list), so a template release that moves a pin
+bumps them through this version-gated migration step. A tool the team bumped by hand (locked at or above
+the pin) is left alone; a tool the team removed from uv.lock is not re-added."""
+
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+from packaging.version import Version
+
+TOOLS = {"ty": "ty_version", "ruff": "ruff_version"}  # dependency name -> template/pins.yml key
+
+
+def locked_version(lock_text: str, name: str) -> str | None:
+    for pkg in tomllib.loads(lock_text).get("package", []):
+        if pkg.get("name") == name:
+            return pkg.get("version")
+    return None
+
+
+def plan(lock_text: str, pins: dict[str, str]) -> list[str]:
+    """`uv add --dev` specs for the tools that are locked below their pin."""
+    specs = []
+    for name, pin in pins.items():
+        locked = locked_version(lock_text, name)
+        if locked is not None and Version(locked) < Version(pin):
+            specs.append(f"{name}=={pin}")
+    return specs
+
+
+def main(argv: list[str]) -> int:
+    pins = dict(arg.split("==", 1) for arg in argv)
+    if unknown := sorted(set(pins) - set(TOOLS)):
+        print(f"bump_tools: unknown tool(s) {unknown}; known: {sorted(TOOLS)}", file=sys.stderr)
+        return 2
+    lock = Path("uv.lock")
+    text = lock.read_text() if lock.exists() else ""
+    for name, pin in pins.items():
+        locked = locked_version(text, name)
+        if locked is None:
+            print(f"bump_tools: {name}: not in uv.lock, not added")
+        elif Version(locked) >= Version(pin):
+            print(f"bump_tools: {name}: locked {locked} >= pin {pin}, not downgraded")
+    if specs := plan(text, pins):
+        print(f"bump_tools: uv add --dev {' '.join(specs)}")
+        subprocess.run(["uv", "add", "--dev", *specs], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

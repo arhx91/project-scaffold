@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from helpers import render
 
-GUARD = "scripts/guard.py"
+GUARD = "scripts/scaffold/guard.py"
 
 
 def load(proj: Path):
@@ -18,14 +18,14 @@ def load(proj: Path):
 
 @pytest.fixture
 def proj(tmp_path):
-    p = render(tmp_path / "p")
+    p = render(tmp_path / "p", sync=True)
     subprocess.run(["git", "init", "-q"], cwd=p, check=True)
     subprocess.run(["git", "add", "-A"], cwd=p, check=True)
     return p
 
 
 def add_rule(proj: Path, line: str) -> None:
-    f = proj / "docs/rules.project.md"
+    f = proj / "docs/scaffold/rules.project.md"
     f.write_text(f.read_text().replace("## Rules\n", f"## Rules\n{line}\n", 1))
 
 
@@ -35,6 +35,7 @@ def test_clean_render_passes(proj):  # positive sibling for every negative below
         g.check_rules(proj) == []
         and g.check_evidence(proj) == []
         and g.check_suppressions(proj) == []
+        and g.check_conflicts(proj) == []
     )
 
 
@@ -53,10 +54,11 @@ def test_missing_make_target_fails(proj):
     assert any("nope-target" in e for e in load(proj).check_rules(proj))
 
 
-def test_project_mk_target_resolves(proj):
-    (proj / "project.mk").write_text(
-        (proj / "project.mk").read_text() + "\nmy-check:\n\t@true\n"
-    )
+def test_team_makefile_target_resolves(proj):
+    mk = proj / "Makefile"
+    mk.write_text(
+        "my-check:\n\t@true\n" + mk.read_text()
+    )  # team content, outside the scaffold block
     add_rule(proj, "- **X.** Y. Enforced by: gate(make my-check).")
     assert load(proj).check_rules(proj) == []
 
@@ -210,3 +212,76 @@ def test_directory_entry_is_skipped(proj):
     ).stdout
     assert "vendored" in listed.splitlines()  # precondition: git lists the directory
     assert load(proj).check_suppressions(proj) == []
+
+
+def test_rules_resolve_without_a_team_ci_target(proj):
+    """C4: an adopted repo has no `ci:` target of its own; every core rule must cite a scaffold-* gate."""
+    (proj / "Makefile").write_text(
+        "build:\n\t@true\n"
+    )  # a team Makefile, no ci, no scaffold.mk include
+    assert load(proj).check_rules(proj) == []
+
+
+def _marker_file(proj, rel="docs/notes.md"):
+    f = proj / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(
+        "intro\n"
+        + "<" * 7
+        + " before updating\nmine\n"
+        + "=" * 7
+        + "\ntheirs\n"
+        + ">" * 7
+        + " after updating\n"
+    )
+    return f
+
+
+def test_planted_conflict_marker_fails_scaffold_guard(proj):
+    subprocess.run(["git", "add", str(_marker_file(proj))], cwd=proj, check=True)
+    assert load(proj).check_conflicts(proj) == [
+        "docs/notes.md:2: conflict marker left by a template update",
+        "docs/notes.md:6: conflict marker left by a template update",
+    ]
+    r = subprocess.run(
+        ["make", "scaffold-guard"],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode != 0 and "conflict marker" in r.stdout
+
+
+def test_untracked_file_with_marker_is_found(proj):
+    _marker_file(
+        proj, "new_untracked.md"
+    )  # never git-added, like a file copier just created
+    assert any(
+        e.startswith("new_untracked.md:2:") for e in load(proj).check_conflicts(proj)
+    )
+
+
+def test_setext_underline_is_not_a_conflict(
+    proj,
+):  # sibling: `=======` alone is Markdown, not a marker
+    (proj / "docs/title.md").write_text("Title\n" + "=" * 7 + "\n")
+    subprocess.run(["git", "add", "docs/title.md"], cwd=proj, check=True)
+    assert load(proj).check_conflicts(proj) == []
+
+
+def test_unmerged_path_is_reported(proj):
+    g = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*g, "commit", "-qm", "base"], cwd=proj, check=True)
+    subprocess.run([*g, "switch", "-qc", "side"], cwd=proj, check=True)
+    (proj / "README.md").write_text("side\n")
+    subprocess.run([*g, "commit", "-qam", "side"], cwd=proj, check=True)
+    subprocess.run([*g, "switch", "-q", "-"], cwd=proj, check=True)
+    (proj / "README.md").write_text("main\n")
+    subprocess.run([*g, "commit", "-qam", "main"], cwd=proj, check=True)
+    subprocess.run(
+        [*g, "merge", "-q", "side"], cwd=proj, check=False, capture_output=True
+    )
+    assert "README.md: unmerged (git status UU) — resolve it, then git add" in load(
+        proj
+    ).check_conflicts(proj)

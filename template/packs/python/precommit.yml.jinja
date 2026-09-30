@@ -1,5 +1,16 @@
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: "{{ ruff_pre_commit_rev }}"  # frozen: {{ ruff_pre_commit_version }}
+  - repo: local
     hooks:
-      - id: ruff
-      - id: ruff-format
+      # the project's own exact-pinned ruff (uv.lock): one pin source, and no Dependabot-bumped rev inside
+      # this managed block (spec C3). `uv run` syncs the env itself; --locked never rewrites uv.lock.
+      - id: scaffold-ruff-check
+        name: ruff check (project pin)
+        language: system
+        entry: uv run --locked ruff check --force-exclude
+        types_or: [python, pyi]
+        require_serial: true
+      - id: scaffold-ruff-format
+        name: ruff format (project pin)
+        language: system
+        entry: uv run --locked ruff format --force-exclude
+        types_or: [python, pyi]
+        require_serial: true

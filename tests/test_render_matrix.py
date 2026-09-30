@@ -7,6 +7,7 @@ import pytest
 import yaml
 from helpers import (
     ALLOWLIST,
+    MANAGED,
     PERSONAL_MARKERS,
     REPO,
     ownership,
@@ -14,14 +15,23 @@ from helpers import (
     render,
     rendered_files,
     spec_for,
+    sync_blocks,
 )
 
 TARGET = re.compile(r"^([A-Za-z0-9_.-]+):(?!=)", re.MULTILINE)
+SCAFFOLD_CI_PREREQS = [
+    "scaffold-lint",
+    "scaffold-typecheck",
+    "scaffold-test",
+    "scaffold-guard",
+    "scaffold-audit",
+]
+ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*[:+?]?=", re.MULTILINE)
 
 
 @pytest.fixture
 def proj(tmp_path):
-    return render(tmp_path / "p")
+    return render(tmp_path / "p", sync=True)
 
 
 def test_no_duplicate_make_targets(proj):
@@ -41,11 +51,18 @@ def test_makefile_recipes_use_tabs(proj):
             )
 
 
-def test_yaml_files_parse_and_lint(proj):
+@pytest.fixture(scope="module")
+def core_proj(tmp_path_factory):
+    return render(tmp_path_factory.mktemp("core") / "p", sync=True, packs=[])
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj"])
+def test_yaml_files_parse_and_lint(which, request):
+    project = request.getfixturevalue(which)
     files = [
-        proj / ".pre-commit-config.yaml",
-        proj / ".github/workflows/ci.yml",
-        proj / ".github/dependabot.yml",
+        project / ".pre-commit-config.yaml",
+        project / ".github/workflows/scaffold-ci.yml",
+        project / ".github/dependabot.yml",
     ]
     for f in files:
         yaml.safe_load(f.read_text())
@@ -57,8 +74,10 @@ def test_yaml_files_parse_and_lint(proj):
     )
 
 
-def test_workflow_linters(proj):
-    wf = str(proj / ".github/workflows/ci.yml")
+@pytest.mark.parametrize("which", ["proj", "core_proj"])
+def test_workflow_linters(which, request):
+    project = request.getfixturevalue(which)
+    wf = str(project / ".github/workflows/scaffold-ci.yml")
     subprocess.run(["uv", "run", "actionlint", wf], check=True)
     subprocess.run(
         [
@@ -76,72 +95,8 @@ def test_workflow_linters(proj):
     )
 
 
-def test_sync_gitignore_idempotent(proj):
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "sg", proj / "scripts/sync_gitignore.py"
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    (proj / ".gitignore").write_text("node_modules/\n")
-    mod.sync(proj)
-    first = (proj / ".gitignore").read_text()
-    mod.sync(proj)
-    second = (proj / ".gitignore").read_text()
-    assert first == second
-    assert first.startswith("node_modules/\n") and ".review/" in first
-
-
-def test_sync_gitignore_creates_missing_file(proj):
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "sg", proj / "scripts/sync_gitignore.py"
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    mod.sync(proj)
-    assert "# >>> scaffold >>>" in (proj / ".gitignore").read_text()
-
-
-def _sync_module(proj):
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "sg", proj / "scripts/sync_gitignore.py"
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        pytest.param("a/\n# >>> scaffold >>>\nuser-added/\nb/\n", id="orphan-begin"),
-        pytest.param("a/\n# <<< scaffold <<<\nuser-added/\n", id="orphan-end"),
-        pytest.param(
-            "a/\n# <<< scaffold <<<\nuser-added/\n# >>> scaffold >>>\nb/\n",
-            id="reversed",
-        ),
-        pytest.param(
-            "# >>> scaffold >>>\nx/\n# <<< scaffold <<<\n"
-            "# >>> scaffold >>>\ny/\n# <<< scaffold <<<\n",
-            id="duplicate-block",
-        ),
-    ],
-)
-def test_sync_gitignore_rejects_malformed_markers(proj, content):
-    mod = _sync_module(proj)
-    (proj / ".gitignore").write_text(content)
-    with pytest.raises(SystemExit, match="malformed scaffold block"):
-        mod.sync(proj)
-    assert (proj / ".gitignore").read_text() == content
-
-
 def test_constitution_rules_have_enforcement(proj):
-    text = (proj / "docs/constitution.md").read_text()
+    text = (proj / "docs/scaffold/constitution.md").read_text()
     rules = text.split("## Rules", 1)[1].split("## Deliberate omissions", 1)[0]
     lines = [ln for ln in rules.splitlines() if ln.startswith("- **")]
     assert len(lines) >= 7
@@ -150,44 +105,53 @@ def test_constitution_rules_have_enforcement(proj):
 
 def test_template_owned_rule_exempts_copier_update(proj):
     """copier update rewrites template-owned files; the rule must not forbid the update itself."""
-    text = (proj / "docs/constitution.md").read_text()
-    rule = [ln for ln in text.splitlines() if ln.startswith("- **Template-owned files")]
+    text = (proj / "docs/scaffold/constitution.md").read_text()
+    rule = [ln for ln in text.splitlines() if ln.startswith("- **Owned scaffold files")]
     assert len(rule) == 1  # presence sibling: the rule rendered
-    assert "copier update" in rule[0]
+    assert "copier update" in rule[0] and "Dependabot" in rule[0]
 
 
 def test_commit_rule_only_with_agent_layer(tmp_path):
     client_no = render(tmp_path / "a", audience="client", agent_layer=False)
     assert (
-        "Claude does not commit" not in (client_no / "docs/constitution.md").read_text()
+        "Claude does not commit"
+        not in (client_no / "docs/scaffold/constitution.md").read_text()
     )
     allowed = render(tmp_path / "b", claude_commits="allowed")
     assert (
-        "Claude does not commit" not in (allowed / "docs/constitution.md").read_text()
+        "Claude does not commit"
+        not in (allowed / "docs/scaffold/constitution.md").read_text()
     )
     never = render(tmp_path / "c", claude_commits="never")
-    assert "Claude does not commit" in (never / "docs/constitution.md").read_text()
+    assert (
+        "Claude does not commit"
+        in (never / "docs/scaffold/constitution.md").read_text()
+    )
 
 
 def test_scaffold_doc_names_commit(proj):
-    answers = (proj / ".copier-answers.yml").read_text()
+    answers = (proj / ".copier-answers.scaffold.yml").read_text()
     commit = next(
         ln.split(":", 1)[1].strip()
         for ln in answers.splitlines()
         if ln.startswith("_commit:")
     )
-    assert commit in (proj / "docs/scaffold.md").read_text()
+    assert commit in (proj / "docs/scaffold/about.md").read_text()
 
 
 def test_agent_layer_off_renders_no_agent_files(tmp_path):
-    p = render(tmp_path / "c", audience="client", agent_layer=False)
+    p = render(tmp_path / "c", sync=True, audience="client", agent_layer=False)
     assert not (p / "CLAUDE.md").exists()
     assert not (p / ".claude").exists()
 
 
 def test_agent_layer_on_renders_agent_files(tmp_path):  # presence sibling
     p = render(
-        tmp_path / "c", audience="client", agent_layer=True, claude_commits="ask"
+        tmp_path / "c",
+        sync=True,
+        audience="client",
+        agent_layer=True,
+        claude_commits="ask",
     )
     assert (p / "CLAUDE.md").exists() and (
         p / ".claude/skills/isolated-review/SKILL.md"
@@ -195,6 +159,43 @@ def test_agent_layer_on_renders_agent_files(tmp_path):  # presence sibling
     assert json.loads((p / ".claude/settings.json").read_text()) == {
         "permissions": {"ask": ["Bash(git commit *)"]}
     }
+
+
+def test_rendered_block_sources_sync_cleanly(tmp_path):
+    p = render(tmp_path / "p")
+    assert [
+        m for m in MANAGED if (p / m).exists()
+    ] == []  # copier renders no managed file
+    assert sync_blocks(p) == []
+    first = {m: (p / m).read_bytes() for m in MANAGED}
+    assert (
+        sync_blocks(p) == [] and {m: (p / m).read_bytes() for m in MANAGED} == first
+    )  # idempotent
+    make = (p / "Makefile").read_text()
+    assert (
+        "ci: scaffold-ci" in make
+        and "# >>> scaffold:core >>>\n-include scaffold.mk\n" in make
+    )
+    gitignore = (p / ".gitignore").read_text()
+    assert (
+        "# >>> scaffold:core >>>" in gitignore
+        and "# >>> scaffold:python >>>\n.venv/" in gitignore
+    )
+    dry = subprocess.run(
+        ["make", "-n", "ci"], cwd=p, capture_output=True, text=True, check=True
+    ).stdout
+    assert (
+        "uv run --script scripts/scaffold/guard.py" in dry
+    )  # the alias reaches scaffold.mk through the block
+
+
+def test_agent_layer_off_keeps_a_team_claude_md(tmp_path):
+    p = render(tmp_path / "c", audience="client", agent_layer=False)
+    (p / "CLAUDE.md").write_text("# Team notes\n")
+    sync_blocks(p)
+    assert (p / "CLAUDE.md").read_text() == "# Team notes\n"
+    assert not (p / ".claude").exists()
+    assert (p / "Makefile").exists()  # presence sibling: sync ran
 
 
 MATRIX = [
@@ -210,11 +211,20 @@ MATRIX = [
         {"audience": "client", "agent_layer": False, "observability": o}
         for o in ["none", "logfire", "otel"]
     ],
+    *[
+        {
+            "packs": [],
+            "audience": "client",
+            "agent_layer": a,
+            **({"claude_commits": "never"} if a else {}),
+        }
+        for a in (True, False)
+    ],
 ]
 
 
 def test_matrix_size():
-    assert len(MATRIX) == 21
+    assert len(MATRIX) == 23
 
 
 @pytest.mark.parametrize(
@@ -222,31 +232,43 @@ def test_matrix_size():
 )
 def test_matrix_render(tmp_path, answers):
     p = render(tmp_path / "p", **answers)
-    own = ownership()
-    classes = {k: spec_for(v) for k, v in own.items()}
+    classes = {k: spec_for(v) for k, v in ownership().items()}
+
+    def hits(rel):
+        return [k for k, s in classes.items() if s.match_file(rel)]
+
+    copier_files = rendered_files(p)
+    for rel in copier_files:
+        assert hits(rel) in (["owned"], ["seed"]), (
+            f"{rel}: {hits(rel)}"
+        )  # copier renders owned and seed only
+    assert {h for rel in copier_files for h in hits(rel)} == {"owned", "seed"}
+    sync_blocks(p)
     for rel in rendered_files(p):
-        hits = [k for k, s in classes.items() if s.match_file(rel)]
-        assert len(hits) == 1, f"{rel}: {hits}"
-    assert not any(classes["framework"].match_file(r) for r in rendered_files(p))
-    answers_text = (p / ".copier-answers.yml").read_text()
-    for q in ("python_version", "observability"):
-        assert f"{q}:" in answers_text, (
-            f"pack question {q} missing (silent !include miss?)"
-        )
+        assert len(hits(rel)) == 1, f"{rel}: {hits(rel)}"
+    assert any(
+        hits(rel) == ["managed"] for rel in rendered_files(p)
+    )  # presence: sync wrote managed files
+    answers_text = (p / ".copier-answers.scaffold.yml").read_text()
+    if "python" in answers.get("packs", ["python"]):
+        for q in ("python_version", "observability"):
+            assert f"{q}:" in answers_text, (
+                f"pack question {q} missing (silent !include miss?)"
+            )
     adr = p / "docs/decisions/0001-logfire-sub-processor.md"
-    if answers["audience"] == "client" and answers["observability"] == "logfire":
+    if answers["audience"] == "client" and answers.get("observability") == "logfire":
         assert adr.exists(), "client + logfire must render the egress ADR"
         assert "sub-processor" in adr.read_text()
     else:
         assert not adr.exists(), (
             "egress ADR only for client + logfire"
         )  # absence sibling
-    scaffold_doc = (p / "docs/scaffold.md").read_text()
+    scaffold_doc = (p / "docs/scaffold/about.md").read_text()
     assert str(REPO) not in scaffold_doc, (
-        "local template path leaked into docs/scaffold.md"
+        "local template path leaked into docs/scaffold/about.md"
     )
     assert "a local checkout of project-scaffold" in scaffold_doc  # presence sibling
-    assert "`.copier-answers.yml`" in scaffold_doc
+    assert "`.copier-answers.scaffold.yml`" in scaffold_doc
     if answers["agent_layer"]:
         assert "/scaffold:update-project" in scaffold_doc
     else:
@@ -254,7 +276,7 @@ def test_matrix_render(tmp_path, answers):
         assert "uvx copier@" in scaffold_doc
     if answers["audience"] == "client":
         for rel in rendered_files(p):
-            if rel == ".copier-answers.yml":
+            if rel == ".copier-answers.scaffold.yml":
                 # tests render from the local checkout by construction; scaffold.py refuses that for real
                 # client renders, so there _src_path is the public GitHub handle (spec §6, R5-I5)
                 continue
@@ -268,9 +290,9 @@ def test_makefile_has_pinned_hooks_target(proj):
     pin = yaml.safe_load((REPO / "template/pins.yml").read_text())[
         "pre_commit_version"
     ]["default"]
-    text = (proj / "Makefile").read_text()
-    assert re.search(r"^hooks: .*## ", text, re.MULTILINE), (
-        "hooks target missing or not in make help"
+    text = (proj / "scaffold.mk").read_text()
+    assert re.search(r"^scaffold-hooks: .*## ", text, re.MULTILINE), (
+        "scaffold-hooks target missing or not in make scaffold-help"
     )
     assert f"\tuvx pre-commit@{pin} install\n" in text
 
@@ -299,7 +321,7 @@ def test_scaffold_doc_src_path_only_when_remote(src, shown):
     import jinja2
 
     tmpl = jinja2.Template(
-        (REPO / "template/project/docs/scaffold.md.jinja").read_text()
+        (REPO / "template/project/docs/scaffold/about.md.jinja").read_text()
     )
     out = tmpl.render(
         _copier_answers={"_src_path": src, "_commit": "v1.0.0"},
@@ -322,8 +344,12 @@ def test_scripts_ruff_format_stable_under_newer_project_python(proj):
     (proj / "pyproject.toml").write_text(
         '[project]\nname = "p"\nversion = "0"\nrequires-python = ">=3.14"\n'
     )
-    scripts = sorted(str(p.relative_to(proj)) for p in (proj / "scripts").glob("*.py"))
-    assert "scripts/guard.py" in scripts  # presence sibling: the check saw guard.py
+    scripts = sorted(
+        str(p.relative_to(proj)) for p in (proj / "scripts/scaffold").glob("*.py")
+    )
+    assert (
+        "scripts/scaffold/guard.py" in scripts
+    )  # presence sibling: the check saw guard.py
     r = subprocess.run(
         ["uvx", f"ruff@{pin}", "format", "--check", *scripts],
         cwd=proj,
@@ -338,4 +364,122 @@ def test_rendered_ci_uses_pinned_runner(proj):
     image = yaml.safe_load((REPO / "template/pins.yml").read_text())["runner_image"][
         "default"
     ]
-    assert f"runs-on: {image}\n" in (proj / ".github/workflows/ci.yml").read_text()
+    assert (
+        f"runs-on: {image}\n"
+        in (proj / ".github/workflows/scaffold-ci.yml").read_text()
+    )
+
+
+def test_scaffold_mk_targets_and_variables_are_namespaced(proj):
+    text = (proj / "scaffold.mk").read_text()
+    targets = [t for t in TARGET.findall(text) if t != ".PHONY"]
+    assert (
+        "scaffold-python-lint" in targets
+    )  # presence sibling: the pack fragment was included
+    assert [t for t in targets if not t.startswith("scaffold-")] == []
+    assert [v for v in ASSIGN.findall(text) if not v.startswith("SCAFFOLD_")] == []
+    ci = next(ln for ln in text.splitlines() if ln.startswith("scaffold-ci:"))
+    assert ci.split(":", 1)[1].split("##")[0].split() == SCAFFOLD_CI_PREREQS
+
+
+def test_answers_file_is_namespaced(proj):
+    assert (proj / ".copier-answers.scaffold.yml").is_file()
+    assert not (proj / ".copier-answers.yml").exists()
+
+
+def test_wording_names_scaffold_targets(proj):
+    constitution = (proj / "docs/scaffold/constitution.md").read_text()
+    assert (
+        "gate(make scaffold-ci)" in constitution
+        and "gate(make scaffold-guard)" in constitution
+    )
+    assert "`make ci`" not in constitution and "gate(make ci)" not in constitution
+    claude = (proj / "CLAUDE.md").read_text()
+    assert "`make scaffold-help`" in claude and "`make scaffold-ci`" in claude
+    assert "@docs/scaffold/constitution.md" in claude
+    assert (
+        "`make scaffold-ci`" in (proj / ".github/PULL_REQUEST_TEMPLATE.md").read_text()
+    )
+
+
+def test_decisions_dir_moves_the_ledger_and_its_references(tmp_path):
+    p = render(
+        tmp_path / "p",
+        sync=True,
+        decisions_dir="docs/adr",
+        audience="client",
+        agent_layer=True,
+        claude_commits="never",
+        observability="logfire",
+    )
+    assert (p / "docs/adr/_template.md").is_file() and (
+        p / "docs/adr/0001-logfire-sub-processor.md"
+    ).is_file()
+    assert not (p / "docs/decisions").exists()
+    assert (
+        "**Decisions go in `docs/adr/`;"
+        in (p / "docs/scaffold/constitution.md").read_text()
+    )
+    assert "`docs/adr/` updated" in (p / ".github/PULL_REQUEST_TEMPLATE.md").read_text()
+    assert "decisions_dir: docs/adr" in (p / ".copier-answers.scaffold.yml").read_text()
+
+
+def test_existing_team_adr_template_survives_a_copy(tmp_path):
+    dst = tmp_path / "team"
+    (dst / "docs/adr").mkdir(parents=True)
+    (dst / "docs/adr/_template.md").write_text("mine\n")
+    render(dst, decisions_dir="docs/adr")
+    assert (dst / "docs/adr/_template.md").read_text() == "mine\n"
+    assert (
+        dst / "docs/handovers/_template.md"
+    ).is_file()  # presence sibling: the copy ran
+
+
+CORE_NA = [
+    "scaffold-core-lint-na",
+    "scaffold-core-typecheck-na",
+    "scaffold-core-test-na",
+]
+
+
+def test_zero_pack_render_has_the_core_na_stubs(tmp_path):
+    p = render(tmp_path / "p", sync=True, packs=[])
+    mk = (p / "scaffold.mk").read_text()
+    for t in CORE_NA:
+        assert re.search(rf"^{t}: .*## ", mk, re.MULTILINE), t
+    out = subprocess.run(
+        ["make", "scaffold-lint", "scaffold-typecheck", "scaffold-test"],
+        cwd=p,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert out.count("no stack pack selected") == 3
+    omissions = (
+        (p / "docs/scaffold/constitution.md")
+        .read_text()
+        .split("## Deliberate omissions", 1)[1]
+    )
+    assert all(f"`{t}`" in omissions for t in CORE_NA)
+    assert "packs: none (core only)" in (p / "docs/scaffold/about.md").read_text()
+
+
+def test_python_render_has_no_core_na_stubs(proj):  # absence sibling
+    mk = (proj / "scaffold.mk").read_text()
+    assert "scaffold-python-lint" in mk  # presence: this is a python render
+    assert [t for t in CORE_NA if t in mk] == []
+    assert "-na`" not in (proj / "docs/scaffold/constitution.md").read_text()
+
+
+def test_zero_pack_render_passes_the_guard(tmp_path):
+    p = render(tmp_path / "p", sync=True, packs=[])
+    subprocess.run(["git", "init", "-q"], cwd=p, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=p, check=True)
+    r = subprocess.run(
+        ["uv", "run", "--script", "scripts/scaffold/guard.py"],
+        cwd=p,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 0, r.stdout
