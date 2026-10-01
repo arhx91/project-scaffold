@@ -273,6 +273,8 @@ def settings_text(root: Path) -> str | None:
     """The new `.claude/settings.json` text, or None when it must not be written (spec §1.3b).
 
     Structured merge: drop retired entries, add current ones, touch nothing else. Computes only; `sync` writes."""
+    if not (root / SETTINGS_LINES).is_file() and not (root / SETTINGS_RETIRED).is_file():
+        return None  # agent layer off: the scaffold never reads or writes the team's settings.json (plan R19)
     target = root / SETTINGS
     retired, current = _setting_entries(root / SETTINGS_RETIRED), _setting_entries(root / SETTINGS_LINES)
     if not current and not target.exists():
@@ -305,15 +307,23 @@ def settings_text(root: Path) -> str | None:
     return json.dumps(data, indent=2) + "\n"
 
 
-def _write(path: Path, text: str) -> None:
+def _read(path: Path) -> tuple[str | None, bool]:
+    """The file's text with LF line ends, and whether it used CRLF: a team's CRLF file stays CRLF (plan R18)."""
+    if not path.exists():
+        return None, False
+    raw = path.read_bytes().decode()
+    return raw.replace("\r\n", "\n"), "\r\n" in raw
+
+
+def _write(path: Path, text: str, crlf: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode())
 
 
 def sync(root: Path) -> list[str]:
     """Compute and validate every target first, then write: a refusal anywhere leaves every file untouched."""
     warnings: list[str] = []
-    writes: list[tuple[Path, str]] = []
+    writes: list[tuple[Path, str, bool]] = []
     for target in TARGETS:
         source = root / BLOCKS / target.source
         if not source.is_file():
@@ -321,17 +331,17 @@ def sync(root: Path) -> list[str]:
         parts = parse_source(source.read_text(), str(BLOCKS / target.source))
         preamble = parts.pop(PREAMBLE, None)
         path = root / target.path
-        old = path.read_text() if path.exists() else None
+        old, crlf = _read(path)
         base = old if old is not None else (preamble + "\n" if preamble else "")
         new, warns = apply(base, target, parts)
         warnings += warns
         if new != old:
-            writes.append((path, new))
+            writes.append((path, new, crlf))
     settings = settings_text(root)
     if settings is not None:
-        writes.append((root / SETTINGS, settings))
-    for path, text in writes:
-        _write(path, text)
+        writes.append((root / SETTINGS, settings, _read(root / SETTINGS)[1]))
+    for path, text, crlf in writes:
+        _write(path, text, crlf)
     return warnings
 
 

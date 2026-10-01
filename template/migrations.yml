@@ -10,6 +10,8 @@
 #   delete   after-stage: remove the old path
 #   fold     after-stage: restore, move its content (beyond the shipped header) into `to`, delete it
 # performed_by: scaffold.py — done by scaffold.py before copier runs; declarative only, skipped by migrate.py
+# A folder that only the old render had is deleted whole by copier (_remove_old_files), team files included: a
+# folder the template stops rendering needs a `restore` entry for the team's files under it, or it stays rendered.
 - {version: v0.2.0, path: .copier-answers.yml, action: move, to: .copier-answers.scaffold.yml, performed_by: scaffold.py}
 - {version: v0.2.0, path: docs/constitution.md, action: move, to: docs/scaffold/constitution.md}
 - {version: v0.2.0, path: docs/testing.md, action: move, to: docs/scaffold/testing.md}

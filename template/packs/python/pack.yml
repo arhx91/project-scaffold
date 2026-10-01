@@ -8,3 +8,4 @@ bootstrap:  # --bare: no README and no print() in __init__.py (a print would fai
 marker: pyproject.toml
 framework_owned: [pyproject.toml, uv.lock, .python-version, "src/*/__init__.py"]
 requires: [uv]
+gates_na: {}  # the gate contract (spec §2.1a): every gate has a real target; list a gate here to omit it

@@ -1,4 +1,4 @@
-# Five classes (spec §1.2); every path the scaffold writes is in exactly one. seed == ⋃ _skip_if_exists.
+# Five classes (spec §1.2); every path the scaffold writes is in exactly one, except the two decision records (framework inside the seed folder, R7). seed == ⋃ _skip_if_exists.
 owned:        # rendered by copier; changed only by a template update (3-way merged)
   - .copier-answers.scaffold.yml
   - scaffold.mk
@@ -33,8 +33,12 @@ seed:         # rendered once if missing (copier _skip_if_exists); never merged
   - src/*/settings.py
   - tests/conftest.py
   - tests/test_logging_setup.py
-framework:    # created once by scaffold.py (a pack bootstrap or adopt); never rendered, but a pack migration can bump
-              # its pinned dev tools in pyproject.toml/uv.lock (bump_tools.py)
+framework:    # created once by scaffold.py (adopt, a pack bootstrap) or by the v0.2.1 migration; never rendered. A pack
+              # migration can bump pinned dev tools in pyproject.toml/uv.lock (bump_tools.py). The two decision records
+              # sit inside the seed folder <decisions_dir>/**: the one named two-class exception (plan R7).
+  - .scaffold/guard.baseline
+  - "{{ decisions_dir | default('docs/decisions', true) }}/*-adopt-project-scaffold.md"
+  - "{{ decisions_dir | default('docs/decisions', true) }}/*-scaffold-migration-record.md"
   - pyproject.toml
   - uv.lock
   - .python-version

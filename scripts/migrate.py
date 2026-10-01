@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -68,6 +69,14 @@ MAKE_PREAMBLE_ADVICE = {
 COLLISION_SUFFIX = ".v0.1.x"
 EXCLUDE = "info/exclude"  # under the git dir: local ignore rules, never committed
 GITIGNORE_LINES = "scripts/gitignore.lines"
+BASELINE = (
+    ".scaffold/guard.baseline"  # == guard.BASELINE == scaffold.BASELINE (parity tests)
+)
+ADOPTION_RECORD = "adopt-project-scaffold"  # == scaffold.ADOPTION_RECORD
+MIGRATION_RECORD = "scaffold-migration-record"  # == scaffold.MIGRATION_RECORD
+# == scaffold.LEGACY_TARGETS_PREVIOUS: the list of the last v0.2.0 migration, kept by update (plan R10)
+LEGACY_TARGETS_PREVIOUS = "scaffold/legacy-targets.previous"
+RECORD_NUMBER = re.compile(r"^(\d{3,})-")
 
 
 def entries(version: str, path: Path = MIGRATIONS) -> list[dict]:
@@ -377,8 +386,8 @@ def legacy_lines(project: Path, kept: list[str]) -> list[str]:
             ]
         else:
             out.append(
-                f"{rel}: your edited v0.1.x file was kept and the scaffold blocks were added;"
-                " remove the v0.1.x content they now provide"
+                f"{rel}: your edited v0.1.x file was kept, and the scaffold blocks were added where their entries"
+                " were not already present; remove the v0.1.x content they now provide"
             )
     return out
 
@@ -446,12 +455,144 @@ def _after(project: Path, version: str) -> list[str]:
     return log
 
 
+def next_record_number(folder: Path) -> str:
+    """== scaffold.next_record_number (parity test, plan R8)."""
+    names = [f.name for f in folder.glob("*.md")] if folder.is_dir() else []
+    found = [m[1] for n in names if (m := RECORD_NUMBER.match(n))]
+    width = max([4, *(len(n) for n in found)])
+    return str(max([0, *(int(n) for n in found)]) + 1).zfill(width)
+
+
+def today() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def _baseline_entries(path: Path) -> int:
+    lines = path.read_text().splitlines() if path.is_file() else []
+    return sum(
+        int(ln.split("\t")[3]) for ln in lines if ln.strip() and not ln.startswith("#")
+    )
+
+
+def _last_leftovers(project: Path) -> list[str]:
+    """This run's v0.2.0 list (a v0.1.x update), else the one the last update kept (plan R10)."""
+    for rel in (LEGACY_TARGETS_FILE, LEGACY_TARGETS_PREVIOUS):
+        f = git_dir(project) / rel
+        if f.is_file():
+            return [ln for ln in f.read_text().splitlines() if ln.strip()]
+    return []
+
+
+def migration_record(
+    number: str,
+    version: str,
+    base_branch: str,
+    entries: int,
+    taken: bool,
+    legacy: list[str],
+    date: str,
+) -> str:
+    return "\n".join(
+        [
+            f"# {number} — project-scaffold {version} migration record ({date}, migrate.py)",
+            "**Status:** proposed — the team confirms the open decisions below",
+            "**Supersedes:** —",
+            "**Spec:** project-scaffold, `docs/scaffold/about.md`",
+            "",
+            "## Context",
+            (
+                f"This project was scaffolded before {version}, which added the guard baseline and its ratchet."
+                " It has no adoption record, so this record takes its place."
+            ),
+            "",
+            "## Choice",
+            f"- Base branch: `{base_branch}`. The reviewer, the guard ratchet and `scaffold-ci.yml` compare with it.",
+            (
+                f"- Guard baseline: `{BASELINE}`, {entries} baselined suppression(s),"
+                f" {'taken by this update' if taken else 'already present'}. It never grows;"
+                " `make scaffold-guard-prune` removes fixed debt."
+            ),
+            "",
+            "## Open team decisions",
+            f"- Whether `scaffold-ci` becomes a required status check on `{base_branch}` (branch protection). Open.",
+            "",
+            "## Legacy targets from the v0.2.0 migration",
+            *([f"- {ln}" for ln in legacy] or ["None recorded on this machine."]),
+            "",
+        ]
+    )
+
+
+def practices(
+    project: Path, version: str, decisions_dir: str, base_branch: str
+) -> list[str]:
+    """Spec §5.1 v0.2.1 migration, for every project at v0.2.0 (migrated from v0.1.x or adopted at v0.2.0)."""
+    log = []
+    baseline = project / BASELINE
+    taken = not baseline.exists()
+    if taken:
+        try:
+            r = subprocess.run(
+                ["make", "scaffold-guard-baseline"],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError as e:
+            # inside copier's output a traceback hides the cause: the same clean, non-zero failure as a failed make
+            raise SystemExit(
+                f"migrate {version}: make scaffold-guard-baseline failed: make was not found ({e})"
+            ) from None
+        if r.returncode:
+            raise SystemExit(
+                f"migrate {version}: make scaffold-guard-baseline failed:\n{r.stdout}{r.stderr}"
+            )
+        log.append(f"wrote {BASELINE}")
+    else:
+        log.append(f"kept {BASELINE}")
+    if _git(project, "check-ignore", "-q", "--no-index", BASELINE).returncode == 0:
+        log.append(
+            f"WARNING: {BASELINE} is ignored by git (git check-ignore -v --no-index {BASELINE}): stop ignoring it"
+            " and commit it, or every pull request fails the ratchet"
+        )
+    folder = project / decisions_dir
+    if any(folder.glob(f"*-{ADOPTION_RECORD}.md")) or any(
+        folder.glob(f"*-{MIGRATION_RECORD}.md")
+    ):
+        log.append("kept the existing adoption or migration record")
+        return log
+    number = next_record_number(folder)
+    rel = f"{decisions_dir}/{number}-{MIGRATION_RECORD}.md"
+    (project / rel).parent.mkdir(parents=True, exist_ok=True)
+    text = migration_record(
+        number,
+        version,
+        base_branch,
+        _baseline_entries(baseline),
+        taken,
+        _last_leftovers(project),
+        today(),
+    )
+    (project / rel).write_text(text)
+    log.append(f"wrote {rel}")
+    return log
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=["before", "after"])
+    ap.add_argument("stage", choices=["before", "after", "practices"])
     ap.add_argument("--version", required=True)
+    ap.add_argument("--decisions-dir")
+    ap.add_argument("--base-branch")
     a = ap.parse_args(argv)
-    for line in (before if a.stage == "before" else after)(Path.cwd(), a.version):
+    if a.stage == "practices":
+        if not (a.decisions_dir and a.base_branch):
+            ap.error("practices needs --decisions-dir and --base-branch")
+        lines = practices(Path.cwd(), a.version, a.decisions_dir, a.base_branch)
+    else:
+        lines = (before if a.stage == "before" else after)(Path.cwd(), a.version)
+    for line in lines:
         print(f"migrate {a.version} {a.stage}: {line}")
     return 0
 

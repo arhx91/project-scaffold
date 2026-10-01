@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -128,3 +129,37 @@ def test_repo_workflows_and_precommit_config_lint_clean():
     ]:
         r = _run(*cmd)
         assert r.returncode == 0, f"{cmd[0]}:\n{r.stdout}{r.stderr}"
+
+
+def test_packaging_is_an_explicit_dev_dependency():
+    """Ledger 77: bump_tools.py imports packaging, and the tests load bump_tools.py; the dev group must name it."""
+    dev = tomllib.loads((REPO / "pyproject.toml").read_text())["dependency-groups"][
+        "dev"
+    ]
+    names = {re.split(r"[<>=!~ \[]", d, maxsplit=1)[0].lower() for d in dev}
+    assert "copier" in names  # presence sibling: the parse found the group
+    assert "packaging" in names
+
+
+def test_make_lint_checks_the_line_length_of_template_scripts():
+    """Ledger 55: template scripts ship into projects whose ruff.toml sets line-length = 120."""
+    lint = (
+        (REPO / "Makefile").read_text().split("\nlint:\n", 1)[1].split("\ntest:", 1)[0]
+    )
+    assert (
+        "uv run ruff check $(wildcard scripts) template/project/scripts tests" in lint
+    )  # presence sibling
+    assert (
+        "uv run ruff check --line-length 120 --extend-select E501 template/project/scripts"
+        in lint
+    )
+
+
+def test_make_ci_still_runs_the_render_matrix():
+    """§5.2 split: make test leaves the matrix out for speed; make ci, which CI and the release run, keeps it."""
+    mk = (REPO / "Makefile").read_text()
+    assert re.search(r"^ci: lint test matrix audit$", mk, re.MULTILINE)
+    assert 'uv run pytest -m "not e2e and not matrix"' in mk
+    assert "uv run pytest -m matrix -o addopts=" in mk
+    pyproject = (REPO / "pyproject.toml").read_text()
+    assert '"matrix: ' in pyproject

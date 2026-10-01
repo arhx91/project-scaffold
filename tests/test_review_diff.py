@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from helpers import render
+from helpers import REPO, render
 
 
 def git(cwd: Path, *args: str) -> None:
@@ -40,6 +40,22 @@ def test_executable(repo):
     assert os.stat(repo / "scripts/scaffold/review-diff.sh").st_mode & stat.S_IXUSR
 
 
+def test_template_script_is_executable_in_the_git_index():
+    """copier update from a committed ref takes the mode from the template's git index (decision 0003 P3);
+    a render from the dirty working tree reads the file's mode instead, so test_executable cannot see this."""
+    rel = "template/project/scripts/scaffold/review-diff.sh.jinja"
+    out = subprocess.run(
+        ["git", "ls-files", "-s", "--", rel],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.split()[:1] == ["100755"], (
+        out.stdout
+    )  # an empty listing (path untracked) is red too
+
+
 def test_untracked_new_file_is_shown(repo):
     (repo / "brand_new.py").write_text("x = 1\n")
     out = run(repo)
@@ -55,10 +71,10 @@ def test_no_evidence_file(repo):
     assert "NO EVIDENCE FILE" in run(repo).stdout
 
 
-def test_master_default_branch(tmp_path):
+def test_a_master_base_branch_answer_diffs_against_master(tmp_path):
     # Committed on a branch off master: only a master merge-base shows it
     # (diff against HEAD would be empty and the file is no longer untracked).
-    p = render(tmp_path / "m")
+    p = render(tmp_path / "m", base_branch="master")
     git(p, "init", "-q", "-b", "master")
     git(p, "add", "-A")
     git(p, "commit", "-qm", "base")
@@ -120,4 +136,42 @@ def test_unresolvable_base_prints_the_marker_first_and_exits_0(tmp_path):
     (p / "x.txt").write_text("x\n")
     out = run(p)
     assert out.returncode == 0  # a non-zero exit would abort the whole skill (C6)
-    assert out.stdout.splitlines() == ["BASE UNRESOLVED: main, master"]
+    assert out.stdout.splitlines() == ["BASE UNRESOLVED: main"]
+
+
+def test_the_base_branch_answer_is_the_base(tmp_path):
+    """Spec §2.3 "Base branch": a repo whose base is develop diffs against develop, not against main."""
+    p = render(tmp_path / "d", base_branch="develop")
+    git(p, "init", "-q", "-b", "main")
+    git(p, "add", "-A")
+    git(p, "commit", "-qm", "base")
+    git(p, "checkout", "-qb", "develop")
+    (p / "on_develop.txt").write_text("d\n")
+    git(p, "add", "on_develop.txt")
+    git(p, "commit", "-qm", "develop work")
+    git(p, "checkout", "-qb", "feature")
+    (p / "feature.txt").write_text("f\n")
+    git(p, "add", "feature.txt")
+    git(p, "commit", "-qm", "feature work")
+    out = run(p)
+    assert out.returncode == 0 and "feature.txt" in out.stdout
+    assert (
+        "on_develop.txt" not in out.stdout
+    )  # the commit on develop is part of the base, not of the review
+
+
+def test_the_remote_tracking_base_serves_without_a_local_branch(tmp_path):
+    """R4: a clone whose local base branch is gone still diffs against origin/<base_branch>."""
+    origin = render(tmp_path / "origin")
+    git(origin, "init", "-q", "-b", "main")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-qm", "base")
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(origin), str(clone))
+    git(clone, "checkout", "-qb", "feature")
+    git(clone, "branch", "-D", "main")
+    (clone / "feature.txt").write_text("f\n")
+    git(clone, "add", "feature.txt")
+    git(clone, "commit", "-qm", "feature work")
+    out = run(clone)
+    assert out.returncode == 0 and "feature.txt" in out.stdout

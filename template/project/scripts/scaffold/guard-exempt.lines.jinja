@@ -1,0 +1,4 @@
+# Path prefixes the suppression scan skips, one per line (spec §2.1 row i). Each selected pack adds its own.
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'guard-exempt.lines') %}
+{%- endfor %}

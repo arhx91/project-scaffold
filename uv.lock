@@ -286,6 +286,7 @@ source = { virtual = "." }
 dev = [
     { name = "actionlint-py" },
     { name = "copier" },
+    { name = "packaging" },
     { name = "pathspec" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -301,6 +302,7 @@ dev = [
 dev = [
     { name = "actionlint-py", specifier = ">=1.7" },
     { name = "copier", specifier = "==9.18.2" },
+    { name = "packaging", specifier = ">=24" },
     { name = "pathspec", specifier = ">=0.12" },
     { name = "pre-commit", specifier = ">=4" },
     { name = "pytest", specifier = ">=8" },

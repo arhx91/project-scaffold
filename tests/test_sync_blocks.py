@@ -506,3 +506,50 @@ def test_sync_runs_unless_the_copier_task_meets_the_marker(
     assert sb.main(argv) == 0
     assert "deferred" not in capsys.readouterr().out
     assert "# >>> scaffold:core >>>" in (root / "Makefile").read_text()
+
+
+@pytest.mark.parametrize("team", ["{not json", "[]", '{"permissions": []}'])
+def test_with_the_agent_layer_off_the_team_settings_file_is_never_read(tmp_path, team):
+    """R19 (I1 residual): without settings.lines and settings.retired.lines, the team's file is not ours."""
+    root = project(tmp_path, {"Makefile": MAKE_SRC}, {".claude/settings.json": team})
+    sb.sync(root)
+    assert (root / ".claude/settings.json").read_text() == team
+    assert (root / "Makefile").exists()  # presence sibling: the sync ran
+
+
+def test_a_crlf_team_file_keeps_crlf_line_endings(tmp_path):
+    """R18 (ledger 20): the first sync rewrote a CRLF team file to LF."""
+    root = project(tmp_path, {"Makefile": MAKE_SRC, "gitignore": GITIGNORE_SRC})
+    (root / "Makefile").write_bytes(b"build:\r\n\t@echo team\r\n")
+    (root / ".gitignore").write_bytes(b"target/\r\n")
+    sb.sync(root)
+    for rel in ("Makefile", ".gitignore"):
+        raw = (root / rel).read_bytes()
+        assert b"# >>> scaffold:core >>>\r\n" in raw, rel
+        assert b"\n" not in raw.replace(b"\r\n", b""), rel  # every line end is CRLF
+    assert (root / "Makefile").read_bytes().startswith(b"build:\r\n\t@echo team\r\n")
+    first = {rel: (root / rel).read_bytes() for rel in ("Makefile", ".gitignore")}
+    sb.sync(root)
+    again = {rel: (root / rel).read_bytes() for rel in first}
+    assert again == first  # a rerun is byte-identical
+
+
+def test_an_lf_team_file_stays_lf(tmp_path):  # sibling
+    root = project(
+        tmp_path, {"Makefile": MAKE_SRC}, {"Makefile": "build:\n\t@echo team\n"}
+    )
+    sb.sync(root)
+    assert b"\r" not in (root / "Makefile").read_bytes()
+
+
+def test_with_the_agent_layer_off_the_team_settings_file_is_never_opened(tmp_path):
+    """R19, strengthened: a valid file can't tell 'validated' from 'not read'; an unreadable one can."""
+    root = project(tmp_path, {"Makefile": MAKE_SRC}, {".claude/settings.json": "{}\n"})
+    settings = root / ".claude/settings.json"
+    settings.chmod(0)
+    try:
+        sb.sync(root)
+    finally:
+        settings.chmod(0o644)
+    assert settings.read_text() == "{}\n"
+    assert (root / "Makefile").exists()  # presence sibling: the sync ran

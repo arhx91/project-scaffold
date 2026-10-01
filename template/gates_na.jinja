@@ -1,0 +1,27 @@
+{#- Gate contract (spec §2.1a): every scaffold-<owner>-<gate>-na target and its constitution line are generated here
+    from gates_na data, never hand-written. The owners are the selected packs (gates_na in their pack.yml), or
+    `core` when no pack is selected (template/core.yml, C1). copier cannot load a YAML file into the context, so a
+    macro renders the file and from_yaml parses it (plan R1, decision 0003 P1). Jinja's capitalize would lowercase
+    the rest of a reason ("no SQL" -> "No sql"), so only the first letter is raised. -#}
+{%- macro _data(owner) -%}
+{%- if owner == 'core' -%}{% include pathjoin('template', 'core.yml') %}{%- else -%}{% include pathjoin('template', 'packs', owner, 'pack.yml') %}{%- endif -%}
+{%- endmacro -%}
+{%- macro make_targets(packs) -%}
+{%- for owner in (packs or ['core']) %}
+{%- set na = (_data(owner) | from_yaml).gates_na or {} %}
+{%- for gate in ['lint', 'typecheck', 'test', 'audit'] if gate in na %}
+SCAFFOLD_{{ gate | upper }}_TARGETS += scaffold-{{ owner }}-{{ gate }}-na
+.PHONY: scaffold-{{ owner }}-{{ gate }}-na
+scaffold-{{ owner }}-{{ gate }}-na: ## Deliberate omission: {{ na[gate].reason }}
+	@echo "scaffold-{{ owner }}-{{ gate }}-na: {{ gate }} not applicable — {{ na[gate].reason }} (trigger to revisit: {{ na[gate].trigger }})"
+{%- endfor %}
+{%- endfor %}
+{%- endmacro -%}
+{%- macro omissions(packs) -%}
+{%- for owner in (packs or ['core']) %}
+{%- set na = (_data(owner) | from_yaml).gates_na or {} %}
+{%- for gate in ['lint', 'typecheck', 'test', 'audit'] if gate in na %}
+- **No {{ gate }} gate (`scaffold-{{ owner }}-{{ gate }}-na`).** {{ na[gate].reason[:1] | upper ~ na[gate].reason[1:] }}. Trigger to revisit: {{ na[gate].trigger }}.
+{%- endfor %}
+{%- endfor %}
+{%- endmacro -%}

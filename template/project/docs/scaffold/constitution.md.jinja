@@ -1,3 +1,4 @@
+{%- from pathjoin('template', 'gates_na.jinja') import omissions -%}
 # Constitution — {{ project_name }}
 
 Owned by the scaffold. Project rules and omissions live in `docs/scaffold/rules.project.md`.
@@ -22,11 +23,7 @@ Every rule names what enforces it; `scripts/scaffold/guard.py` checks that each 
 - **No coverage gate.** A line that ran is not a line that was checked; mutation evidence does that work. Trigger to revisit: a team that cannot review mutation evidence.
 - **No mutation-testing tool.** Mutation is performed and recorded per task. Trigger: a codebase where manual mutation stops scaling.
 - **No multi-agent audit (`/sweep`).** Separate sub-project. Trigger: a milestone such as handover or go-live.
-{%- if not packs %}
-- **No lint gate (`scaffold-core-lint-na`).** No stack pack selected, so there is nothing to lint. Trigger to revisit: select a pack.
-- **No typecheck gate (`scaffold-core-typecheck-na`).** No stack pack selected, so there is nothing to typecheck. Trigger to revisit: select a pack.
-- **No test gate (`scaffold-core-test-na`).** No stack pack selected, so there is no test runner. Trigger to revisit: select a pack.
-{%- endif %}
+{{- omissions(packs) }}
 {%- for p in packs %}
 {% include pathjoin('template', 'packs', p, 'constitution-omissions.md.jinja') %}
 {%- endfor %}

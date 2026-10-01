@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -66,7 +67,23 @@ def project(request, tmp_path_factory):
 
 
 def test_make_ci_green(project):
-    sh(["make", "scaffold-ci"], cwd=project)
+    assert (project / "uv.lock").is_file()  # carry 4: a real copy ran the uv lock task
+    out = sh(["make", "scaffold-ci"], cwd=project).stdout
+    for label in (
+        "ruff",
+        "ty",
+        "pytest",
+        "uv-audit",
+        "gitleaks",
+    ):  # R14: each real gate counted a non-empty set
+        assert re.search(rf"^{label}: [1-9]\d* files$", out, re.MULTILINE), label
+    assert (
+        "ratchet: skipped, the repository has no commits yet" in out
+    )  # case 1: before the first commit
+    assert (project / ".scaffold/guard.baseline").is_file()
+    assert (
+        len(list((project / "docs/decisions").glob("*-adopt-project-scaffold.md"))) == 1
+    )
 
 
 def _canary(project: Path) -> Path:

@@ -1,0 +1,6 @@
+# Core gate data (spec §2.1a, C1). With no pack selected, the core lists lint, typecheck and test as deliberate
+# omissions. template/gates_na.jinja generates their -na targets and constitution lines from here.
+gates_na:
+  lint: {reason: no stack pack selected, trigger: select a pack}
+  typecheck: {reason: no stack pack selected, trigger: select a pack}
+  test: {reason: no stack pack selected, trigger: select a pack}

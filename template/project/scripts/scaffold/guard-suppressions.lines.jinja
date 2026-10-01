@@ -1,0 +1,6 @@
+# Pack suppression rules (spec §2.1 row j), one per line, five fields separated by a TAB:
+#   id, extensions (comma-separated), match regex, unless regex (or -), message
+# A pack rule replaces the core rule for its extensions. Each selected pack adds its own lines.
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'guard-suppressions.lines') %}
+{%- endfor %}

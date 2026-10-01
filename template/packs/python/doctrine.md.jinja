@@ -1,5 +1,8 @@
 
 ## Python
+- An absence check is `assert x not in …`; its presence sibling asserts `x in …` where `x` belongs.
+- Guard tests go in `tests/guards/`; the type canary is `tests/canary/typegate.py`.
+- Build broken fixtures inside the test, in pytest's `tmp_path`.
 - Assert logs with `structlog.testing.capture_logs()`{% if observability == 'logfire' %} and spans with Logfire's `capfire` fixture{% endif %}.
 - Call `configure_logging(Settings(), load_scrub_keys(Path("scrub_keys.txt")))` once at the entry point, before any logger is used (loggers cache on first use).
 - Every error path logs: a test asserts the error event is present (presence sibling).
