@@ -122,6 +122,10 @@ def _pin(root, key) -> str:
     return yaml.safe_load((root / "template/pins.yml").read_text())[key]["default"]
 
 
+def _branch(proj) -> str:
+    return sh(["git", "branch", "--show-current"], proj).stdout.strip()
+
+
 def _locked(proj, name) -> str:
     return next(
         p["version"]
@@ -137,8 +141,11 @@ def test_update_of_a_pristine_v013_project_equals_a_fresh_adopt(clone, tmp_path)
     sh(["uv", "add", "--dev", f"ruff=={OLD_RUFF}"], proj)
     sh(["git", "commit", "-qam", "an older ruff"], proj)
     assert _locked(proj, "ruff") == OLD_RUFF
+    old_ty = _locked(proj, "ty")
     before = sh(["git", "rev-parse", "HEAD"], proj).stdout.strip()
-    out = sh([*SCAFFOLD, "update", "--dest", proj], tmp_path)
+    out = sh(
+        [*SCAFFOLD, "update", "--dest", proj, "--base-branch", _branch(proj)], tmp_path
+    )
     assert "created branch scaffold-update-" in out.stdout
     assert sh(["git", "log", "-1", "--format=%s"], proj).stdout.startswith(
         "chore(scaffold): rename .copier-answers.yml"
@@ -150,13 +157,17 @@ def test_update_of_a_pristine_v013_project_equals_a_fresh_adopt(clone, tmp_path)
     assert ruff_pin != _pin(
         old, "ruff_version"
     )  # else old and new pins are indistinguishable
+    ty_bumps = _vtuple(old_ty) < _vtuple(ty_pin)
+    bumps = ([f"ty=={ty_pin}"] if ty_bumps else []) + [f"ruff=={ruff_pin}"]
     assert said.count("bump_tools: uv add --dev") == 1, said
-    assert f"bump_tools: uv add --dev ruff=={ruff_pin}\n" in said, said
-    assert f"bump_tools: ty: locked {ty_pin} >= pin {ty_pin}, not downgraded" in said, (
-        said
-    )
+    assert f"bump_tools: uv add --dev {' '.join(bumps)}\n" in said, said
+    if not ty_bumps:
+        assert (
+            f"bump_tools: ty: locked {old_ty} >= pin {ty_pin}, not downgraded" in said
+        ), said
     assert "not in uv.lock, not added" not in said, said
     assert _locked(proj, "ruff") == ruff_pin
+    assert _vtuple(_locked(proj, "ty")) == max(_vtuple(old_ty), _vtuple(ty_pin))
     sh(["uv", "lock", "--check"], proj)
 
     af = tmp_path / "fresh.json"
@@ -207,6 +218,16 @@ def test_update_of_a_pristine_v013_project_equals_a_fresh_adopt(clone, tmp_path)
     assert len(GONE) > 10  # presence sibling
     for gone in GONE:
         assert not (proj / gone).exists(), gone
+    guard = load_module(proj / "scripts/scaffold/guard.py", "guard_migrate_e2e")
+    assert (
+        guard.read_baseline(proj) is not None
+    )  # spec §5.1: exists and parses; content not compared
+    assert (
+        len(list((proj / "docs/decisions").glob("*-scaffold-migration-record.md"))) == 1
+    )
+    assert (
+        len(list((fresh / "docs/decisions").glob("*-adopt-project-scaffold.md"))) == 1
+    )  # the fresh adopt's record
     assert not (_git_dir(proj) / "scaffold/legacy-targets").exists()
     sh(["git", "add", "-A"], proj)
     sh(["make", "scaffold-ci"], proj)  # the migrated project is green on its own gates
@@ -234,9 +255,20 @@ def test_update_of_an_edited_v013_project_loses_nothing_silently(clone, tmp_path
     ruff.write_text(
         ruff.read_text().replace("line-length = 120", "line-length = 100", 1)
     )
+    skill = proj / ".claude/skills/isolated-review/SKILL.md"
+    skill.write_text(
+        skill.read_text().replace(
+            "to be falsified against the diff.",
+            "to be falsified against the diff. Team: read docs/runbook.md too.",
+        )
+    )
     sh(["git", "commit", "-qam", "team edits"], proj)
 
-    r = sh([*SCAFFOLD, "update", "--dest", proj], tmp_path, ok=False)
+    r = sh(
+        [*SCAFFOLD, "update", "--dest", proj, "--base-branch", _branch(proj)],
+        tmp_path,
+        ok=False,
+    )
     assert "line-length = 100" in (proj / "ruff.toml").read_text()
     constitution = (proj / "docs/scaffold/constitution.md").read_text()
     assert "(team emphasis)" in constitution  # merged, or inside a conflict hunk
@@ -254,9 +286,18 @@ def test_update_of_an_edited_v013_project_loses_nothing_silently(clone, tmp_path
     legacy = (_git_dir(proj) / "scaffold/legacy-targets").read_text()
     assert "v0.1.x target 'guard'" in legacy and "CLAUDE.md:" in legacy
     # the leftovers are reported whatever the exit code
-    assert LEFTOVERS_HEADER in r.stdout and "v0.1.x target 'guard'" in r.stdout, (
+    assert f"{LEFTOVERS_HEADER}\n{legacy}" in r.stdout, (
         r.stdout
-    )
+    )  # scaffold.py prints the header and the file
+    merged = (proj / ".claude/skills/isolated-review/SKILL.md").read_text()
+    assert "Team: read docs/runbook.md too." in merged  # the team's side
+    assert "./scripts/scaffold/review-diff.sh" in merged  # the template's side
+    record = next(
+        (proj / "docs/decisions").glob("*-scaffold-migration-record.md")
+    ).read_text()
+    assert (
+        "v0.1.x target 'guard'" in record
+    )  # this run's v0.2.0 leftovers reach the v0.2.1 record (R10)
     # a later sync (every update's task, or a manual run) keeps the team's content
     sh(["uv", "run", "--script", "scripts/scaffold/sync_blocks.py"], proj)
     _assert_team_edits_kept(proj)

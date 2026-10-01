@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -67,10 +68,17 @@ def load_module(path: Path, name: str) -> ModuleType:
     )
     mod = importlib.util.module_from_spec(spec)
     before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    # @dataclass looks its module up in sys.modules while the class body runs; register it for that window
+    previous = sys.modules.get(name)
+    sys.modules[name] = mod
     try:
         spec.loader.exec_module(mod)
     finally:
         sys.dont_write_bytecode = before
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
     return mod
 
 
@@ -149,3 +157,52 @@ def previous_tag() -> str:
 
 def version_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in v.lstrip("v").split("."))
+
+
+GATES = ("lint", "typecheck", "test", "audit")
+REAL_GATE = re.compile(
+    r"^SCAFFOLD_(?P<var>[A-Z]+)_TARGETS \+= scaffold-(?P<pack>[a-z0-9]+)-(?P<gate>[a-z]+)\s*$",
+    re.MULTILINE,
+)
+HAND_NA = re.compile(
+    r"^(scaffold-[\w-]+-na)\s*:|_TARGETS \+= (scaffold-[\w-]+-na)\b", re.MULTILINE
+)
+
+
+def gate_contract_errors(pack_dir: Path) -> list[str]:
+    """Spec §2.1a: each gate has a real target or a gates_na entry, never both; -na targets are never hand-written."""
+    name = pack_dir.name
+    na = (yaml.safe_load((pack_dir / "pack.yml").read_text()) or {}).get(
+        "gates_na"
+    ) or {}
+    mk = (pack_dir / "make.mk.jinja").read_text()
+    real = {
+        m["gate"]
+        for m in REAL_GATE.finditer(mk)
+        if m["pack"] == name and m["var"] == m["gate"].upper()
+    }
+    errors = [
+        f"{name}: hand-written -na target {a or b} (list the gate under gates_na in pack.yml)"
+        for a, b in HAND_NA.findall(mk)
+    ]
+    errors += [
+        f"{name}: gates_na has an unknown gate {g!r}" for g in na if g not in GATES
+    ]
+    for g in GATES:
+        if g in real and g in na:
+            errors.append(f"{name}: gate {g} has a real target and a gates_na entry")
+        elif g not in real and g not in na:
+            errors.append(
+                f"{name}: gate {g} has neither a real target nor a gates_na entry"
+            )
+        elif g in na and not (
+            isinstance(na[g], dict) and na[g].get("reason") and na[g].get("trigger")
+        ):
+            errors.append(f"{name}: gates_na.{g} needs a reason and a trigger")
+    return errors
+
+
+def pack_questions(pack: str) -> list[str]:
+    """The questions a pack adds: the keys of its questions.yml, without copier's `_` settings."""
+    docs = load_yaml_docs(REPO / "template/packs" / pack / "questions.yml")
+    return [k for d in docs for k in d if not k.startswith("_")]

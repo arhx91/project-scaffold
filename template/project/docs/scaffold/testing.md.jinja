@@ -2,9 +2,10 @@
 
 ## From commit one
 - **Mutation prediction.** Each plan task names the break its test must go red against. Perform it, see red, restore, see green, attach the red output as evidence.
-- **Presence siblings.** Every `assert x not in …` gets a sibling asserting `x` *is* there when it should be.
+- **Presence siblings.** Every absence check gets a sibling that asserts the thing *is* there when it should be.
 - **Guard, parity and canary files are load-bearing.** Never delete one because it has no obvious feature.
-- **Where does a new test go?** Unit test beside the code it checks; guard tests in `tests/guards/`; the type canary in `tests/canary/`.
+- **Where does a new test go?** Beside the code it checks.{% if packs %} Each pack below names where its guard and canary files live.{% endif %}
+- **From adoption forward.** New and changed tests carry mutation evidence. Existing tests are not retrofitted: the evidence file covers only the diff.
 
 ## When the trigger appears
 | Trigger | Add |
@@ -14,7 +15,7 @@
 | A cached read path | A read-your-writes test |
 
 ## Fixtures
-Deliberately broken fixtures are built in `tmp_path` inside the test, never committed.
+Deliberately broken fixtures are built inside the test, never committed.
 {%- for p in packs %}
 {% include pathjoin('template', 'packs', p, 'doctrine.md.jinja') %}
 {%- endfor %}

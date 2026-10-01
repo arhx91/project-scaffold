@@ -1,16 +1,20 @@
 import itertools
 import json
 import re
+import shutil
 import subprocess
 
 import pytest
 import yaml
+from copier import run_copy
 from helpers import (
     ALLOWLIST,
+    BASE_ANSWERS,
     MANAGED,
     PERSONAL_MARKERS,
     REPO,
     ownership,
+    pack_questions,
     remote_src_prefixes,
     render,
     rendered_files,
@@ -227,6 +231,7 @@ def test_matrix_size():
     assert len(MATRIX) == 23
 
 
+@pytest.mark.matrix
 @pytest.mark.parametrize(
     "answers", MATRIX, ids=lambda a: "-".join(str(v) for v in a.values())
 )
@@ -250,8 +255,8 @@ def test_matrix_render(tmp_path, answers):
         hits(rel) == ["managed"] for rel in rendered_files(p)
     )  # presence: sync wrote managed files
     answers_text = (p / ".copier-answers.scaffold.yml").read_text()
-    if "python" in answers.get("packs", ["python"]):
-        for q in ("python_version", "observability"):
+    for pack in answers.get("packs", ["python"]):
+        for q in pack_questions(pack):
             assert f"{q}:" in answers_text, (
                 f"pack question {q} missing (silent !include miss?)"
             )
@@ -476,10 +481,229 @@ def test_zero_pack_render_passes_the_guard(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=p, check=True)
     subprocess.run(["git", "add", "-A"], cwd=p, check=True)
     r = subprocess.run(
-        ["uv", "run", "--script", "scripts/scaffold/guard.py"],
+        ["uv", "run", "--script", "scripts/scaffold/guard.py", "--base-branch", "main"],
         cwd=p,
         capture_output=True,
         text=True,
         check=False,
     )
     assert r.returncode == 0, r.stdout
+
+
+@pytest.mark.parametrize("base", ["release/2026", "1.0"])
+def test_scaffold_ci_follows_the_base_branch(tmp_path, base):
+    """Spec §2.1 and §2.2 practice 5; Review Focus 1 and 2."""
+    p = render(tmp_path / "p", base_branch=base)
+    wf = yaml.safe_load((p / ".github/workflows/scaffold-ci.yml").read_text())
+    assert wf[True]["push"]["branches"] == [
+        base
+    ]  # PyYAML reads the `on` key as True; "1.0" stays a string
+    steps = wf["jobs"]["scaffold-ci"]["steps"]
+    checkout = next(
+        s for s in steps if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert checkout["with"]["fetch-depth"] == 0
+    ci = next(s for s in steps if s.get("run") == "make scaffold-ci")
+    # a pull_request synchronize payload also has `before`: only a push may set the ratchet's base
+    assert (
+        ci["env"]["SCAFFOLD_GUARD_BEFORE"]
+        == "${{ github.event_name == 'push' && github.event.before || '' }}"
+    )
+
+
+def test_the_guard_targets_pass_the_base_branch(tmp_path):
+    p = render(tmp_path / "p", base_branch="develop")
+    mk = (p / "scaffold.mk").read_text()
+    assert (
+        '\tuv run --script scripts/scaffold/guard.py --base-branch develop --before "$$SCAFFOLD_GUARD_BEFORE"\n'
+        in mk
+    )
+    for t in ("scaffold-guard-baseline", "scaffold-guard-prune"):
+        assert re.search(rf"^{t}: .*## ", mk, re.MULTILINE), t
+
+
+def test_no_gitignore_block_ignores_the_guard_baseline(proj):
+    """Spec §2.3 "Tracking": the baseline must be committed."""
+    subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+
+    def ignored(rel):
+        return (
+            subprocess.run(
+                ["git", "check-ignore", "-q", "--no-index", rel], cwd=proj, check=False
+            ).returncode
+            == 0
+        )
+
+    assert ignored(
+        ".review/evidence.md"
+    )  # presence sibling: the blocks do ignore paths
+    assert not ignored(".scaffold/guard.baseline")
+
+
+NA_TARGET = re.compile(r"^scaffold-([a-z0-9]+)-([a-z]+)-na:", re.MULTILINE)
+HAND_CORE_NA = re.compile(r"scaffold-core-[a-z]+-na")
+
+
+def test_the_core_na_stubs_exist_if_and_only_if_packs_is_empty(core_proj, proj):
+    """C1 (v0.2.1): the core -na stubs are present iff packs is empty, generated from template/core.yml."""
+    data = yaml.safe_load((REPO / "template/core.yml").read_text())["gates_na"]
+    assert set(NA_TARGET.findall((core_proj / "scaffold.mk").read_text())) == {
+        ("core", g) for g in data
+    }
+    assert NA_TARGET.findall((proj / "scaffold.mk").read_text()) == []
+    for src in (
+        "template/project/scaffold.mk.jinja",
+        "template/project/docs/scaffold/constitution.md.jinja",
+    ):
+        # generated, never hand-written (scaffold-core-audit is a real gate and stays)
+        assert HAND_CORE_NA.findall((REPO / src).read_text()) == [], src
+
+
+def test_a_pack_gates_na_entry_generates_its_target_and_its_omission(tmp_path):
+    """Spec §2.1a with a pack: a gate under gates_na gets a generated -na target and a constitution omission."""
+    src = tmp_path / "src"
+    shutil.copytree(REPO / "template", src / "template")
+    shutil.copy2(REPO / "copier.yml", src / "copier.yml")
+    pack = src / "template/packs/python"
+    meta = yaml.safe_load((pack / "pack.yml").read_text())
+    meta["gates_na"] = {
+        "typecheck": {
+            "reason": "no types in this stack",
+            "trigger": "a type checker exists",
+        },
+        # an acronym keeps its case: only the first letter is raised in the constitution
+        "test": {"reason": "no SQL tests yet", "trigger": "a test runner exists"},
+    }
+    (pack / "pack.yml").write_text(yaml.safe_dump(meta))
+    mk = pack / "make.mk.jinja"
+    text = mk.read_text()
+    for line in (
+        "SCAFFOLD_TYPECHECK_TARGETS += scaffold-python-typecheck\n",
+        "SCAFFOLD_TEST_TARGETS += scaffold-python-test\n",
+    ):
+        assert line in text, line
+        text = text.replace(line, "")
+    mk.write_text(text)
+    dst = tmp_path / "p"
+    run_copy(
+        str(src),
+        str(dst),
+        data=BASE_ANSWERS,
+        defaults=True,
+        unsafe=True,
+        skip_tasks=True,
+        quiet=True,
+    )
+    assert (
+        "SCAFFOLD_TYPECHECK_TARGETS += scaffold-python-typecheck-na"
+        in (dst / "scaffold.mk").read_text()
+    )
+    # skip_tasks writes no Makefile (the sync task does): run scaffold.mk itself
+    out = subprocess.run(
+        ["make", "-s", "-f", "scaffold.mk", "scaffold-typecheck"],
+        cwd=dst,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert (
+        "typecheck not applicable — no types in this stack (trigger to revisit: a type checker exists)"
+        in out.stdout
+    )
+    omissions = (
+        (dst / "docs/scaffold/constitution.md")
+        .read_text()
+        .split("## Deliberate omissions", 1)[1]
+    )
+    assert "`scaffold-python-typecheck-na`" in omissions
+    assert (
+        "No types in this stack. Trigger to revisit: a type checker exists."
+        in omissions
+    )
+    assert "No SQL tests yet. Trigger to revisit: a test runner exists." in omissions
+
+
+def test_every_real_gate_counts_its_inputs_first(proj):
+    """R14: each real gate runs inputs.py as its first recipe line; a generated -na target counts nothing."""
+    mk = (proj / "scaffold.mk").read_text()
+    listed = re.findall(
+        r"^SCAFFOLD_[A-Z]+_TARGETS \+= (scaffold-[a-z0-9-]+)$", mk, re.MULTILINE
+    )
+    real = [t for t in ["scaffold-core-audit", *listed] if not t.endswith("-na")]
+    # presence: the core audit and four python gates
+    assert len(real) == 5 and "scaffold-python-lint" in real
+    for t in real:
+        first = mk.split(f"\n{t}:", 1)[1].split("\n")[1]
+        assert first.startswith("\t@uv run --script scripts/scaffold/inputs.py "), (
+            t,
+            first,
+        )
+
+
+LEAK = [
+    r"pytest",
+    r"ruff",
+    r"\bty check\b",
+    r"ty\.toml",
+    r"uv add",
+    r"tmp_path",
+    r"tests/canary",
+    r"pyproject",
+]
+
+
+@pytest.fixture(scope="module")
+def py_proj(tmp_path_factory):
+    """A read-only python render shared by the leakage tests (one render instead of one per test)."""
+    return render(tmp_path_factory.mktemp("py") / "p", sync=True)
+
+
+def _texts(root):
+    return {
+        rel: (root / rel).read_text(errors="ignore") for rel in rendered_files(root)
+    }
+
+
+def test_a_core_only_render_has_no_python_leakage(core_proj):
+    """Spec §2.3 "Pack leakage" and "Core doctrine" (R12, R13: the core-only render stands in for dbt-only)."""
+    hits = {
+        rel: [t for t in LEAK if re.search(t, text)]
+        for rel, text in _texts(core_proj).items()
+    }
+    assert {rel: found for rel, found in hits.items() if found} == {}
+
+
+def test_a_python_render_has_every_leakage_token(py_proj):  # presence sibling
+    text = "\n".join(_texts(py_proj).values())
+    assert [t for t in LEAK if not re.search(t, text)] == []
+
+
+def test_the_settings_layer_rubric_line_comes_from_the_python_pack(core_proj, py_proj):
+    assert "settings layer" in (py_proj / ".claude/rubric.project.md").read_text()
+    assert "settings layer" not in (core_proj / ".claude/rubric.project.md").read_text()
+
+
+def test_the_core_doctrine_covers_tests_from_adoption_forward(core_proj):
+    """Spec §2.2 practice 4: existing tests are not retrofitted; new and changed ones carry evidence."""
+    testing = (core_proj / "docs/scaffold/testing.md").read_text()
+    assert "Existing tests are not retrofitted" in testing
+    assert (
+        "Each pack below" not in testing
+    )  # M1: a core-only render has no pack section to point at
+
+
+def test_the_python_doctrine_says_where_python_tests_go(py_proj):
+    """The placement facts the core doctrine dropped (R12) reappear in the python pack's section. The
+    whole-render presence test above cannot see this: `tmp_path` also occurs in tests/test_logging_setup.py."""
+    doctrine = (
+        (py_proj / "docs/scaffold/testing.md").read_text().split("\n## Python\n", 1)[1]
+    )
+    for line in (
+        "Guard tests go in `tests/guards/`; the type canary is `tests/canary/typegate.py`.",
+        "Build broken fixtures inside the test, in pytest's `tmp_path`.",
+    ):
+        assert line in doctrine
+    assert (
+        "Each pack below names where its guard and canary files live."
+        in (py_proj / "docs/scaffold/testing.md").read_text()
+    )  # M1 presence sibling

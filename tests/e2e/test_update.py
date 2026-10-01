@@ -63,6 +63,9 @@ def test_update_from_v010_renames_skills_and_migrates_to_one_shape(tmp_path):
         f.write(team)
     sh(["git", "add", "-A"], proj)
     sh(["git", "commit", "-qm", "v0.1.0 render"], proj)
+    branch = sh(
+        ["git", "branch", "--show-current"], proj
+    ).stdout.strip()  # the base branch of this project
 
     commit_working_tree(clone)
     sh(["git", "tag", "-f", f"v{version}"], clone)
@@ -75,6 +78,8 @@ def test_update_from_v010_renames_skills_and_migrates_to_one_shape(tmp_path):
             "update",
             "--dest",
             str(proj),
+            "--base-branch",
+            branch,
         ],
         tmp_path,
     )
@@ -105,6 +110,16 @@ def test_update_from_v010_renames_skills_and_migrates_to_one_shape(tmp_path):
     assert team in make and make.index(team) < make.index("# >>> scaffold:core >>>")
     assert not (proj / "project.mk").exists()
     sh(["git", "check-ignore", "-q", str(moved.relative_to(proj))], proj)
+    assert (
+        (proj / ".scaffold/guard.baseline").read_text().startswith("# guard baseline")
+    )
+    assert (
+        len(list((proj / "docs/decisions").glob("*-scaffold-migration-record.md"))) == 1
+    )
+    assert (
+        f"base_branch: {branch}\n"
+        in (proj / ".copier-answers.scaffold.yml").read_text()
+    )
 
     sh(["git", "add", "-A"], proj)
     sh(["git", "commit", "-qm", "update"], proj)

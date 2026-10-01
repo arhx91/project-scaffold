@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import yaml
 from copier import run_copy
@@ -65,7 +67,7 @@ def test_migrate_script_runs_both_stages_for_every_version():
     runs = [
         m
         for m in load_yaml_docs(REPO / "copier.yml")[0]["_migrations"]
-        if "scripts/migrate.py" in str(m.get("command"))
+        if re.search(r'migrate\.py" (before|after) ', str(m.get("command")))
     ]
     got = {
         (m["version"], "before" if " before " in m["command"] else "after")
@@ -81,3 +83,20 @@ def test_migrate_script_runs_both_stages_for_every_version():
         assert '"{{ _copier_conf.src_path }}/scripts/migrate.py"' in m["command"], (
             m
         )  # R4: from the template checkout
+
+
+def test_the_practices_migration_runs_after_the_render_with_the_answers():
+    """R11: v0.2.1 has no path entry; its migration is migrate.py practices, in copier's default after stage."""
+    [m] = [
+        m
+        for m in load_yaml_docs(REPO / "copier.yml")[0]["_migrations"]
+        if " practices " in str(m.get("command"))
+    ]
+    assert m["version"] == "v0.2.1" and "when" not in m
+    for arg in (
+        '"{{ _copier_conf.src_path }}/scripts/migrate.py" practices',
+        "--version v0.2.1",
+        '--decisions-dir "{{ decisions_dir }}"',
+        '--base-branch "{{ base_branch }}"',
+    ):
+        assert arg in m["command"], arg

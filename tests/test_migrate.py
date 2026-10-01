@@ -5,7 +5,15 @@ import subprocess
 
 import pytest
 from copier import run_copy
-from helpers import BASE_ANSWERS, REPO, load_module, render, rendered_files
+from helpers import (
+    BASE_ANSWERS,
+    REPO,
+    load_module,
+    ownership,
+    render,
+    rendered_files,
+    spec_for,
+)
 
 mig = load_module(REPO / "scripts/migrate.py", "migrate")
 V = "v0.2.0"
@@ -16,13 +24,9 @@ ANSWER_SETS = pytest.mark.parametrize(
     [{}, {"audience": "client", "agent_layer": False}],
     ids=["personal", "client-noagent"],
 )
-SEEDS = (
-    "docs/scaffold/rules.project.md",
-    ".claude/rubric.project.md",
-    "README.md",
-    "docs/decisions/",
-    "docs/handovers/",
-)
+SEED = spec_for(
+    ownership()["seed"]
+)  # == copier's _skip_if_exists (test_ownership_invariant)
 
 
 def _v013(
@@ -88,7 +92,7 @@ def _copier_between_the_stages(tmp_path, proj, answers: dict | None = None):
     new = render(tmp_path / "new", **(answers or {}))
     for rel in rendered_files(new):
         dst = proj / rel
-        if rel.startswith(SEEDS) and dst.exists():
+        if SEED.match_file(rel) and dst.exists():
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(new / rel, dst)
@@ -519,3 +523,169 @@ def test_project_mk_folds_into_the_fresh_makefile_above_the_block(tmp_path):
     )
     folded = "# folded from project.mk by the v0.2.0 migration\nmine:\n\t@echo mine\n\n"
     assert (proj / "Makefile").read_text() == head + folded + begin + block
+
+
+def test_a_kept_dependabot_file_is_reported_without_claiming_blocks(tmp_path):
+    """M3: sync_blocks skips every entry that duplicates a team entry, so a block can be missing."""
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github/dependabot.yml").write_text("version: 2\nupdates: []\n")
+    assert mig.legacy_lines(tmp_path, [".github/dependabot.yml"]) == [
+        (
+            ".github/dependabot.yml: your edited v0.1.x file was kept, and the scaffold blocks were added where their"
+            " entries were not already present; remove the v0.1.x content they now provide"
+        )
+    ]
+
+
+def test_exclude_lands_in_the_common_git_dir_of_a_linked_worktree(tmp_path):
+    """Ledger 133: git reads info/exclude from the common git dir, also in a linked worktree."""
+    main = tmp_path / "main"
+    subprocess.run([*G, "init", "-q", str(main)], check=True)
+    subprocess.run(
+        [*G, "commit", "-q", "--allow-empty", "-m", "base"], cwd=main, check=True
+    )
+    wt = tmp_path / "wt"
+    subprocess.run(
+        [*G, "worktree", "add", "-q", "--detach", str(wt)], cwd=main, check=True
+    )
+    (wt / "parked.v0.1.x").write_text("secret\n")
+    mig._exclude(wt, "parked.v0.1.x")
+    assert "/parked.v0.1.x" in (main / ".git/info/exclude").read_text()
+    assert (
+        subprocess.run(
+            ["git", "check-ignore", "-q", "parked.v0.1.x"], cwd=wt, check=False
+        ).returncode
+        == 0
+    )
+
+
+V021 = "v0.2.1"
+
+
+@pytest.fixture(scope="module")
+def _v021_render(tmp_path_factory):
+    return render(
+        tmp_path_factory.mktemp("v021") / "p",
+        sync=True,
+        packs=[],
+        audience="client",
+        agent_layer=False,
+    )
+
+
+@pytest.fixture
+def at_v020(tmp_path, _v021_render):
+    """A committed core-only project as the practices step meets it: the new render is in place, no baseline yet,
+    and one bare suppression that the baseline must record."""
+    p = tmp_path / "proj"
+    shutil.copytree(_v021_render, p)
+    (p / "scripts/legacy.py").write_text("x = 1  # no" + "qa\n")
+    subprocess.run([*G, "init", "-q", "-b", "main"], cwd=p, check=True)
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "at v0.2.0"], cwd=p, check=True)
+    return p
+
+
+def _records(p):
+    return sorted(
+        f.name for f in (p / "docs/decisions").glob("*-scaffold-migration-record.md")
+    )
+
+
+def test_practices_writes_the_baseline_and_a_migration_record(at_v020, monkeypatch):
+    monkeypatch.setattr(mig, "today", lambda: "2026-10-01")
+    log = mig.practices(at_v020, V021, "docs/decisions", "main")
+    assert f"wrote {mig.BASELINE}" in log
+    assert "scripts/legacy.py\tsuppression\t" in (at_v020 / mig.BASELINE).read_text()
+    record = (at_v020 / "docs/decisions/0001-scaffold-migration-record.md").read_text()
+    assert record.startswith(
+        "# 0001 — project-scaffold v0.2.1 migration record (2026-10-01, migrate.py)"
+    )
+    for fact in (
+        "Base branch: `main`",
+        "1 baselined suppression(s), taken by this update",
+        "required status check on `main`",
+        "None recorded on this machine.",
+    ):
+        assert fact in record, fact
+
+
+def test_practices_keeps_an_existing_baseline(at_v020):
+    (at_v020 / ".scaffold").mkdir()
+    f = at_v020 / mig.BASELINE
+    f.write_text("# guard baseline (kept)\n")
+    log = mig.practices(at_v020, V021, "docs/decisions", "main")
+    assert (
+        f.read_text() == "# guard baseline (kept)\n" and f"kept {mig.BASELINE}" in log
+    )
+    assert (
+        "already present"
+        in (at_v020 / "docs/decisions/0001-scaffold-migration-record.md").read_text()
+    )
+
+
+def test_an_adoption_record_means_no_migration_record(at_v020):
+    """Spec §2.3 "Adoption ADR": written once by adopt; the update leaves it alone."""
+    adr = at_v020 / "docs/decisions/0001-adopt-project-scaffold.md"
+    adr.write_text("# 0001 — Adopt\n")
+    mig.practices(at_v020, V021, "docs/decisions", "main")
+    assert adr.read_text() == "# 0001 — Adopt\n"
+    assert _records(at_v020) == []
+
+
+def test_a_rerun_writes_no_second_record(at_v020):
+    mig.practices(at_v020, V021, "docs/decisions", "main")
+    mig.practices(at_v020, V021, "docs/decisions", "main")
+    assert _records(at_v020) == ["0001-scaffold-migration-record.md"]
+
+
+@pytest.mark.parametrize("this_run", [False, True])
+def test_the_record_lists_the_last_leftovers(at_v020, this_run):
+    """R10: this run's v0.2.0 list (a v0.1.x update) wins; else the list the last update kept."""
+    state = mig.git_dir(at_v020) / "scaffold"
+    state.mkdir()
+    (state / "legacy-targets.previous").write_text(
+        "Makefile:3: v0.1.x target 'guard' (previous)\n"
+    )
+    if this_run:
+        (state / "legacy-targets").write_text(
+            "Makefile:4: v0.1.x target 'lint' (this run)\n"
+        )
+    mig.practices(at_v020, V021, "docs/decisions", "main")
+    record = (at_v020 / "docs/decisions/0001-scaffold-migration-record.md").read_text()
+    assert ("(this run)" in record) is this_run and (
+        "(previous)" in record
+    ) is not this_run
+
+
+def test_practices_warns_about_an_ignored_baseline(at_v020):
+    """Review Focus 5: the migration cannot refuse halfway through copier, so it warns."""
+    gi = at_v020 / ".gitignore"
+    gi.write_text(".scaffold/\n" + gi.read_text())
+    log = mig.practices(at_v020, V021, "docs/decisions", "main")
+    assert any(
+        line.startswith(f"WARNING: {mig.BASELINE} is ignored by git") for line in log
+    )
+
+
+def test_a_failing_baseline_step_stops_the_migration(at_v020):
+    (at_v020 / "scaffold.mk").write_text("# no targets\n")
+    with pytest.raises(SystemExit, match="make scaffold-guard-baseline failed"):
+        mig.practices(at_v020, V021, "docs/decisions", "main")
+
+
+def test_a_missing_make_stops_the_migration_with_a_clean_message(at_v020, monkeypatch):
+    """Fix round 1 (m1): no traceback inside copier's output, the same `migrate <version>:` failure."""
+    real = subprocess.run
+
+    def no_make(cmd, *a, **kw):
+        if cmd[0] == "make":
+            raise FileNotFoundError(2, "No such file or directory", "make")
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(mig.subprocess, "run", no_make)
+    with pytest.raises(
+        SystemExit,
+        match=r"^migrate v0\.2\.1: make scaffold-guard-baseline failed: make was not found",
+    ):
+        mig.practices(at_v020, V021, "docs/decisions", "main")

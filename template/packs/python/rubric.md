@@ -1,0 +1,1 @@
+- New config goes through the project's settings layer (`Settings`), not ad-hoc environment reads.

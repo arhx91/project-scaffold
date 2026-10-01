@@ -23,13 +23,12 @@ description: Start a new project from the scaffold template (constitution, gates
    - The machine needs HTTPS git credentials for the repository, for example through `gh auth setup-git`.
    - To render a specific tag or an unreleased checkout, add `--ref <tag-or-HEAD>` and `--src <path>`. For audience=client, the script refuses a local `--src` (exit 2). A local source puts the local path into `.copier-answers.scaffold.yml`.
    - If it exits 2, show the errors that it printed. Ask again only the questions that the errors name, and run it again.
-   - The script runs git init and the pack bootstrap before the pre-check render. If it exits 2 with "the pre-check render failed", the destination directory now exists. Delete it, then run the script again.
-   - If it exits 3, copier failed after git init and the pack bootstrap. Show its output. Delete the destination directory, and run the script again.
+   - If it exits 2 after `git init`, the script rolled back: the destination is as it was before (missing or empty). Show its message, fix the cause, and run it again. If it prints "new rollback incomplete", it also lists the paths that it did not remove. Remove them by hand first.
 3. Write only the files that the project owns:
    - `docs/scaffold/rules.project.md`: keep the `## Rules` and `## Deliberate omissions` headings. Add the rules from the interview under `## Rules`, each as `- **Rule.** Why. Enforced by: test(<path>) | gate(make <target>) | permission(<rule>) | review.` `scripts/scaffold/guard.py` rejects a rule without this ending.
    - `.claude/rubric.project.md`: if the agent layer is on, fill in the stub that the template rendered.
    - For client with logfire, the template already rendered the egress ADR. Point the user to it. Do not write a new one.
 4. Run `make scaffold-hooks` in the new project to install the git pre-commit hooks.
 5. If `run_ci` is true, run `make scaffold-ci` in the new project and fix until green. If not, ask which validation to run.
-6. Never commit. Tell the user to make the initial commit now — copier refuses to update a dirty tree, and before the first commit every file counts as dirty — and hand them a suggested first commit message.
+6. Never commit. Tell the user to make the initial commit now — copier refuses to update a dirty tree, and before the first commit every file counts as dirty — and hand them a suggested first commit message. The commit includes `.scaffold/guard.baseline` and `<decisions_dir>/NNNN-adopt-project-scaffold.md`, which the script wrote.
 7. End with: "Start your next Claude Code session inside the project (`cd <dir> && claude`) — project skills such as /isolated-review load from the directory a session starts in (and its parents)."

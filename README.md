@@ -93,14 +93,17 @@ If the test file does not exist yet, `make scaffold-guard` fails with `GUARD: do
 
 ### 2. Guard tests and a type canary
 
-A guard test protects a rule of the project, not a feature. `make scaffold-guard` runs `scripts/scaffold/guard.py`, which does four things:
+A guard test protects a rule of the project, not a feature. `make scaffold-guard` runs `scripts/scaffold/guard.py`, which does five things:
 
 1. It makes sure that each rule reference resolves, as described above.
 2. If `.review/evidence.md` exists, it makes sure that the file follows the evidence format (see practice 5).
-3. It makes sure that every suppression comment (`noqa`, `type: ignore`, `ty: ignore`, `eslint-disable`) on a tracked or new file has both `why:` and `until:` on the same line. Only `tests/canary/` is exempt.
+3. It makes sure that every suppression comment (`noqa`, `type: ignore`, `ty: ignore`, `eslint-disable`) on a tracked or new file has both `why:` and `until:` on the same line. A pack can add a stricter rule for its own file types (`guard-suppressions.lines`), and exempt its own paths (`guard-exempt.lines`): the Python pack exempts `tests/canary/`.
 4. It fails on every conflict marker that a template update left.
+5. It checks the suppression baseline and its ratchet, described below.
 
-Put your own guard tests in `tests/guards/`. The template does not create this folder and ships no ratchet. A ratchet is a test that lets a count go down but never up, for example the number of suppressions.
+In an existing repository, old bare suppressions fail the guard on the first day. So adopt writes `.scaffold/guard.baseline`: one line per file, rule and suppressed line, with a count. A suppression above its count fails. Debt that you fixed or moved shows as a stale entry, and `make scaffold-guard-prune` removes it. That command is the only one that shrinks the file. The guard also compares the baseline with the baseline of a base commit. If the total grows, the guard fails. On a push to the base branch, CI passes the commit before the push (`--before`). That commit is then the base. Else the base is `origin/<base_branch>`, or the local base branch. A rename of a file with baselined debt shows the debt as new at the new path: give those lines `why:` and `until:`, then run `make scaffold-guard-prune`.
+
+Put your own guard tests where your pack says (`tests/guards/` for Python).
 
 The Python pack's type canary: [docs/packs/python.md](docs/packs/python.md#the-type-canary).
 
@@ -116,9 +119,11 @@ The Python pack's type canary: [docs/packs/python.md](docs/packs/python.md#the-t
 | `scaffold-help` | Lists the scaffold's targets. |
 | `scaffold-guard` | Constitution, evidence, suppression and conflict-marker guard. |
 | `scaffold-hooks` | Installs the git pre-commit hooks. Run it once after cloning. |
+| `scaffold-guard-baseline` | Creates `.scaffold/guard.baseline` once. Adopt runs it. |
+| `scaffold-guard-prune` | Removes fixed debt from the baseline. |
 | `scaffold-core-audit` | Secret scan of the working tree with gitleaks. |
 
-Without a pack, the lint, typecheck and test gates are deliberate omissions: the `scaffold-core-*-na` targets print that the gate does not apply, and pass.
+Every pack has a real target for each of lint, typecheck, test and audit, or it lists the gate under `gates_na` in its `pack.yml`. The scaffold then generates a `scaffold-<pack>-<gate>-na` target that prints its reason and passes, and a deliberate omission in the constitution. Without a pack, the core does the same for lint, typecheck and test (`scaffold-core-*-na`). Every real gate first counts its input files and prints, for example, `ruff: 42 files`. A gate with zero input files fails: a gate that checked nothing is not green. A change that touches none of those files still passes.
 
 The Python pack's targets: [docs/packs/python.md](docs/packs/python.md#targets).
 
@@ -149,7 +154,7 @@ The `/isolated-review` skill starts a reviewer agent (`scaffold-reviewer`) in a 
 
 The reviewer gets its input from `scripts/scaffold/review-diff.sh`. The script sends three things:
 
-- The diff between your branch and its merge base with `main` (or `master`).
+- The diff between your branch and its merge base with the base branch: the `base_branch` answer, as `origin/<base_branch>` or as the local branch. If neither exists, the script prints `BASE UNRESOLVED: <base_branch>`, and the reviewer stops with `DO NOT SHIP`.
 - Each new untracked file that git does not ignore.
 - The evidence file `.review/evidence.md`. If the file is missing, the reviewer sees `NO EVIDENCE FILE`.
 
@@ -165,7 +170,7 @@ The guard accepts only `### test:`, `broken:` and `red:` lines in this file. The
 
 ### 6. A decision ledger and handover documents
 
-The decisions folder holds one short record per decision (an ADR, architecture decision record). The folder is the `decisions_dir` answer, and the default is `docs/decisions`. A reversed decision is marked as superseded and is not deleted, because you need the reason for the reversal most later. `docs/handovers/` holds notes that let a new session, or a new person, continue the work. Both folders have a `_template.md`.
+The decisions folder holds one short record per decision (an ADR, architecture decision record). The folder is the `decisions_dir` answer, and the default is `docs/decisions`. A reversed decision is marked as superseded and is not deleted, because you need the reason for the reversal most later. `docs/handovers/` holds notes that let a new session, or a new person, continue the work. Both folders have a `_template.md`. Adopt writes the first record: `<decisions_dir>/NNNN-adopt-project-scaffold.md`, with the status "proposed". It names the packs, the base branch, the baseline, and the open team decision about a required status check. A project from before v0.2.1 gets a migration record in its place on its next update.
 
 ### Python pack
 
@@ -203,6 +208,8 @@ The skill asks you one question at a time. It writes your answers to a temporary
 4. It runs `git init` and the pack bootstrap (`uv init --package --bare`, `uv python pin`, an empty `src/<pkg>/__init__.py`).
 5. It runs the same adopt step as `/scaffold:adopt`: the collision pre-check, then copier. Copier then adds the dependencies and writes the managed blocks.
 6. For a personal project, or if `personal_overlay` is yes, it writes the `/isolated-review-personal` skill.
+
+`new` is all or nothing. If a step after `git init` fails, the script removes what it created and exits with code 2. The destination is then as it was before (missing or empty). If the script cannot remove everything, it prints "new rollback incomplete" and the paths to remove by hand.
 
 | Question | What it decides |
 |---|---|
@@ -250,14 +257,15 @@ This example shows the normal loop for a small change:
 `/scaffold:adopt` adds the core to a repository that already exists. The steps follow `skills/adopt/SKILL.md`:
 
 1. Preconditions. Start in the top folder of the repository. The repository needs at least one commit, and `git status --porcelain` must show nothing. The script refuses a repository that is already adopted (it has `.copier-answers.scaffold.yml`) and a v0.1.x scaffold project (use `/scaffold:update-project` for that).
-2. Detect. `scaffold.py detect --dest .` proposes a decisions folder. It takes the first of `docs/decisions`, `docs/adr`, `doc/adr`, `adr` and `docs/architecture/decisions` that holds a Markdown record. If there is none, it proposes `docs/decisions`.
-3. Questions. The skill asks `project_name`, `audience`, `agent_layer`, `claude_commits`, `personal_overlay`, `decisions_dir`, and whether to run `make scaffold-ci` afterwards. It asks them in the same way as `/scaffold:new-project`. Packs are not asked: `packs` is `[]` in this release.
-4. Plan. `scaffold.py adopt --answers <file> --dest . --dry-run` renders into a temporary directory and prints the plan. The repository does not change. The plan lists the owned files that it adds and the seeds that it creates or keeps. It also lists the blocks that it inserts, per file and part. The skill shows you the plan and waits for your approval.
+2. Detect. `scaffold.py detect --dest .` proposes a decisions folder. It takes the first of `docs/decisions`, `docs/adr`, `doc/adr`, `adr` and `docs/architecture/decisions` that holds a Markdown record. If there is none, it proposes `docs/decisions`. It also reads the base branch from `origin/HEAD`. If git does not know it, the skill asks.
+3. Questions. The skill asks `project_name`, `audience`, `agent_layer`, `claude_commits`, `personal_overlay`, `decisions_dir` and `base_branch`. It also asks for optional rules, and whether to run `make scaffold-ci` afterwards. It asks them in the same way as `/scaffold:new-project`. Packs are not asked: `packs` is `[]` in this release.
+4. Plan. `scaffold.py adopt --answers <file> --dest . --dry-run` renders into a temporary directory and prints the plan. The repository does not change. The plan lists the owned files that it adds and the seeds that it creates or keeps. It also lists the blocks that it inserts, per file and part. It also lists the two framework files: `.scaffold/guard.baseline` and the adoption record. The skill shows you the plan and waits for your approval.
 5. The real run. After your approval, `scaffold.py adopt --answers <file> --dest .` creates the branch `scaffold-adopt-<YYYYMMDD-HHMM>` and runs copier on it. Your own branch does not change.
-6. The pre-check refusal. If a scaffold-owned path already exists, for example `scaffold.mk`, the script stops with exit code 2 before the branch and before any write. It lists the paths. Move or rename them, and run the skill again. The pre-check also tries the block merge of each shared file, without a write. If a file cannot take its block, the script stops in the same way and names the file. Examples: invalid YAML, a `.pre-commit-config.yaml` without a block-style `repos:` line, a `.github/dependabot.yml` without `updates:`, a `.claude/settings.json` that is not a JSON object, or a broken `scaffold:` marker.
-7. Core only. Without a pack, the lint, typecheck and test gates are the deliberate omissions `scaffold-core-lint-na`, `scaffold-core-typecheck-na` and `scaffold-core-test-na`. Each one prints why it does not apply, and passes.
-8. After the run, the skill runs `make scaffold-hooks`. If you said yes, it runs `make scaffold-ci` and fixes until green.
-9. The skill never commits. It gives you a suggested commit message and tells you which shared files changed, only inside their `scaffold:` blocks.
+6. The framework files. After copier, the script writes `.scaffold/guard.baseline` and the adoption record. Commit both.
+7. The pre-check refusal. If a scaffold-owned path already exists, for example `scaffold.mk`, the script stops with exit code 2 before the branch and before any write. It lists the paths. Move or rename them, and run the skill again. The script also refuses an existing `.scaffold/guard.baseline` and a `.scaffold/` folder that git ignores. The pre-check also tries the block merge of each shared file, without a write. If a file cannot take its block, the script stops in the same way and names the file. Examples: invalid YAML, a `.pre-commit-config.yaml` without a block-style `repos:` line, a `.github/dependabot.yml` without `updates:`, or a broken `scaffold:` marker. With the agent layer on, another example is a `.claude/settings.json` that is not valid JSON or not an object with list-valued permissions.
+8. Core only. Without a pack, the lint, typecheck and test gates are the deliberate omissions `scaffold-core-lint-na`, `scaffold-core-typecheck-na` and `scaffold-core-test-na`. Each one prints why it does not apply, and passes.
+9. After the run, the skill runs `make scaffold-hooks`. If you said yes, it runs `make scaffold-ci` and fixes until green.
+10. The skill never commits. It gives you a suggested commit message and tells you which shared files changed, only inside their `scaffold:` blocks.
 
 Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs next to them. Your team decides in its branch protection whether `scaffold-ci` becomes a required check.
 
@@ -267,13 +275,13 @@ Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs ne
 2. The skill asks whether to run `make scaffold-ci` afterwards. A yes approves the fix-and-rerun loop.
 3. It runs `scaffold.py update --dest .`. The script reads the template version of the project from `_commit` in `.copier-answers.scaffold.yml`. It compares that version with the plugin version (plugin version = template version). If the project is older, the script creates the branch `scaffold-update-<YYYYMMDD-HHMM>` and runs copier on it, with `--vcs-ref v<plugin version>`. This is a 3-way merge that can leave conflict markers in files.
 4. The script ends with one of these exit codes:
-   - 0: the update is done. If the project is already at the plugin version, it prints "nothing to update" and creates no branch. Update the plugin to get a newer template.
+   - 0: the update is done. If the project is already at the plugin version and `--base-branch` gives no new name, it prints "nothing to update" and creates no branch. Update the plugin to get a newer template.
    - 1: the update left conflicts. The script lists each file and line. `make scaffold-guard` runs the same conflict scan and fails until you resolve every conflict.
-   - 2: the script refused, and nothing changed. Most refusals come before the branch exists. Examples: the project is newer than the plugin, the answers file is missing, `_commit` is unreadable, the tag of the plugin version cannot be reached, HEAD is detached, or the tree is dirty. On a v0.1.x project, the script can also roll the branch back. It does this if a git hook refuses the rename commit, or if `git mv` fails.
-   - 3: copier failed. You are on the update branch. To leave it, restore the tree (see below), then run `git switch -` and `git branch -D <branch>`.
+   - 2: the script refused, and nothing changed. Most refusals come before the branch exists. Examples: the project is newer than the plugin, the answers file is missing, `_commit` is unreadable, the tag of the plugin version cannot be reached, HEAD is detached, or the tree is dirty. Another one: no `base_branch` in the answers and no `origin/HEAD` (run again with `--base-branch <name>`). On a v0.1.x project, the script can also roll the branch back. It does this if a git hook refuses the rename commit, or if `git mv` fails.
+   - 3: copier, or a step after it, failed. You are on the update branch. To leave it, restore the tree (see below), then run `git switch -` and `git branch -D <branch>`.
 5. After you resolve every conflict, the skill finishes. If `.claude/skills/isolated-review-personal/` exists, it writes that folder again (`scaffold.py personal-skill --dest .`). It runs `make scaffold-hooks`. If you approved it, it runs `make scaffold-ci`. Then it gives you a suggested commit message.
 
-`scaffold.py update` has two more options. `--dry-run` changes nothing. It prints the copier command that the update runs. On a v0.1.x project, it also prints step 0 (record the hashes, `git mv` of the answers file, the commit). If the answers file has no `decisions_dir`, it also prints the decisions folder that it detected. `--ref <tag>` updates to a specific release, even if the project is already at the plugin version.
+`scaffold.py update` has three more options. `--dry-run` changes nothing. It prints the copier command that the update runs. On a v0.1.x project, it also prints step 0 (record the hashes, `git mv` of the answers file, the commit). If the answers file has no `decisions_dir`, it also prints the decisions folder that it detected. `--ref <tag>` updates to a specific release, even if the project is already at the plugin version. `--base-branch <name>` passes the base branch. When git does not know the default branch of the remote, use it for the first update. After your team renames that branch, run the update with the new name: it replaces the recorded answer. If the project is already at the plugin version, this also works. The script then runs a normal update at the project's own template version, with the new answer. In that case, only the answers file and the files that name the branch change: `scripts/scaffold/review-diff.sh`, `.github/workflows/scaffold-ci.yml`, `scaffold.mk` and `docs/scaffold/about.md`. On an older project, it is a normal update to the plugin version that also records the new name. If the name equals the recorded answer, the script exits 0. Its message then includes `The base branch is already <name>.` If the name is not a valid branch name, the script exits 2 before the update starts.
 
 A typical conflict is a version pin. Suppose that Dependabot bumped `actions/checkout` in `.github/workflows/scaffold-ci.yml` of your project, and a new template release moved the same line to a different SHA:
 
@@ -300,16 +308,20 @@ A v0.1.x project has the old layout. The update to v0.2.0 moves it to the one sh
 
 The output also has the line "sync_blocks: deferred to the v0.2.0 migration". This is expected.
 
+### Updating a v0.2.0 project
+
+The update to v0.2.1 adds two files. If `.scaffold/guard.baseline` is missing, `make scaffold-guard-baseline` writes it. If the project has no adoption record, the update writes `<decisions_dir>/NNNN-scaffold-migration-record.md`. The record names the base branch and the open decision about a required check. If the v0.2.0 migration ran on this machine, the record also lists its leftovers. Commit both files. If git does not know the base branch, the skill asks for it once: see `--base-branch` above. If you update without the plugin, pass `-d base_branch=<branch>` with the branch that pull requests merge into.
+
 ## Ownership and extension points
 
-Each path that the scaffold writes is in exactly one class. The class decides who writes the file and what an update does to it. `template/ownership.yml` is the source of this table, and the render tests make sure that every rendered file is in exactly one class.
+Each path that the scaffold writes is in exactly one class, except the two decision records named under Framework. The class decides who writes the file and what an update does to it. `template/ownership.yml` is the source of this table, and the render tests make sure that every rendered file is in exactly one class.
 
 | Class | Written by | On an update | Files |
 |---|---|---|---|
 | Owned | copier | Merged with the new template version (3-way). Change these files only through a template update. Dependabot can bump version pins in them. | `.copier-answers.scaffold.yml`, `scaffold.mk`, `.github/workflows/scaffold-ci.yml`, `.claude/agents/scaffold-reviewer.md`, `.claude/skills/isolated-review/**`, `.claude/rules/scaffold-*.md`, `docs/scaffold/constitution.md`, `docs/scaffold/testing.md`, `docs/scaffold/about.md`, `scripts/scaffold/**`, `ruff.toml`, `ty.toml`, `pytest.ini`, `src/*/_scaffold/**`, `tests/canary/**` |
 | Managed | `scripts/scaffold/sync_blocks.py` | Only the `scaffold:<part>` blocks are written again. Everything outside the blocks is yours. `.claude/settings.json` has no comments, so it gets only the entries in `scripts/scaffold/settings.lines`. | `Makefile`, `.gitignore`, `.pre-commit-config.yaml`, `.github/dependabot.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `CLAUDE.md`, `.claude/settings.json` |
-| Seed | copier, once, for a missing file | Not overwritten. One exception: with a decisions folder other than `docs/decisions`, an update can merge an edited record in that folder. Nothing is lost, and the update reports every conflict. | `docs/scaffold/rules.project.md`, `.claude/rubric.project.md`, the decisions folder (`<decisions_dir>/**`), `docs/handovers/**`, `README.md`, `scrub_keys.txt`, `src/*/settings.py`, `tests/conftest.py`, `tests/test_logging_setup.py` |
-| Framework | `scaffold.py` (the pack bootstrap) | Never rendered. A pack migration can bump the pinned dev tools in `pyproject.toml` and `uv.lock` (`bump_tools.py` for ty and ruff), and it never lowers a version. | `pyproject.toml`, `uv.lock`, `.python-version`, `src/*/__init__.py` |
+| Seed | copier, once, for a missing file | Not overwritten. One exception applies to a decisions folder other than `docs/decisions`. The template renders `_template.md` into that folder, and the logfire ADR for a client project. On an update, these files can end in a reported conflict. A copy that you deleted is not recreated. Records that you wrote yourself are never touched. | `docs/scaffold/rules.project.md`, `.claude/rubric.project.md`, the decisions folder (`<decisions_dir>/**`), `docs/handovers/**`, `README.md`, `scrub_keys.txt`, `src/*/settings.py`, `tests/conftest.py`, `tests/test_logging_setup.py` |
+| Framework | `scaffold.py` (adopt, the pack bootstrap) or the v0.2.1 migration | Created once, never rendered. A pack migration can bump the pinned dev tools in `pyproject.toml` and `uv.lock` (`bump_tools.py` for ty and ruff), and it never lowers a version. | `.scaffold/guard.baseline`, `<decisions_dir>/NNNN-adopt-project-scaffold.md`, `<decisions_dir>/NNNN-scaffold-migration-record.md` (these two records sit in the seed folder of the decisions, the one pair of paths in two classes), `pyproject.toml`, `uv.lock`, `.python-version`, `src/*/__init__.py` |
 | Local | the plugin (`scaffold.py personal-skill`) | Written again by `/scaffold:update-project`. Git ignores it. | `.claude/skills/isolated-review-personal/**` |
 
 The managed blocks use the comment style of each file. The markers are `>>> scaffold:<part> >>>` and `<<< scaffold:<part> <<<`, and `<part>` is `core` or a pack name. `scripts/scaffold/sync_blocks.py` writes the blocks on every render and update. Put your own lines outside the blocks.
@@ -325,15 +337,15 @@ To change the behavior of the scaffold, use an extension point:
 
 ## Add-a-pack checklist
 
-1. Create `template/packs/<name>/` with the files that the contract test requires: `pack.yml`, `questions.yml`, and the eight fragments that the core files include for each selected pack. These are `make.mk.jinja`, `precommit.yml.jinja`, `ci-setup.yml.jinja`, `constitution-rules.md.jinja`, `constitution-omissions.md.jinja`, `doctrine.md.jinja`, `dependabot.yml.jinja` (ecosystem entries only, because `github-actions` and `pre-commit` belong to the core block) and `gitignore.lines`. By convention, an included fragment ends without a trailing newline.
-2. Name the pack's make targets `scaffold-<name>-<gate>`, and add each gate to its `SCAFFOLD_*_TARGETS` list in `make.mk.jinja`, for example `SCAFFOLD_LINT_TARGETS += scaffold-<name>-lint`.
+1. Create `template/packs/<name>/` with the files that the contract test requires: `pack.yml`, `questions.yml`, and the eleven fragments that the core files include for each selected pack: `make.mk.jinja`, `precommit.yml.jinja`, `ci-setup.yml.jinja`, `constitution-rules.md.jinja`, `constitution-omissions.md.jinja`, `doctrine.md.jinja`, `dependabot.yml.jinja` (ecosystem entries only, because `github-actions` and `pre-commit` belong to the core block), `gitignore.lines`, `guard-exempt.lines`, `guard-suppressions.lines` and `rubric.md`. By convention, an included fragment ends without a trailing newline.
+2. Name the pack's make targets `scaffold-<name>-<gate>`, and add each gate to its `SCAFFOLD_*_TARGETS` list in `make.mk.jinja`, for example `SCAFFOLD_LINT_TARGETS += scaffold-<name>-lint`. Each real gate runs `@uv run --script scripts/scaffold/inputs.py <label> <pathspec>...` as its first recipe line. A gate that the pack cannot fill goes under `gates_na` in `pack.yml`, as `<gate>: {reason, trigger}`. Never write a `-na` target by hand.
 3. The pack's gitignore, pre-commit and Dependabot fragments become `scaffold:<name>` blocks in the managed files. Do not put a `rev:` that Dependabot bumps in the pre-commit fragment: every update rewrites the block and undoes the bump. Use a `repo: local` hook, or add the repository to the Dependabot ignore list.
 4. In `pack.yml`, set `name`, `mode` (`in_place` or `subdir`), `bootstrap` (the commands), `marker` (the file whose presence skips the bootstrap), `framework_owned` and `requires`. `scaffold.py` uses `mode`, `bootstrap` and `marker`. The other fields are documentation only.
 5. In `questions.yml`, gate every question with `when: "{{ '<name>' in packs }}"`. Add the seed paths of the pack to `_skip_if_exists`. Do not put `_tasks` in this file, because copier keeps only the `_tasks` of the last document and silently drops the core tasks.
 6. Add `<name>` to the `packs` choices in `copier.yml`.
 7. Name each file that belongs only to the pack with a condition: `{% if '<name>' in packs %}file{% endif %}`.
 8. In `template/ownership.yml`, put every path of the pack in one of the five classes. The union of `_skip_if_exists` must equal the seed class, or the contract test fails.
-9. If a release stops rendering a path, add an entry for it to `template/migrations.yml`. The migrations test fails on a path that the previous release rendered and that has no entry.
+9. If a release stops rendering a path, add an entry for it to `template/migrations.yml`. The migrations test fails on a path that the previous release rendered and that has no entry. Copier deletes a folder that only the old render had as a whole, team files included. So a folder that the template stops rendering needs a `restore` entry for the team's files under it, or it must stay rendered.
 10. Add matrix rows in `tests/test_render_matrix.py` and update `test_matrix_size`.
 11. Write `docs/packs/<name>.md` (guide + FAQ); the contract test requires it.
 12. Run `make ci` and `make e2e`.
@@ -350,10 +362,10 @@ The CI runner image is pinned to `ubuntu-24.04` in this repository and through `
 
 The repository has its own make targets:
 
-- `make lint` runs ruff on the repository and a format check on the template scripts.
+- `make lint` runs ruff on the repository and a line-length check (120) on the template scripts. It also runs a format check on the scripts, the tests and the template scripts.
 - `make test` runs the unit, contract and render tests, plus actionlint, zizmor and a pre-commit configuration check.
 - `make audit` runs a secret scan of this repository.
-- `make ci` runs these three.
+- `make matrix` runs the render matrix. `make ci` runs it with lint, test and audit.
 - `make e2e` renders two real projects (personal on Python 3.14, and client without the agent layer) and runs their `make scaffold-ci`. It also tests these items:
   - the canary mutations
   - a planted secret, which must turn the audit red
@@ -370,7 +382,7 @@ The repository has its own make targets:
 - Copier asks for trust or refuses to run tasks. The template runs `_tasks` (the block sync and `uv add`) and migrations, and copier runs them only with `--trust`. `scaffold.py` passes it. If you run copier by hand, add it yourself.
 - A pack question is missing from `.copier-answers.scaffold.yml`. This is a silent `!include` miss. `copier.yml` includes `template/packs/*/questions.yml`, and a wrong path or glob includes nothing without an error. The render tests name it: "pack question ... missing (silent !include miss?)".
 - `/isolated-review` does nothing. The `allowed-tools` of the skill must cover every `` !`cmd` `` that it runs. Without `allowed-tools: Bash(./scripts/scaffold/review-diff.sh)`, the diff never reaches the reviewer. The contract test covers this.
-- `/isolated-review` reports `BASE UNRESOLVED: main, master`. The repository has no `main` or `master` branch, so the script cannot find the merge base. The reviewer stops and gives no verdict. v0.2.1 adds an answer for the base branch.
+- `/isolated-review` reports `BASE UNRESOLVED: <base_branch>`. Neither `origin/<base_branch>` nor the local branch exists, so the script cannot find the merge base. The reviewer stops with `DO NOT SHIP`. If the branch exists on the remote, run `git fetch origin <base_branch>`. If your team renamed the branch, run `scaffold.py update --dest . --base-branch <new name>`, or `/scaffold:update-project` and give the new name. It works at any template version. At the plugin version, it changes only the files that name the branch. On an older project, it is a normal update that also records the new name.
 - `make scaffold-guard` fails with "conflict marker left by a template update". An update left a conflict in that file and line. Resolve it, and run the guard again.
 - An update gives conflicts. This is expected on owned files that you edited. Take the template side and apply your change again through its extension point. A v0.1.x file that moved to a new path is different: it shows conflict regions over the whole file. For that case, follow "Updating a v0.1.x project".
 - An update always conflicts on a SHA pin. Dependabot and the template both bump the action SHAs in `scaffold-ci.yml`. The gitleaks hook is not affected, because Dependabot ignores it. If both moved a line to different SHAs, take the newer.

@@ -58,7 +58,7 @@ The pack adds four gates. `scaffold.mk` adds each one to the matching `SCAFFOLD_
 | `scaffold-python-test` | pytest in random order. |
 | `scaffold-python-audit` | `uv audit` for known vulnerabilities and deptry for unused or missing dependencies. |
 
-Each target first runs `uv sync --locked`.
+Each target first runs `uv sync --locked`. Then it counts its input files, for example `ruff: 42 files`, and fails at zero.
 
 ## Questions the pack asks
 
@@ -72,6 +72,10 @@ Each target first runs `uv sync --locked`.
 The pack's pre-commit hooks run ruff from the project's own lock file: `uv run --locked ruff check` and `uv run --locked ruff format`. They are `repo: local` hooks inside the `scaffold:python` block of `.pre-commit-config.yaml`. So ruff has one version source, `uv.lock`. Dependabot never bumps a `rev:` inside a scaffold block, because a template update rewrites the block and would silently undo that bump.
 
 Dependabot ignores `ty` and `ruff` in the `uv` ecosystem. When a template release moves their pins, the update runs `uv add --dev <tool>==<pin>`. It skips a tool that is already at or above the pin, so a version you raised by hand is never lowered.
+
+## Guard exemptions and rules
+
+The pack exempts `tests/canary/` from the suppression scan (`guard-exempt.lines`): the canary's `ty: ignore` comments are the test itself. `.py` and `.pyi` files use the core rule: every suppression has `why:` and `until:` on its line. The pack adds one rubric line: new config goes through `Settings`.
 
 ## FAQ
 

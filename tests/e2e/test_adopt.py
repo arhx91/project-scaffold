@@ -37,6 +37,7 @@ UNTOUCHED = [
     "docs/architecture.md",
     "README.md",
 ]
+BARE = "x = 1  # no" + "qa\n"
 MARKER = re.compile(r"^\s*(# |<!-- )(>>>|<<<) scaffold:[a-z0-9-]+ (>>>|<<<)( -->)?\s*$")
 
 
@@ -56,7 +57,7 @@ def _fixture(base, name="fixture", drop=(), extra=None):
 
 def _adopt(base, fx, answers, *extra):
     af = base / f"{fx.name}.json"
-    af.write_text(json.dumps(answers))
+    af.write_text(json.dumps({"base_branch": "main", **answers}))
     return sh(
         [
             *SCAFFOLD,
@@ -88,7 +89,7 @@ def _outside_blocks(text):
 
 
 def test_core_only_adopt_keeps_the_team_content_and_passes_scaffold_ci(tmp_path):
-    fx = _fixture(tmp_path)
+    fx = _fixture(tmp_path, extra={"scripts/legacy.py": BARE})
     r = _adopt(
         tmp_path,
         fx,
@@ -133,6 +134,34 @@ def test_core_only_adopt_keeps_the_team_content_and_passes_scaffold_ci(tmp_path)
         ["make", "scaffold-ci"], fx
     )  # core only: three -na stubs, the guard, the secret scan
     assert ci.stdout.count("no stack pack selected") == 3
+    assert (
+        "gitleaks: " in ci.stdout and " files" in ci.stdout
+    )  # R14: the core audit counted its inputs
+    assert (
+        "ratchet: base and HEAD are the same commit" in ci.stdout
+    )  # case 3: nothing committed yet
+    baseline = (fx / ".scaffold/guard.baseline").read_text().splitlines()
+    assert [ln.split("\t")[0] for ln in baseline if not ln.startswith("#")] == [
+        "scripts/legacy.py"
+    ]
+    record = (fx / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "1 baselined suppression(s)" in record and "Base branch: `main`" in record
+    # D15: the debt of adoption day passes, new debt does not
+    sh(["git", "commit", "-qm", "adopt"], fx)
+    (fx / "scripts/new.py").write_text(BARE)
+    sh(["git", "add", "-A"], fx)
+    guard = sh(["make", "scaffold-guard"], fx, ok=False)
+    assert (
+        guard.returncode != 0
+        and "scripts/new.py:1: suppression without why:/until:" in guard.stdout
+    )
+    (fx / "scripts/new.py").write_text(
+        "x = 1  # no" + "qa: E1 why: generated code until: 2027-01\n"
+    )
+    sh(["git", "add", "-A"], fx)
+    assert (
+        "is added by this change" in sh(["make", "scaffold-guard"], fx).stdout
+    )  # ratchet case 4
 
 
 def test_agent_layer_off_leaves_the_team_claude_md_byte_identical(tmp_path):
@@ -167,3 +196,26 @@ def test_an_existing_owned_path_aborts_before_any_write(tmp_path):
     assert sh(["git", "status", "--porcelain"], fx).stdout == ""
     assert sh(["git", "branch", "--show-current"], fx).stdout.strip() == "main"
     assert sh(["git", "branch", "--list", "scaffold-adopt-*"], fx).stdout == ""
+
+
+def test_agent_layer_off_leaves_a_malformed_team_settings_file_alone(tmp_path):
+    """I1 residual (R19): with the agent layer off, the copier task's sync never reads .claude/settings.json."""
+    fx = _fixture(
+        tmp_path, "badsettings", extra={".claude/settings.json": "{not json\n"}
+    )
+    r = _adopt(
+        tmp_path,
+        fx,
+        {
+            "project_name": "spike fixture",
+            "packs": [],
+            "audience": "client",
+            "agent_layer": False,
+        },
+        "--allow-local-src",
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (fx / ".claude/settings.json").read_text() == "{not json\n"
+    assert (
+        "# >>> scaffold:core >>>" in (fx / "Makefile").read_text()
+    )  # presence sibling: the adopt ran

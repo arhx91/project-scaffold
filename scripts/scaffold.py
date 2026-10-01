@@ -92,8 +92,167 @@ def detect_decisions_dir(dest: Path) -> str:
     return DEFAULT_DECISIONS_DIR
 
 
+# mirror of copier.yml's base_branch validator (parity test, plan R6)
+BASE_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+BASE_BRANCH_ERROR = (
+    "base_branch must be a branch name: letters, digits and . _ / -, starting with a letter or digit,"
+    " without '..' or '//', and not ending in '/', '.' or '.lock'"
+)
+
+
+def base_branch_error(value: str) -> str | None:
+    if (
+        not BASE_BRANCH.fullmatch(value)
+        or ".." in value
+        or "//" in value
+        or value.endswith(("/", ".", ".lock"))
+    ):
+        return BASE_BRANCH_ERROR
+    return None
+
+
+def detect_base_branch(dest: Path) -> str | None:
+    """Spec §2.2 practice 5: the remote's default branch, from refs/remotes/origin/HEAD. None when git does not
+    know it (no remote, or a shallow single-branch fetch): then the skill asks (plan R5)."""
+    r = git(
+        dest,
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+        check=False,
+    )
+    name = r.stdout.strip().removeprefix("origin/")
+    return (
+        name if r.returncode == 0 and name and base_branch_error(name) is None else None
+    )
+
+
+def unborn_branch(dest: Path) -> str:
+    """The branch the first commit of a fresh `git init` lands on: the base of a new project (plan R5)."""
+    return git(dest, "symbolic-ref", "--short", "HEAD").stdout.strip()
+
+
 ANSWERS_FILE = ".copier-answers.scaffold.yml"  # D20
 LEGACY_ANSWERS_FILE = ".copier-answers.yml"  # v0.1.x: means "migrate", never "adopt"
+BASELINE = ".scaffold/guard.baseline"  # one rule with guard.BASELINE and migrate.BASELINE (parity tests)
+ADOPTION_RECORD = "adopt-project-scaffold"  # <decisions_dir>/NNNN-adopt-project-scaffold.md (spec §2.2 practice 6)
+MIGRATION_RECORD = "scaffold-migration-record"  # written by migrate.py practices when no adoption record exists
+RECORD_NUMBER = re.compile(r"^(\d{3,})-")
+
+
+def next_record_number(folder: Path, *more: Path) -> str:
+    """One more than the highest leading number of the *.md records in the folder(s), at least four digits (R8).
+
+    `more`: further folders that count as one with `folder` (the preview's render of the decisions folder)."""
+    names = [f.name for d in (folder, *more) if d.is_dir() for f in d.glob("*.md")]
+    found = [m[1] for n in names if (m := RECORD_NUMBER.match(n))]
+    width = max([4, *(len(n) for n in found)])
+    return str(max([0, *(int(n) for n in found)]) + 1).zfill(width)
+
+
+def today() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def baseline_entries(path: Path) -> int:
+    lines = path.read_text().splitlines() if path.is_file() else []
+    return sum(
+        int(ln.split("\t")[3]) for ln in lines if ln.strip() and not ln.startswith("#")
+    )
+
+
+def open_decisions(answers: dict) -> list[str]:
+    """The team decisions the scaffold cannot take (spec §2.2 practices 3 and 6)."""
+    base = answers["base_branch"]
+    return [
+        f"Whether `scaffold-ci` becomes a required status check on `{base}` (branch protection). Open."
+    ]
+
+
+def adoption_record(
+    answers: dict, number: str, entries: int, date: str, *, new: bool
+) -> str:
+    packs = ", ".join(answers.get("packs") or []) or "none (core only)"
+    how = (
+        "This project was started from project-scaffold."
+        if new
+        else "project-scaffold was adopted into this existing repository."
+    )
+    return "\n".join(
+        [
+            f"# {number} — Adopt project-scaffold ({date}, scaffold.py)",
+            "**Status:** proposed — the team confirms the open decisions below",
+            "**Supersedes:** —",
+            "**Spec:** project-scaffold, `docs/scaffold/about.md`",
+            "",
+            "## Context",
+            (
+                f"{how} From now on the scaffold judges only what changes after adoption: the guard baseline records"
+                " the suppressions that exist today, and the ratchet stops that debt from growing."
+            ),
+            "",
+            "## Choice",
+            f"- Packs: {packs}.",
+            (
+                f"- Base branch: `{answers['base_branch']}`. The reviewer, the guard ratchet and `scaffold-ci.yml`"
+                " compare with it."
+            ),
+            (
+                f"- Guard baseline: `{BASELINE}`, {entries} baselined suppression(s). It never grows;"
+                " `make scaffold-guard-prune` removes fixed debt."
+            ),
+            "",
+            "## Open team decisions",
+            *(f"- {d}" for d in open_decisions(answers)),
+            "",
+            "## Consequences accepted",
+            "- The team's own CI and `make ci` stay as they are; `scaffold-ci.yml` runs next to them.",
+            "- Existing tests are not retrofitted with mutation evidence; new and changed tests carry it.",
+            "",
+        ]
+    )
+
+
+def write_guard_baseline(dest: Path) -> int:
+    """Spec §2.2 practice 2: adopt always writes the baseline, even an empty one, through the rendered target."""
+    subprocess.run(
+        ["make", "scaffold-guard-baseline"],
+        cwd=dest,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return baseline_entries(dest / BASELINE)
+
+
+def _record_path(dest: Path, answers: dict, rendered: Path | None = None) -> str:
+    folder = answers.get("decisions_dir", DEFAULT_DECISIONS_DIR)
+    more = [rendered / folder] if rendered is not None else []
+    return f"{folder}/{next_record_number(dest / folder, *more)}-{ADOPTION_RECORD}.md"
+
+
+def framework_plan(
+    dest: Path, answers: dict, rendered: Path | None = None
+) -> list[str]:
+    """The preview lines. `rendered` (the pre-check render): the records copier will create count too, so the
+    previewed number is the one write_framework writes after copier ran (R8)."""
+    return [
+        f"framework create  {BASELINE}",
+        f"framework create  {_record_path(dest, answers, rendered)}",
+    ]
+
+
+def write_framework(dest: Path, answers: dict, *, new: bool) -> list[str]:
+    """The two framework files of adopt (spec §2 amendment to §1.2): created once, never touched again."""
+    entries = write_guard_baseline(dest)
+    rel = _record_path(
+        dest, answers
+    )  # numbered after copier ran: a rendered record (logfire ADR) counts
+    number = Path(rel).name.split("-", 1)[0]
+    (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+    (dest / rel).write_text(adoption_record(answers, number, entries, today(), new=new))
+    return [BASELINE, rel]
 
 
 def platform_refusal(
@@ -119,12 +278,55 @@ def git(dest: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     )
 
 
+LEGACY_LAYOUT = (
+    "docs/scaffold.md",
+    "scripts/guard.py",
+)  # two v0.1.x paths the one-shape layout no longer has
+
+
 def is_legacy_project(dest: Path) -> bool:
+    """A v0.1.x project of this template: its answers file names project-scaffold, or (a fork or mirror under
+    another name) the project still has the v0.1.x layout (final review M2)."""
     f = dest / LEGACY_ANSWERS_FILE
     if not f.is_file():
         return False
     src = str((yaml.safe_load(f.read_text()) or {}).get("_src_path", ""))
-    return src.rstrip("/").removesuffix(".git").endswith("project-scaffold")
+    if src.rstrip("/").removesuffix(".git").endswith("project-scaffold"):
+        return True
+    return all((dest / rel).is_file() for rel in LEGACY_LAYOUT)
+
+
+def _undo_new(dest: Path, existed: bool) -> list[str]:
+    """`new` checked that dest was missing or empty, so everything in it belongs to this run (plan R9).
+
+    Returns the paths it could not remove: the caller must not claim a clean rollback then."""
+    left: list[str] = []
+
+    def note(
+        func, path, exc
+    ) -> None:  # onexc (3.12+) passes the exception, onerror (3.11) an exc_info tuple
+        left.append(str(path))
+
+    def remove_tree(path: Path) -> None:
+        # the repo's ruff targets 3.12 (pyproject); this script's own header allows 3.11, where onexc is missing
+        if sys.version_info >= (3, 12):  # noqa: UP036
+            shutil.rmtree(path, onexc=note)
+        else:
+            shutil.rmtree(path, onerror=note)
+
+    if not existed:
+        if dest.exists() or dest.is_symlink():
+            remove_tree(dest)
+        return left
+    for child in dest.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            remove_tree(child)
+        else:
+            try:
+                child.unlink(missing_ok=True)
+            except OSError:
+                left.append(str(child))
+    return left
 
 
 def adopt_refusal(dest: Path, answers: dict, *, new: bool = False) -> str | None:
@@ -146,6 +348,16 @@ def adopt_refusal(dest: Path, answers: dict, *, new: bool = False) -> str | None
         return f"already adopted ({ANSWERS_FILE} exists): use /scaffold:update-project"
     if is_legacy_project(dest):
         return "this is a v0.1.x scaffold project: run /scaffold:update-project to migrate it to the one-shape layout"
+    if (dest / BASELINE).exists():
+        return f"{BASELINE} already exists: adopt creates it once (remove it only if an aborted adopt left it)"
+    if (
+        git(dest, "check-ignore", "-q", "--no-index", BASELINE, check=False).returncode
+        == 0
+    ):
+        return (
+            f"git would ignore {BASELINE} (see `git check-ignore -v --no-index {BASELINE}`): the guard baseline"
+            " must be committed, so stop ignoring .scaffold/ first"
+        )
     # R3: `new` is the python pack's only path in this release
     if not new and "python" in answers.get("packs", []):
         if (dest / "pyproject.toml").exists():
@@ -247,6 +459,16 @@ def _load(path: Path, name: str):
     return mod
 
 
+def _read_managed(sb, path: Path) -> str | None:
+    """A managed file as the copier task's sync reads it: strict UTF-8, CRLF folded to LF (sync_blocks._read).
+    An older ref's sync_blocks.py (v0.2.0, `adopt --ref`) has no _read: the same rule, spelled here."""
+    if hasattr(sb, "_read"):
+        return sb._read(path)[0]
+    if not path.exists():
+        return None
+    return path.read_bytes().decode().replace("\r\n", "\n")
+
+
 def adopt_plan(rendered: Path, dest: Path, patterns: list[str]) -> list[str]:
     """What the adopt will do, for the user's approval (spec §1.6 step 1)."""
     seeds = _seed_spec(patterns)
@@ -268,16 +490,20 @@ def adopt_plan(rendered: Path, dest: Path, patterns: list[str]) -> list[str]:
         if not source.is_file():
             continue
         target = dest / t.path
-        have = (
-            sb.blocks_in(target.read_text(), t.style, t.path) if target.exists() else {}
-        )
+        # read as the copier task's sync reads it (strict UTF-8, CRLF folded), so the two cannot disagree
+        try:
+            old = _read_managed(sb, target)
+        except UnicodeDecodeError as e:
+            raise SystemExit(
+                f"{t.path} is not UTF-8 text ({e.reason} at byte {e.start});"
+                " the managed-block sync reads it as UTF-8"
+            ) from e
+        have = sb.blocks_in(old, t.style, t.path) if old is not None else {}
         parts = sb.parse_source(source.read_text(), t.source)
         preamble = parts.pop(sb.PREAMBLE, None)
         # dry run of the copier task's own merge, result discarded: its refusals come before any change
         sb.apply(
-            target.read_text()
-            if target.exists()
-            else (preamble + "\n" if preamble else ""),
+            old if old is not None else (preamble + "\n" if preamble else ""),
             t,
             parts,
         )
@@ -326,22 +552,44 @@ def adopt(
     new: bool = False,
     dry_run: bool = False,
 ) -> int:
-    """The one code path of `adopt` and `new` (spec §1.1): pre-check, plan, branch, copier, overlay."""
-    data_file = dest.parent / f".{dest.name}-answers.json"
-    copy_cmd = copier_argv(data_file, dest, ref, src)
-    if dry_run and new:  # nothing exists yet to check against
-        print(dest.parent, " ".join(copy_cmd))
-        return 0
-    data_file.write_text(json.dumps(copier_data(answers)))
-    try:
+    """The one code path of `adopt` and `new` (spec §1.1): pre-check, plan, branch, copier, framework, overlay."""
+    with tempfile.TemporaryDirectory(prefix="scaffold-adopt-") as scratch:
+        # never in dest.parent, which can be read-only (M7)
+        data_file = Path(scratch) / "answers.json"
+        copy_cmd = copier_argv(data_file, dest, ref, src)
+        if dry_run and new:  # nothing exists yet to check against
+            print(dest.parent, " ".join(copy_cmd))
+            return 0
+        if "base_branch" not in answers:
+            found = unborn_branch(dest) if new else detect_base_branch(dest)
+            if found is None:
+                print(
+                    'the base branch is unknown (origin/HEAD is not set): add "base_branch" to the answers;'
+                    " /scaffold:adopt asks for it",
+                    file=sys.stderr,
+                )
+                return 2
+            # git accepts names the template refuses (`feat+x`): name the cause, not a failed render (Task 7)
+            if err := base_branch_error(found):
+                print(
+                    f"the new git init's branch {found!r} (git's init.defaultBranch) cannot be the base branch:"
+                    f' {err}; add "base_branch" to the answers or change init.defaultBranch',
+                    file=sys.stderr,
+                )
+                return 2
+            answers = {**answers, "base_branch": found}
+            print(
+                f"base_branch: {found} (detected from {'the new git init' if new else 'origin/HEAD'})"
+            )
+        data_file.write_text(json.dumps(copier_data(answers)))
         with tempfile.TemporaryDirectory() as tmp:
-            # network, bad ref: one line and exit 2, no traceback (for `new`, after git init + bootstrap)
+            # network, bad ref, no uvx: one line and exit 2, no traceback
             try:
                 rendered = render_preview(data_file, Path(tmp) / "preview", ref, src)
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, OSError) as e:
                 print(
-                    f"the pre-check render failed with exit code {e.returncode}; no template file was written"
-                    " (check network access and the template ref)",
+                    f"the pre-check render failed with exit code {getattr(e, 'returncode', e)}; no template file"
+                    " was written (check network access and the template ref)",
                     file=sys.stderr,
                 )
                 return 2
@@ -354,19 +602,21 @@ def adopt(
                     file=sys.stderr,
                 )
                 return 2
+            # a sync_blocks refusal, found here instead of inside copier's task
             try:
                 plan = adopt_plan(rendered, dest, patterns)
-            except (
-                SystemExit
-            ) as e:  # a sync_blocks refusal, found here instead of inside copier's task
+            except SystemExit as e:
                 print(f"adopt refused before any change — {e}", file=sys.stderr)
                 return 2
+            plan += framework_plan(dest, answers, rendered)
             print("\n".join(plan))
         if dry_run:
             print(dest.parent, " ".join(copy_cmd))
             return 0
         branch = None
-        if not new:  # R2: the adopt lands on its own branch, never on the team's
+        if (
+            not new
+        ):  # R2 of v0.2.0: the adopt lands on its own branch, never on the team's
             branch = f"scaffold-adopt-{timestamp()}"
             if git(dest, "switch", "-c", branch, check=False).returncode:
                 print(
@@ -375,23 +625,34 @@ def adopt(
                 )
                 return 2
             print(f"created branch {branch}")
+        where = f" after creating branch {branch}" if branch else ""
+        leave = (
+            f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
+            if branch
+            else ""
+        )
         try:
             subprocess.run(copy_cmd, cwd=dest.parent, check=True)
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, OSError) as e:
             # like update: exit 2 stays "refused, nothing changed", whatever copier's own exit code was
-            leave = (
-                f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
-                if branch
-                else ""
-            )
-            where = f" after creating branch {branch}" if branch else ""
             print(
-                f"copier failed (exit {e.returncode}){where}; its output is above. The tree may be partly written.{leave}",
+                f"copier failed (exit {getattr(e, 'returncode', e)}){where}; its output is above. The tree may be"
+                f" partly written.{leave}",
                 file=sys.stderr,
             )
             return COPIER_FAILED
-    finally:
-        data_file.unlink(missing_ok=True)
+        try:
+            written = write_framework(dest, answers, new=new)
+        except (subprocess.CalledProcessError, OSError) as e:
+            detail = (getattr(e, "stderr", None) or str(e)).strip()
+            print(
+                f"writing the framework files failed after copier ran{where}: {detail}. The tree is partly"
+                f" written.{leave}",
+                file=sys.stderr,
+            )
+            return COPIER_FAILED
+        for rel in written:
+            print(f"framework wrote   {rel}")
     write_overlay(dest, overlay_model(answers))
     return 0
 
@@ -404,7 +665,7 @@ def conflict_scan(dest: Path) -> list[str]:
     """Spec §1.6 step 3: markers copier left (it exits 0 with them) plus unmerged paths.
     Mirrors the rendered guard's check_conflicts, failing closed when git cannot answer (parity test)."""
     grep = subprocess.run(
-        ["git", "grep", "--untracked", "-nIE", CONFLICT_PATTERN],
+        ["git", "grep", "--untracked", "-z", "-nIE", CONFLICT_PATTERN],
         cwd=dest,
         capture_output=True,
         text=True,
@@ -414,7 +675,9 @@ def conflict_scan(dest: Path) -> list[str]:
         return [f"conflict-marker scan failed: {grep.stderr.strip()}"]
     found = [
         f"{p}:{n}: conflict marker left by a template update"
-        for p, n, _ in (ln.split(":", 2) for ln in grep.stdout.splitlines())
+        for p, n, _ in (
+            rec.split("\0", 2) for rec in filter(None, grep.stdout.split("\n"))
+        )
     ]
     diff = subprocess.run(
         ["git", "diff", "--name-only", "--diff-filter=U"],
@@ -491,6 +754,15 @@ def validate(answers: dict, packs_dir: Path = PACKS_DIR) -> list[str]:
         err := decisions_dir_error(str(answers["decisions_dir"]))
     ):
         errors.append(err)
+    if "base_branch" in answers:
+        value = answers["base_branch"]
+        # a JSON true or 1.10 would reach copier as "True" or "1.1": the wrong branch name (Task 7)
+        if not isinstance(value, str):
+            errors.append(
+                f"base_branch must be a string, not {value!r}: {BASE_BRANCH_ERROR}"
+            )
+        elif err := base_branch_error(value):
+            errors.append(err)
     return errors
 
 
@@ -614,6 +886,7 @@ PRISTINE = "scaffold/pristine.json"  # one rule with scripts/migrate.py (parity 
 PRISTINE_GITIGNORE = "scaffold/pristine-gitignore-lines"  # same lifecycle as PRISTINE
 GITIGNORE_LINES = "scripts/gitignore.lines"  # the v0.1.x legacy block's source
 LEGACY_TARGETS_FILE = "scaffold/legacy-targets"
+LEGACY_TARGETS_PREVIOUS = "scaffold/legacy-targets.previous"  # one rule with migrate.py (parity test, plan R10)
 # neutral: the list can hold a parked collision or a gitignore line the team never edited
 LEFTOVERS_HEADER = "review these v0.1.x leftovers by hand; nothing was lost:"
 MIGRATING = "scaffold/migrating"  # migrate.py before/after; a crashed run's marker is removed as stale
@@ -714,7 +987,9 @@ def _rollback(dest: Path, branch: str) -> None:
     git(dest, "branch", "-D", branch, check=False)
 
 
-def update(dest: Path, ref: str | None, dry_run: bool) -> int:
+def update(
+    dest: Path, ref: str | None, dry_run: bool, base_branch: str | None = None
+) -> int:
     """Bring a project to the installed plugin's template version (or an explicit --ref).
 
     Exit 0 ok, 1 conflicts left, 2 refused or rolled back (nothing changed), 3 copier failed."""
@@ -746,16 +1021,29 @@ def update(dest: Path, ref: str | None, dry_run: bool) -> int:
             file=sys.stderr,
         )
         return 2
+    if base_branch is not None and (err := base_branch_error(base_branch)):
+        print(err, file=sys.stderr)
+        return 2
+    rename = False
     if project == plugin and ref is None:
+        if base_branch is None or recorded.get("base_branch") == base_branch:
+            already = (
+                f" The base branch is already {base_branch}." if base_branch else ""
+            )
+            print(
+                f"already at plugin version v{PLUGIN_VERSION} — nothing to update.{already} Update the plugin"
+                f" to get a newer template ({PLUGIN_UPDATE}); to redo a bad update use"
+                " `copier recopy` or the abandon steps"
+            )
+            return 0
+        # a renamed default branch (Review Focus 4): the same template version, only the answer changes
+        ref, rename = str(recorded["_commit"]), True
         print(
-            f"already at plugin version v{PLUGIN_VERSION} — nothing to update. Update the plugin"
-            f" to get a newer template ({PLUGIN_UPDATE}); to redo a bad update use"
-            " `copier recopy` or the abandon steps"
+            f"already at plugin version v{PLUGIN_VERSION}; updating at {ref} to record base_branch {base_branch}"
         )
-        return 0
     src = str(recorded.get("_src_path", DEFAULT_SRC))
     if (
-        ref is None
+        (ref is None or rename)
         and src.startswith(REMOTE_PREFIXES)
         and (err := missing_release(src))
     ):
@@ -768,6 +1056,29 @@ def update(dest: Path, ref: str | None, dry_run: bool) -> int:
         if "decisions_dir" in recorded
         else {"decisions_dir": detect_decisions_dir(dest)}
     )
+    # the flag also replaces a recorded answer: a renamed default branch (plan R5)
+    if base_branch is not None:  # validated above
+        if recorded.get("base_branch") != base_branch:
+            data["base_branch"] = base_branch
+    elif "base_branch" not in recorded:
+        if (found := detect_base_branch(dest)) is None:
+            print(
+                "base_branch is not in the answers file and origin/HEAD is not set: run the update again with"
+                " --base-branch <the branch pull requests merge into>",
+                file=sys.stderr,
+            )
+            return 2
+        data["base_branch"] = found
+    elif not isinstance(kept := recorded["base_branch"], str) or base_branch_error(
+        kept
+    ):
+        # an unquoted `1.10` loads as the float 1.1: copier would cast it to the wrong branch name "1.1"
+        print(
+            f"base_branch in {answers_file.name} is {kept!r}, not a branch name (YAML reads an unquoted 1.10"
+            " as the number 1.1): quote it, or run the update again with --base-branch <name>",
+            file=sys.stderr,
+        )
+        return 2
     cmd = update_argv(ref or f"v{PLUGIN_VERSION}", data)
     # by version, not by answers-file name: a rerun after an aborted run already has the rename committed
     migrating = project < ONE_SHAPE
@@ -777,10 +1088,12 @@ def update(dest: Path, ref: str | None, dry_run: bool) -> int:
                 dest,
                 f"(v0.1.x step 0) record pristine hashes; git mv {LEGACY_ANSWERS_FILE} {ANSWERS_FILE}; git commit",
             )
-        if data:
+        if "decisions_dir" in data:
             print(
                 f"decisions_dir is not in the answers file; detected {data['decisions_dir']} (a best guess)"
             )
+        if "base_branch" in data:
+            print(f"base_branch: passing {data['base_branch']}")
         print(dest, " ".join(cmd))
         return 0
     top = git(dest, "rev-parse", "--absolute-git-dir", check=False)
@@ -803,20 +1116,27 @@ def update(dest: Path, ref: str | None, dry_run: bool) -> int:
         return 2
     # an aborted earlier run may have left these; after() must see only this run's hashes and list, and a left
     # marker would defer copier's sync task on a later update
+    state = git_dir(dest)
+    if not migrating and (state / LEGACY_TARGETS_FILE).is_file():
+        # R10: keep the last migration's leftovers for the v0.2.1 migration record, and never reprint them as this
+        # run's; a v0.1.x run still drops a stale list, because its own after() writes a fresh one
+        (state / LEGACY_TARGETS_FILE).replace(state / LEGACY_TARGETS_PREVIOUS)
     for stale in (PRISTINE, PRISTINE_GITIGNORE, LEGACY_TARGETS_FILE, MIGRATING):
         (git_dir(dest) / stale).unlink(missing_ok=True)
-    if data:
+    if "decisions_dir" in data:
         print(
             f"decisions_dir is not in the answers file; passing the detected {data['decisions_dir']} (a best guess)"
         )
+    if "base_branch" in data:
+        print(f"base_branch: passing {data['base_branch']}")
     if migrating:
         # before the branch: a failed render (network, bad ref) then leaves nothing to undo
         try:
             write_pristine(dest, recorded, src)
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, OSError) as e:
             print(
-                f"rendering the project's own template version {recorded['_commit']} failed with exit code"
-                f" {e.returncode}; nothing was changed (check network access and the template ref)",
+                f"rendering the project's own template version {recorded['_commit']} failed"
+                f" ({getattr(e, 'returncode', e)}); nothing was changed (check network access and the template ref)",
                 file=sys.stderr,
             )
             return 2
@@ -853,7 +1173,15 @@ def update(dest: Path, ref: str | None, dry_run: bool) -> int:
             )
             return 2
         print(f"committed on {branch}: {RENAME_COMMIT_MSG}")
-    rc = subprocess.run(cmd, cwd=dest, check=False).returncode
+    try:
+        rc = subprocess.run(cmd, cwd=dest, check=False).returncode
+    except OSError as e:
+        print(
+            f"could not run {cmd[0]} ({e}) after creating branch {branch}. To leave: `git switch -` and"
+            f" `git branch -D {branch}`",
+            file=sys.stderr,
+        )
+        return COPIER_FAILED
     if rc:
         renamed = " (it holds the answers-file rename commit)" if legacy else ""
         print(
@@ -904,6 +1232,10 @@ def main(argv: list[str] | None = None) -> int:
         " project-newer-than-plugin refusal",
     )
     upd.add_argument("--dry-run", action="store_true")
+    upd.add_argument(
+        "--base-branch",
+        help="the branch pull requests merge into; replaces a recorded answer",
+    )
     for name in ("personal-skill", "detect"):
         sub.add_parser(name).add_argument("--dest", type=Path, required=True)
     args = ap.parse_args(argv)
@@ -917,14 +1249,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.cmd == "detect":
-        print(json.dumps({"decisions_dir": detect_decisions_dir(args.dest)}))
+        print(
+            json.dumps(
+                {
+                    "decisions_dir": detect_decisions_dir(args.dest),
+                    "base_branch": detect_base_branch(args.dest),
+                }
+            )
+        )
         return 0
     # spec §5.3: before update, adopt or new touch anything
     if err := platform_refusal():
         print(err, file=sys.stderr)
         return 2
     if args.cmd == "update":
-        return update(args.dest, args.ref, args.dry_run)
+        return update(args.dest, args.ref, args.dry_run, args.base_branch)
 
     answers = json.loads(args.answers.read_text())
     if errors := validate(answers):
@@ -965,9 +1304,37 @@ def main(argv: list[str] | None = None) -> int:
         for cwd, cmd in steps:
             print(cwd, " ".join(cmd))
         return adopt(answers, args.dest, ref, src, new=True, dry_run=True)
-    for cwd, cmd in steps:
-        subprocess.run(cmd, cwd=cwd, check=True)
-    return adopt(answers, args.dest, ref, src, new=True)
+    existed = args.dest.exists()
+    rc = 2  # R9: every way out that does not reach a 0 from adopt is a failure, and is rolled back
+    try:
+        for cwd, cmd in steps:
+            subprocess.run(cmd, cwd=cwd, check=True)
+        # the refusals that hold for a fresh repo too (spec §1.1, plan R17): top folder, adopted, legacy, baseline
+        if err := adopt_refusal(args.dest, answers, new=True):
+            print(err, file=sys.stderr)
+            rc = 2
+        else:
+            rc = adopt(answers, args.dest, ref, src, new=True)
+    # SystemExit too (e.g. write_overlay after copier): R9 rolls back any failure after git init
+    except (subprocess.CalledProcessError, OSError, SystemExit) as e:
+        print(f"new: a setup step failed: {e}", file=sys.stderr)
+        rc = 2
+    finally:  # also on KeyboardInterrupt or an unexpected error, which then propagates after the rollback
+        if rc:
+            if left := _undo_new(args.dest, existed):
+                print(
+                    f"new rollback incomplete: {args.dest} is NOT as it was before this run;"
+                    " remove these by hand:",
+                    *left,
+                    sep="\n  ",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"new rolled back: {args.dest} is as it was before this run (missing or empty)",
+                    file=sys.stderr,
+                )
+    return 2 if rc else 0
 
 
 if __name__ == "__main__":

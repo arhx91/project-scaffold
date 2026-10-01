@@ -2,7 +2,7 @@ name: scaffold-ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["{{ base_branch }}"]
 permissions: {}
 concurrency:
   group: {% raw %}${{ github.workflow }}-${{ github.ref }}{% endraw %}
@@ -16,8 +16,14 @@ jobs:
       - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
         with:
           persist-credentials: false
+          # the ratchet and the reviewer compare with origin/<base_branch>; a depth-1 clone has no merge base
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
 {%- for p in packs %}
 {% include pathjoin('template', 'packs', p, 'ci-setup.yml.jinja') %}
 {%- endfor %}
       - run: make scaffold-ci
+        env:
+          # the ratchet's base on a push (spec §2.2 practice 2). A pull_request synchronize payload also carries
+          # `before` (the previous PR head), so only a push sets it (plan R4).
+          SCAFFOLD_GUARD_BEFORE: {% raw %}${{ github.event_name == 'push' && github.event.before || '' }}{% endraw %}

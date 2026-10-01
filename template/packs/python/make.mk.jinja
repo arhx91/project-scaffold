@@ -6,13 +6,17 @@ SCAFFOLD_AUDIT_TARGETS += scaffold-python-audit
 scaffold-python-sync:
 	uv sync --locked
 scaffold-python-lint: scaffold-python-sync ## Ruff lint + format check
+	@uv run --script scripts/scaffold/inputs.py ruff ':(glob)**/*.py' ':(glob)**/*.pyi'
 	uv run ruff check .
 	uv run ruff format --check .
 scaffold-python-typecheck: scaffold-python-sync ## ty over src and tests (includes the canary)
+	@uv run --script scripts/scaffold/inputs.py ty ':(glob)src/**/*.py' ':(glob)tests/**/*.py'
 	uv run ty check src tests
 scaffold-python-test: scaffold-python-sync ## pytest in random order
+	@uv run --script scripts/scaffold/inputs.py pytest ':(glob)tests/**/test_*.py' ':(glob)tests/**/*_test.py'
 	uv run pytest
 scaffold-python-audit: scaffold-python-sync ## Dependency audit
+	@uv run --script scripts/scaffold/inputs.py uv-audit uv.lock
 {%- if uv_audit_enabled %}
 	uv audit --preview-features audit
 {%- endif %}

@@ -1,8 +1,11 @@
 import hashlib
 import json
 import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
+import yaml
 from copier import run_copy
 from helpers import (
     BASE_ANSWERS,
@@ -174,25 +177,26 @@ def _answers_file(tmp_path):
     return f
 
 
-def test_failed_step_removes_answers_file(tmp_path, monkeypatch):
-    def boom(cmd, **kw):
-        raise subprocess.CalledProcessError(1, cmd)
-
-    monkeypatch.setattr(sc.subprocess, "run", boom)
+def test_a_failed_setup_step_rolls_new_back(tmp_path, monkeypatch, capsys):
+    """R9 (build report): a failed bootstrap command left a traceback and a half-made destination."""
+    monkeypatch.setattr(
+        sc, "bootstrap_commands", lambda answers, packs_dir, dest: [(dest, ["false"])]
+    )
     dest = tmp_path / "proj"
-    with pytest.raises(subprocess.CalledProcessError):
-        sc.main(
-            [
-                "new",
-                "--answers",
-                str(_answers_file(tmp_path)),
-                "--dest",
-                str(dest),
-                "--ref",
-                "HEAD",
-            ]
-        )
-    assert not (tmp_path / ".proj-answers.json").exists()
+    argv = [
+        "new",
+        "--answers",
+        str(_answers_file(tmp_path)),
+        "--dest",
+        str(dest),
+        "--ref",
+        "HEAD",
+        "--src",
+        str(REPO),
+    ]
+    assert sc.main(argv) == 2
+    assert not dest.exists()
+    assert "new rolled back" in capsys.readouterr().err
 
 
 def test_relative_dest_is_resolved(tmp_path, monkeypatch, capsys):
@@ -206,8 +210,10 @@ def test_relative_dest_is_resolved(tmp_path, monkeypatch, capsys):
         == 0
     )
     out = capsys.readouterr().out
-    assert f"{tmp_path.resolve()}/.proj-answers.json" in out
-    assert ".-answers.json" not in out
+    # the copier step runs in dest.parent (the resolved "."'s parent), never in "."'s own parent ""
+    assert out.splitlines()[-1].startswith(f"{tmp_path.resolve()} uvx ")
+    assert f" {tmp_path.resolve() / 'proj'}" in out.splitlines()[-1]
+    assert f"{tmp_path.resolve()}/" not in out.split("--data-file ")[1].split()[0]
 
 
 def test_relative_local_src_is_resolved(tmp_path, monkeypatch, capsys):
@@ -440,19 +446,24 @@ def _project(
     commit: str,
     src: str = "gh:arhx91/project-scaffold",
     legacy: bool = False,
+    base_branch: str | None = "main",
 ):
     proj = tmp_path / "proj"
     proj.mkdir()
     name = ".copier-answers.yml" if legacy else ".copier-answers.scaffold.yml"
-    (proj / name).write_text(
-        f"# Changes here will be overwritten by Copier\n_commit: {commit}\n_src_path: {src}\ndecisions_dir: docs/decisions\n"
-    )
+    text = f"# Changes here will be overwritten by Copier\n_commit: {commit}\n_src_path: {src}\ndecisions_dir: docs/decisions\n"
+    if base_branch is not None:
+        text += f"base_branch: {base_branch}\n"
+    (proj / name).write_text(text)
     return proj
 
 
 def _older(version: str) -> str:
     major, minor, patch = (int(x) for x in version.split("."))
     return f"v{major}.{minor}.{patch - 1}" if patch else f"v{major}.{minor - 1}.9"
+
+
+PRE_ONE_SHAPE = "v0.1.9"
 
 
 def test_update_older_project_runs_copier_at_the_plugin_version(
@@ -635,6 +646,45 @@ def test_default_decisions_dir_matches_copier_yml():
     )
 
 
+BASE_BRANCH_ACCEPTED = ["main", "develop", "release/2026", "1.0", "feat_x-y.z"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        *BASE_BRANCH_ACCEPTED,
+        "",
+        "bad name",
+        "-x",
+        "/x",
+        "x/",
+        "x..y",
+        "x//y",
+        "x.",
+        "x.lock",
+        "x;id",
+        "$(id)",
+        "main\n",  # copier's regex_search is re.search: a `$` anchor accepts a trailing newline
+        "\nmain",
+    ],
+)
+def test_base_branch_validation_matches_copier(tmp_path, value):
+    """R6 parity: scaffold.py refuses exactly what copier's validator refuses."""
+    try:
+        render(tmp_path / "p", base_branch=value)
+        copier_ok = True
+    except (
+        ValueError
+    ) as e:  # copier's non-interactive validator failure; anything else is a real error
+        assert "Validation error for question 'base_branch'" in str(e)
+        copier_ok = False
+    assert copier_ok == (
+        value in BASE_BRANCH_ACCEPTED
+    )  # absolute: parity alone stays green on a shared drift
+    assert (sc.base_branch_error(value) is None) == copier_ok
+    assert (sc.validate({**OK, "base_branch": value}, PACKS) == []) == copier_ok
+
+
 @pytest.mark.parametrize(
     ("dirs", "want"),
     [
@@ -659,7 +709,10 @@ def test_detect_subcommand_prints_json(tmp_path, capsys):
     (tmp_path / "adr").mkdir()
     (tmp_path / "adr/0001-x.md").write_text("# x\n")
     assert sc.main(["detect", "--dest", str(tmp_path)]) == 0
-    assert json.loads(capsys.readouterr().out) == {"decisions_dir": "adr"}
+    assert json.loads(capsys.readouterr().out) == {
+        "decisions_dir": "adr",
+        "base_branch": None,
+    }
 
 
 def test_conflict_pattern_is_one_rule_in_two_places():
@@ -678,6 +731,14 @@ def test_conflict_scan_finds_a_marker(tmp_path):
     ]
     (tmp_path / "a.md").write_text("fine\n")
     assert sc.conflict_scan(tmp_path) == []
+
+
+def test_conflict_scan_reports_a_path_with_a_colon_whole(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "we:ird.md").write_text(">" * 7 + " after updating\n")
+    assert sc.conflict_scan(tmp_path) == [
+        "we:ird.md:1: conflict marker left by a template update"
+    ]
 
 
 def test_conflict_scan_fails_closed_outside_a_repo(tmp_path):
@@ -761,6 +822,7 @@ ADOPT = {
     "packs": [],
     "audience": "client",
     "agent_layer": False,
+    "base_branch": "main",
 }
 
 
@@ -801,6 +863,8 @@ def copier_spy(monkeypatch):
         return real(cmd, **kw)
 
     monkeypatch.setattr(sc.subprocess, "run", spy)
+    # the copier stand-in renders nothing, so there is no scaffold.mk to run the baseline target
+    monkeypatch.setattr(sc, "write_guard_baseline", lambda dest: 0)
     return calls
 
 
@@ -937,6 +1001,7 @@ def test_precheck_refuses_an_existing_owned_path_before_any_change(
             "no block-style top-level 'updates:' line",
         ),
         ({".claude/settings.json": "[]\n"}, True, "expected an object"),
+        ({".claude/settings.json": "{not json\n"}, True, "not valid JSON"),
         ({"Makefile": "# >>> scaffold:core >>>\n"}, False, "never closed"),
     ],
     ids=[
@@ -944,6 +1009,7 @@ def test_precheck_refuses_an_existing_owned_path_before_any_change(
         "flow-repos",
         "no-updates",
         "settings-not-object",
+        "settings-invalid-json",
         "open-marker",
     ],
 )
@@ -978,9 +1044,10 @@ def test_seeds_and_managed_files_are_expected_to_exist(
     assert "block  insert         Makefile [scaffold:core]" in out
     assert "block  create file    .pre-commit-config.yaml [scaffold:core]" in out
     assert _git_out(repo, "branch", "--show-current") == "scaffold-adopt-20260930-1200"
-    data_file = repo.parent / ".team-answers.json"
-    assert copier_spy == [sc.copier_argv(data_file, repo, "HEAD", str(REPO))]
-    assert not data_file.exists()
+    [cmd] = copier_spy
+    data_file = Path(cmd[cmd.index("--data-file") + 1])
+    assert cmd == sc.copier_argv(data_file, repo, "HEAD", str(REPO))
+    assert repo.parent not in data_file.parents and not data_file.exists()
 
 
 @pytest.mark.parametrize("copier_rc", [1, 2])
@@ -1077,6 +1144,7 @@ def test_new_goes_through_adopt_with_new(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sc.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)
     )
+    monkeypatch.setattr(sc, "adopt_refusal", lambda dest, answers, new=False: None)
     af = tmp_path / "answers.json"
     af.write_text(json.dumps(OK))
     assert (
@@ -1202,14 +1270,14 @@ def test_update_passes_a_detected_decisions_dir_only_when_the_answers_lack_it(
 ):
     proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
     (proj / ".copier-answers.scaffold.yml").write_text(
-        f"_commit: {_older(PLUGIN_V)}\n_src_path: {tmp_path / 'clone'}\n"
+        f"_commit: {_older(PLUGIN_V)}\n_src_path: {tmp_path / 'clone'}\nbase_branch: main\n"
     )
     (proj / "adr").mkdir()
     (proj / "adr/0001-x.md").write_text("# x\n")
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
     assert "--data decisions_dir=adr" in capsys.readouterr().out
     (proj / ".copier-answers.scaffold.yml").write_text(
-        f"_commit: {_older(PLUGIN_V)}\n_src_path: {tmp_path / 'clone'}\ndecisions_dir: adr\n"
+        f"_commit: {_older(PLUGIN_V)}\n_src_path: {tmp_path / 'clone'}\ndecisions_dir: adr\nbase_branch: main\n"
     )
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
     assert (
@@ -1263,7 +1331,7 @@ def test_a_tree_dirtied_during_the_render_is_refused_before_the_branch(
     tmp_path, monkeypatch, capsys
 ):
     """m1: the late check, just before `switch -c`, keeps the rollback's reset --hard window small."""
-    proj = _committed(_project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone")))
+    proj = _committed(_project(tmp_path, PRE_ONE_SHAPE, src=str(tmp_path / "clone")))
 
     def render_while_the_user_edits(data_file, out, ref, src):
         (proj / "wip.txt").write_text("x\n")
@@ -1326,6 +1394,9 @@ def test_legacy_update_records_pristine_and_commits_the_rename_on_the_branch(
         quiet=True,
     )
     _committed(proj)
+    _origin_head(
+        proj, "main"
+    )  # a v0.1.3 answers file has no base_branch: a clone's origin/HEAD supplies it
     assert sc.update(proj, None, False) == 0
     assert _git_out(proj, "branch", "--show-current") == "scaffold-update-20260930-1200"
     assert _git_out(proj, "log", "-1", "--format=%s") == sc.RENAME_COMMIT_MSG
@@ -1389,6 +1460,9 @@ def test_legacy_update_rolls_back_when_a_hook_refuses_the_rename(
         quiet=True,
     )
     _committed(proj)
+    _origin_head(
+        proj, "main"
+    )  # a v0.1.3 answers file has no base_branch: a clone's origin/HEAD supplies it
     _git_out(
         proj, "config", "core.hooksPath", ".git/hooks"
     )  # a developer's global hooksPath must not bypass the fixture hook
@@ -1451,6 +1525,12 @@ def test_pristine_and_legacy_paths_are_one_rule_with_migrate_py():
     )
     assert sb.MIGRATING == mig.MIGRATING
     assert "Makefile" in sc.restore_paths()  # presence sibling
+    assert sc.LEGACY_TARGETS_PREVIOUS == mig.LEGACY_TARGETS_PREVIOUS
+    assert (sc.BASELINE, sc.ADOPTION_RECORD, sc.MIGRATION_RECORD) == (
+        mig.BASELINE,
+        mig.ADOPTION_RECORD,
+        mig.MIGRATION_RECORD,
+    )
 
 
 def test_update_removes_stale_migration_state_and_prints_legacy_targets(
@@ -1459,7 +1539,7 @@ def test_update_removes_stale_migration_state_and_prints_legacy_targets(
     """Carried from the Task 12 review: an aborted earlier run must not feed after() stale hashes or a stale
     clean-up list, and the clean-up list this run's after() writes is shown to the user."""
     monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
-    proj = _committed(_project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone")))
+    proj = _committed(_project(tmp_path, PRE_ONE_SHAPE, src=str(tmp_path / "clone")))
     state = sc.git_dir(proj) / "scaffold"
     state.mkdir()
     (state / "pristine.json").write_text('{"Makefile": "stale"}\n')
@@ -1616,7 +1696,7 @@ def test_pristine_renders_from_the_default_src_when_the_answers_lack_it(
     _fake_ls_remote(monkeypatch, 0)
     proj = _v013(tmp_path, monkeypatch, legacy=False)
     af = proj / ".copier-answers.scaffold.yml"
-    af.write_text("_commit: v0.1.3\ndecisions_dir: docs/decisions\n")
+    af.write_text("_commit: v0.1.3\ndecisions_dir: docs/decisions\nbase_branch: main\n")
     _git("commit", "-qam", "no src", cwd=proj)
     assert sc.update(proj, None, False) == 0
     assert stub_render == [("v0.1.3", sc.DEFAULT_SRC)]
@@ -1669,3 +1749,871 @@ def test_a_fixer_hooks_rewrites_are_rolled_back(
     assert _git_out(proj, "status", "--porcelain") == ""
     assert _git_out(proj, "branch", "--show-current") == "main"
     assert copier_spy == []
+
+
+# --- v0.2.1: base_branch (spec §2.2 practice 5, C5, plan R5) ------------------------------------
+
+ADOPT_NO_BASE = {k: v for k, v in ADOPT.items() if k != "base_branch"}
+
+
+def _cloned(tmp_path, default="develop"):
+    """A team repo cloned from an origin whose default branch is `default`: origin/HEAD is set."""
+    origin = tmp_path / "origin"
+    _git("init", "-q", "-b", default, str(origin), cwd=tmp_path)
+    (origin / "README.md").write_text("# team\n")
+    _git("add", "-A", cwd=origin)
+    _git("commit", "-qm", "team", cwd=origin)
+    clone = tmp_path / "team"
+    _git("clone", "-q", str(origin), str(clone), cwd=tmp_path)
+    return clone
+
+
+def _origin_head(proj, branch):
+    _git("update-ref", f"refs/remotes/origin/{branch}", "HEAD", cwd=proj)
+    _git(
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        f"refs/remotes/origin/{branch}",
+        cwd=proj,
+    )
+
+
+@pytest.fixture
+def copier_data(monkeypatch):
+    """The JSON data file adopt hands to copier, read at the moment copier would run."""
+    real, seen = subprocess.run, []
+
+    def spy(cmd, **kw):
+        if any("copier@" in str(c) for c in cmd):
+            seen.append(json.loads(Path(cmd[cmd.index("--data-file") + 1]).read_text()))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", spy)
+    # the copier stand-in renders nothing, so there is no scaffold.mk to run the baseline target
+    monkeypatch.setattr(sc, "write_guard_baseline", lambda dest: 0)
+    return seen
+
+
+def test_detect_base_branch_reads_origin_head(tmp_path):
+    assert sc.detect_base_branch(_cloned(tmp_path)) == "develop"
+    alone = tmp_path / "alone"
+    _git("init", "-q", "-b", "main", str(alone), cwd=tmp_path)
+    assert sc.detect_base_branch(alone) is None  # sibling: no remote, nothing detected
+
+
+def test_adopt_takes_the_detected_base_branch(
+    tmp_path, offline_preview, copier_data, capsys
+):
+    clone = _cloned(tmp_path)
+    assert sc.adopt(ADOPT_NO_BASE, clone, "HEAD", str(REPO)) == 0
+    assert copier_data[0]["base_branch"] == "develop"
+    assert "base_branch: develop (detected from origin/HEAD)" in capsys.readouterr().out
+
+
+def test_adopt_without_origin_head_needs_the_answer(
+    tmp_path, offline_preview, copier_spy, capsys
+):
+    repo = _team_repo(tmp_path)
+    assert sc.adopt(ADOPT_NO_BASE, repo, "HEAD", str(REPO)) == 2
+    assert 'add "base_branch" to the answers' in capsys.readouterr().err
+    assert copier_spy == [] and _git_out(repo, "branch", "--show-current") == "main"
+    assert (
+        sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    )  # sibling: the answer alone is enough
+
+
+def test_new_takes_the_unborn_branch_of_its_own_git_init(
+    tmp_path, offline_preview, copier_data
+):
+    repo = tmp_path / "fresh"
+    _git("init", "-q", "-b", "trunk", str(repo), cwd=tmp_path)
+    # agent layer off: a personal answer set would need the overlay's source skill, which the spy never writes
+    assert sc.adopt(ADOPT_NO_BASE, repo, "HEAD", str(REPO), new=True) == 0
+    assert copier_data[0]["base_branch"] == "trunk"
+
+
+def test_update_passes_a_detected_base_branch_only_when_the_answers_lack_it(
+    tmp_path, capsys
+):
+    proj = _committed(
+        _project(
+            tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"), base_branch=None
+        )
+    )
+    _origin_head(proj, "develop")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    assert "--data base_branch=develop" in capsys.readouterr().out
+    af = proj / ".copier-answers.scaffold.yml"
+    af.write_text(af.read_text() + "base_branch: main\n")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    assert (
+        "base_branch=" not in capsys.readouterr().out
+    )  # sibling: a recorded answer is kept
+
+
+def test_update_without_a_base_branch_names_the_flag(tmp_path, capsys):
+    proj = _committed(
+        _project(
+            tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"), base_branch=None
+        )
+    )
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
+    assert "--base-branch" in capsys.readouterr().err
+    assert (
+        sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "main"])
+        == 0
+    )  # sibling
+
+
+def test_update_base_branch_flag_overrides_the_recorded_answer(tmp_path, capsys):
+    """Review Focus 4: the team renamed its default branch after adoption."""
+    proj = _project(
+        tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone")
+    )  # records base_branch: main
+    assert (
+        sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "trunk"])
+        == 0
+    )
+    assert "--data base_branch=trunk" in capsys.readouterr().out
+    assert (
+        sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "main"])
+        == 0
+    )
+    assert (
+        "base_branch=" not in capsys.readouterr().out
+    )  # sibling: an equal answer passes nothing
+    assert (
+        sc.main(
+            ["update", "--dest", str(proj), "--dry-run", "--base-branch", "bad name"]
+        )
+        == 2
+    )
+
+
+def test_update_records_the_base_branch_the_answers_file_lacked(tmp_path, monkeypatch):
+    """C5: a real copier update writes the passed answer; it never falls back to copier.yml's `default: main`."""
+    from e2e.support import (
+        commit_working_tree,
+        sh,
+    )  # a throwaway clone: the working tree's template, committed
+
+    monkeypatch.setattr(sc, "timestamp", lambda: "20261001-1200")
+    clone = tmp_path / "project-scaffold"
+    sh(["git", "clone", "-q", str(REPO), str(clone)], tmp_path)
+    commit_working_tree(clone)
+    proj = tmp_path / "proj"
+    run_copy(
+        str(clone),
+        str(proj),
+        data=ADOPT_NO_BASE,
+        vcs_ref="HEAD",
+        defaults=True,
+        unsafe=True,
+        quiet=True,
+    )
+    af = proj / ".copier-answers.scaffold.yml"
+    assert (
+        "base_branch: main\n" in af.read_text()
+    )  # presence sibling: the line removed below exists
+    af.write_text(af.read_text().replace("base_branch: main\n", ""))
+    _committed(proj)
+    _origin_head(proj, "develop")
+    assert sc.update(proj, "HEAD", False) == 0
+    assert yaml.safe_load(af.read_text())["base_branch"] == "develop"
+    assert (
+        'branches: ["develop"]'
+        in (proj / ".github/workflows/scaffold-ci.yml").read_text()
+    )
+
+
+@pytest.mark.parametrize("recorded", ["1.10", "true", "bad name"])
+def test_update_refuses_a_recorded_base_branch_that_is_not_a_branch_name(
+    tmp_path, capsys, recorded
+):
+    """An unquoted 1.10 in hand-edited YAML loads as the float 1.1: never pass on a changed name."""
+    proj = _project(
+        tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"), base_branch=recorded
+    )
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
+    assert "--base-branch" in capsys.readouterr().err
+    # sibling: the flag repairs it, and the answer it passes keeps the name exactly
+    assert (
+        sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "1.10"])
+        == 0
+    )
+    assert "--data base_branch=1.10" in capsys.readouterr().out
+
+
+# --- v0.2.1: framework files — guard baseline and adoption record (spec §2.2 practices 2 and 6, R7-R9, R17) ---
+
+
+@pytest.mark.parametrize(
+    ("names", "want"),
+    [
+        ([], "0001"),
+        (
+            ["_template.md", "notes.md", "12-two-digits.md"],
+            "0001",
+        ),  # R8: 3+ digits, then "-"
+        (["0001-a.md", "0012-b.md"], "0013"),
+        (["001-a.md"], "0002"),
+        (["12345-x.md"], "12346"),
+    ],
+)
+def test_next_record_number(tmp_path, names, want):
+    for n in names:
+        (tmp_path / n).write_text("# x\n")
+    assert sc.next_record_number(tmp_path) == want
+
+
+def test_adopt_writes_the_baseline_and_the_adoption_record(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    monkeypatch.setattr(sc, "write_guard_baseline", lambda dest: 3)
+    monkeypatch.setattr(sc, "today", lambda: "2026-10-01")
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", "docs/adr/0007-x.md": "# x\n"}
+    )
+    assert (
+        sc.adopt({**ADOPT, "decisions_dir": "docs/adr"}, repo, "HEAD", str(REPO)) == 0
+    )
+    out = capsys.readouterr().out
+    assert "framework create  .scaffold/guard.baseline" in out
+    assert "framework create  docs/adr/0008-adopt-project-scaffold.md" in out
+    record = (repo / "docs/adr/0008-adopt-project-scaffold.md").read_text()
+    assert record.startswith(
+        "# 0008 — Adopt project-scaffold (2026-10-01, scaffold.py)"
+    )
+    for fact in (
+        "**Status:** proposed",
+        "Packs: none (core only).",
+        "Base branch: `main`",
+        "3 baselined suppression(s)",
+        "required status check on `main`",
+        "project-scaffold was adopted into this existing repository.",
+    ):
+        assert fact in record, fact
+
+
+def test_adopt_new_records_a_new_project(
+    tmp_path, offline_preview, copier_data, monkeypatch
+):
+    # OK is personal: the overlay needs the rendered isolated-review skill, which the copier stand-in never writes
+    monkeypatch.setattr(sc, "write_overlay", lambda dest, model: [])
+    repo = tmp_path / "fresh"
+    _git("init", "-q", "-b", "main", str(repo), cwd=tmp_path)
+    assert sc.adopt(OK, repo, "HEAD", str(REPO), new=True) == 0
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "This project was started from project-scaffold." in record
+    assert "Packs: python." in record
+
+
+def test_the_previewed_record_number_counts_the_records_copier_renders(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """R8 (pre-flight finding): a client+logfire `new` renders 0001-logfire-sub-processor.md, so the plan and the
+    write both say 0002. The copier stand-in renders the same tree the preview did."""
+    real = subprocess.run
+
+    def copier_renders(cmd, **kw):
+        if any("copier@" in str(c) for c in cmd):
+            data = json.loads(Path(cmd[cmd.index("--data-file") + 1]).read_text())
+            render(Path(cmd[-1]), **data)
+            return subprocess.CompletedProcess(cmd, 0)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", copier_renders)
+    monkeypatch.setattr(sc, "write_guard_baseline", lambda dest: 0)
+    repo = tmp_path / "fresh"
+    _git("init", "-q", "-b", "main", str(repo), cwd=tmp_path)
+    answers = {**OK, "audience": "client", "observability": "logfire"}
+    assert sc.adopt(answers, repo, "HEAD", str(REPO), new=True) == 0
+    out = capsys.readouterr().out
+    assert (
+        repo / "docs/decisions/0001-logfire-sub-processor.md"
+    ).is_file()  # presence: copier rendered one
+    assert "framework create  docs/decisions/0002-adopt-project-scaffold.md" in out
+    assert "framework wrote   docs/decisions/0002-adopt-project-scaffold.md" in out
+    assert (repo / "docs/decisions/0002-adopt-project-scaffold.md").is_file()
+
+
+def test_adopt_refuses_an_existing_baseline(tmp_path):
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", ".scaffold/guard.baseline": "# left over\n"}
+    )
+    assert "already exists" in sc.adopt_refusal(repo, ADOPT)
+
+
+@pytest.mark.parametrize("how", ["team-gitignore", "global-excludes"])
+def test_adopt_refuses_a_baseline_git_would_ignore(tmp_path, how):
+    """Review Focus 5: an ignored baseline is never committed, and every pull request then fails the ratchet."""
+    files = {
+        "README.md": "# team\n",
+        **({".gitignore": ".*/\n"} if how == "team-gitignore" else {}),
+    }
+    repo = _team_repo(tmp_path, files)
+    if how == "global-excludes":
+        (tmp_path / "global-ignore").write_text(".scaffold/\n")
+        _git("config", "core.excludesFile", str(tmp_path / "global-ignore"), cwd=repo)
+    for new in (False, True):
+        reason = sc.adopt_refusal(repo, ADOPT, new=new)
+        assert (
+            reason is not None and "git would ignore .scaffold/guard.baseline" in reason
+        ), new
+    other = tmp_path / "other"
+    other.mkdir()
+    assert (
+        sc.adopt_refusal(_team_repo(other), ADOPT) is None
+    )  # sibling: a plain repo passes
+
+
+def test_a_failed_baseline_after_copier_exits_3(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    def fails(dest):
+        raise subprocess.CalledProcessError(
+            2, ["make", "scaffold-guard-baseline"], stderr="make: *** No rule\n"
+        )
+
+    monkeypatch.setattr(sc, "write_guard_baseline", fails)
+    repo = _team_repo(tmp_path)
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == sc.COPIER_FAILED
+    err = capsys.readouterr().err
+    assert (
+        "writing the framework files failed after copier ran" in err
+        and "No rule" in err
+    )
+    assert "git branch -D scaffold-adopt-20260930-1200" in err
+
+
+def test_the_baseline_path_is_one_rule_with_the_guard():
+    guard = load_module(
+        REPO / "template/project/scripts/scaffold/guard.py", "guard_baseline_parity"
+    )
+    assert sc.BASELINE == guard.BASELINE.as_posix() == ".scaffold/guard.baseline"
+
+
+def test_adopt_new_refuses_a_tracked_baseline_git_would_ignore(tmp_path):
+    """R17: `--no-index`, so a tracked-but-ignored path still counts. The baseline is tracked and then removed from
+    the tree (only `new` skips the clean-tree check), so the exists check cannot be what refuses."""
+    repo = _team_repo(tmp_path, {"README.md": "# team\n", ".gitignore": ".scaffold/\n"})
+    (repo / ".scaffold").mkdir()
+    (repo / ".scaffold/guard.baseline").write_text("# x\n")
+    _git(
+        "add", "-f", ".scaffold/guard.baseline", cwd=repo
+    )  # a throwaway repo: force-tracking an ignored path
+    _git("commit", "-qm", "tracked", cwd=repo)
+    (repo / ".scaffold/guard.baseline").unlink()
+    reason = sc.adopt_refusal(repo, ADOPT, new=True)
+    assert reason is not None and "git would ignore .scaffold/guard.baseline" in reason
+
+
+# --- v0.2.1 Task 15: new rolls back, a temporary data file, OSError, the legacy signal (R9, R17, M2, M7, M8) ---
+
+
+def test_a_copier_failure_in_new_empties_an_existing_destination(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    dest = tmp_path / "proj"
+    dest.mkdir()
+    real = subprocess.run
+
+    def copier_fails(cmd, **kw):
+        if any("copier@" in str(c) for c in cmd):
+            raise subprocess.CalledProcessError(1, cmd)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", copier_fails)
+    monkeypatch.setattr(sc, "bootstrap_commands", lambda answers, packs_dir, dest: [])
+    argv = [
+        "new",
+        "--answers",
+        str(_answers_file(tmp_path)),
+        "--dest",
+        str(dest),
+        "--ref",
+        "HEAD",
+        "--src",
+        str(REPO),
+    ]
+    assert sc.main(argv) == 2
+    assert (
+        dest.is_dir() and list(dest.iterdir()) == []
+    )  # it existed empty, so it stays, empty
+
+
+def test_adopt_works_under_a_read_only_parent(tmp_path, offline_preview, copier_spy):
+    """M7: the data file went into dest.parent, and a read-only parent gave a traceback."""
+    repo = _team_repo(tmp_path)
+    tmp_path.chmod(0o555)
+    try:
+        assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    finally:
+        tmp_path.chmod(0o755)
+
+
+def test_a_missing_uvx_in_the_pristine_render_changes_nothing(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    """M8: FileNotFoundError is an OSError, not a CalledProcessError."""
+
+    def no_uvx(data_file, out, ref, src):
+        raise FileNotFoundError(2, "No such file or directory", "uvx")
+
+    monkeypatch.setattr(sc, "render_preview", no_uvx)
+    proj = _v013(tmp_path, monkeypatch, legacy=True)
+    assert sc.update(proj, None, False) == 2
+    assert "nothing was changed" in capsys.readouterr().err
+    assert copier_spy == [] and _git_out(proj, "branch", "--show-current") == "main"
+
+
+def test_a_missing_uvx_for_the_update_exits_3(
+    tmp_path, monkeypatch, stub_render, capsys
+):
+    real = subprocess.run
+
+    def no_uvx(cmd, **kw):
+        if cmd[0] == "uvx":
+            raise FileNotFoundError(2, "No such file or directory", "uvx")
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", no_uvx)
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    proj = _committed(_project(tmp_path, "v0.1.9", src=str(tmp_path / "clone")))
+    assert sc.update(proj, None, False) == sc.COPIER_FAILED
+    err = capsys.readouterr().err
+    assert (
+        "could not run uvx" in err
+        and "git branch -D scaffold-update-20260930-1200" in err
+    )
+
+
+def test_a_v01x_project_from_a_fork_is_still_legacy(tmp_path):
+    """M2: a mirror or fork under another name; the v0.1.x layout is the second signal."""
+    proj = tmp_path / "proj"
+    for rel in ("docs/scaffold.md", "scripts/guard.py"):
+        (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+        (proj / rel).write_text("x\n")
+    (proj / ".copier-answers.yml").write_text(
+        "_commit: v0.1.3\n_src_path: gh:someone/our-fork\n"
+    )
+    assert sc.is_legacy_project(proj)
+    (proj / "scripts/guard.py").unlink()
+    assert not sc.is_legacy_project(proj)  # sibling: one file alone is not the layout
+
+
+def test_a_v01x_project_rendered_from_a_local_clone_under_another_name_is_legacy(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    """Carry 4 (live repro): the serial gate ran from a clone in a folder named `gate`, so `_src_path` ended in
+    `gate` and the update said "not a scaffolded project". A real v0.1.3 render is recognized by its layout."""
+    monkeypatch.setattr(sc, "PLUGIN_VERSION", "0.2.0")
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    monkeypatch.setattr(
+        sc, "write_pristine", lambda dest, recorded, src: dest
+    )  # no second render
+    proj = tmp_path / "proj"
+    run_copy(
+        str(REPO),
+        str(proj),
+        data=BASE_ANSWERS,
+        vcs_ref="v0.1.3",
+        defaults=True,
+        unsafe=True,
+        skip_tasks=True,
+        quiet=True,
+    )
+    answers = proj / ".copier-answers.yml"
+    answers.write_text(
+        answers.read_text().replace(
+            f"_src_path: {REPO}", f"_src_path: {tmp_path / 'gate'}"
+        )
+    )
+    assert f"_src_path: {tmp_path / 'gate'}" in answers.read_text()  # the edit landed
+    _committed(proj)
+    _origin_head(proj, "main")
+    assert sc.update(proj, None, False) == 0
+    assert _git_out(proj, "log", "-1", "--format=%s") == sc.RENAME_COMMIT_MSG
+
+
+def test_new_refuses_a_baseline_git_would_ignore_and_rolls_back(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    """R17 for `new`: a global excludes file that ignores .scaffold/ is refused after git init, and rolled back."""
+    monkeypatch.setattr(sc, "bootstrap_commands", lambda answers, packs_dir, dest: [])
+    # the copier stand-in renders no review skill: without the refusal, `new` must reach exit 0, not a SystemExit
+    monkeypatch.setattr(sc, "write_overlay", lambda dest, model: [])
+    (tmp_path / "global-ignore").write_text(".scaffold/\n")
+    (tmp_path / "gitconfig").write_text(
+        f"[core]\n\texcludesFile = {tmp_path / 'global-ignore'}\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    dest = tmp_path / "proj"
+    argv = [
+        "new",
+        "--answers",
+        str(_answers_file(tmp_path)),
+        "--dest",
+        str(dest),
+        "--ref",
+        "HEAD",
+        "--src",
+        str(REPO),
+    ]
+    assert sc.main(argv) == 2
+    assert "git would ignore .scaffold/guard.baseline" in capsys.readouterr().err
+    assert not dest.exists() and copier_spy == []
+
+
+def test_adopt_new_keeps_the_top_folder_refusal(tmp_path):
+    """Ledger 133: under --new, only the clean-tree, pyproject and branch steps are skipped."""
+    repo = _team_repo(tmp_path, commit=False)
+    (repo / "sub").mkdir()
+    assert "not the top folder" in sc.adopt_refusal(repo / "sub", ADOPT, new=True)
+
+
+@pytest.mark.parametrize("value", [True, 1.1, 10, None, ["main"]])
+def test_a_base_branch_that_is_not_a_string_is_refused(value):
+    """Task 7 minor: str(True) is "True" and str(1.10) is "1.1"; copier would store the wrong branch name."""
+    errors = sc.validate({**ADOPT, "base_branch": value})
+    assert any("base_branch" in e for e in errors)
+
+
+def test_a_string_base_branch_still_validates():  # sibling of the type refusal
+    assert sc.validate({**ADOPT, "base_branch": "1.10"}) == []
+
+
+def test_new_names_an_unusable_init_default_branch(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    """Task 7 minor: git accepts `feat+x` as init.defaultBranch, the template does not; say so, not "check
+    network access"."""
+    monkeypatch.setattr(sc, "bootstrap_commands", lambda answers, packs_dir, dest: [])
+    (tmp_path / "gitconfig").write_text("[init]\n\tdefaultBranch = feat+x\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    dest = tmp_path / "proj"
+    argv = [
+        "new",
+        "--answers",
+        str(_answers_file(tmp_path)),
+        "--dest",
+        str(dest),
+        "--ref",
+        "HEAD",
+        "--src",
+        str(REPO),
+    ]
+    assert sc.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "'feat+x'" in err and "init.defaultBranch" in err
+    assert "check network access" not in err
+    assert not dest.exists() and copier_spy == []
+
+
+def test_adopt_with_the_agent_layer_off_ignores_a_malformed_team_settings_json(
+    tmp_path, offline_preview, copier_spy
+):
+    """R19 end to end (Task 13 carry): the team's settings.json is not ours, so its content cannot refuse."""
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", ".claude/settings.json": "{ not json"}
+    )
+    assert ADOPT["agent_layer"] is False
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    assert len(copier_spy) == 1
+    assert (repo / ".claude/settings.json").read_text() == "{ not json"
+
+
+def test_the_precheck_reads_managed_files_as_strictly_as_the_sync(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    """Task 13 carry: the copier task's sync reads a managed file as strict UTF-8 (sync_blocks._read). Under a
+    non-UTF-8 locale, read_text() decodes anything, so a pre-check on read_text() would pass a file the sync then
+    fails on, after the branch exists. Simulated: read_text() of the team's Makefile decodes as Latin-1."""
+    repo = _team_repo(tmp_path)
+    (repo / "Makefile").write_bytes(b"build:\n\t@echo caf\xe9\n")
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-qm", "latin-1 makefile", cwd=repo)
+    real_read_text = Path.read_text
+
+    def latin1_locale(self, encoding=None, errors=None):
+        if encoding is None and self == repo / "Makefile":
+            return self.read_bytes().decode("latin-1")
+        return real_read_text(self, encoding, errors)
+
+    monkeypatch.setattr(Path, "read_text", latin1_locale)
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 2
+    assert "Makefile is not UTF-8 text" in capsys.readouterr().err
+    assert copier_spy == [] and _git_out(repo, "branch", "--show-current") == "main"
+
+
+def test_a_system_exit_after_copier_rolls_new_back(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    """R9 (fix round 1): write_overlay exits with SystemExit after copier ran; `new` still rolls back."""
+    monkeypatch.setattr(sc, "bootstrap_commands", lambda answers, packs_dir, dest: [])
+
+    def overlay_exits(dest, model):
+        raise SystemExit("cannot write personal overlay: stand-in")
+
+    monkeypatch.setattr(sc, "write_overlay", overlay_exits)
+    dest = tmp_path / "proj"
+    argv = [
+        "new",
+        "--answers",
+        str(_answers_file(tmp_path)),
+        "--dest",
+        str(dest),
+        "--ref",
+        "HEAD",
+        "--src",
+        str(REPO),
+    ]
+    assert sc.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "cannot write personal overlay: stand-in" in err and "new rolled back" in err
+    assert (
+        len(copier_spy) == 1 and not dest.exists()
+    )  # it got past copier, then was undone
+
+
+def test_adopt_plan_reads_managed_files_without_an_older_refs_read(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    """Fix round 1: `adopt --ref v0.2.0` loads a sync_blocks.py with no _read; the plan reads the same way."""
+    real_load = sc._load
+
+    def without_read(path, name):
+        mod = real_load(path, name)
+        del mod._read
+        return mod
+
+    monkeypatch.setattr(sc, "_load", without_read)
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", "Makefile": "build:\r\n\t@true\r\n"}
+    )
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    assert "block  insert         Makefile [scaffold:core]" in capsys.readouterr().out
+    assert len(copier_spy) == 1
+
+
+def test_the_fallback_reader_is_as_strict_as_sync_blocks(tmp_path):
+    """The fallback spells sync_blocks._read's rule: same text for CRLF, same refusal for non-UTF-8."""
+    sb = load_module(
+        REPO / "template/project/scripts/scaffold/sync_blocks.py", "sb_fr1"
+    )
+
+    class NoRead:
+        pass
+
+    for raw in (b"a\r\nb\r\r\nc\rd\n", b"plain\n"):
+        f = tmp_path / "f"
+        f.write_bytes(raw)
+        assert sc._read_managed(NoRead(), f) == sb._read(f)[0]
+    assert sc._read_managed(NoRead(), tmp_path / "missing") is None
+    (tmp_path / "f").write_bytes(b"caf\xe9\n")
+    with pytest.raises(UnicodeDecodeError):
+        sc._read_managed(NoRead(), tmp_path / "f")
+
+
+def _new_argv(tmp_path, dest) -> list[str]:
+    return [
+        "new",
+        "--answers",
+        str(_answers_file(tmp_path)),
+        "--dest",
+        str(dest),
+        "--ref",
+        "HEAD",
+        "--src",
+        str(REPO),
+    ]
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, RuntimeError])
+def test_any_exception_after_copier_rolls_new_back_and_propagates(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys, exc
+):
+    """R9 (fix round 2): an interrupt or an unexpected error after git init still removes what `new` made."""
+    monkeypatch.setattr(sc, "bootstrap_commands", lambda answers, packs_dir, dest: [])
+
+    def overlay_raises(dest, model):
+        raise exc("stand-in")
+
+    monkeypatch.setattr(sc, "write_overlay", overlay_raises)
+    dest = tmp_path / "proj"
+    with pytest.raises(exc):
+        sc.main(_new_argv(tmp_path, dest))
+    assert (
+        len(copier_spy) == 1 and not dest.exists()
+    )  # it got past copier, then was undone
+    assert "new rolled back" in capsys.readouterr().err
+
+
+def test_an_incomplete_rollback_names_what_is_left(tmp_path, monkeypatch, capsys):
+    """R9 (fix round 2): a removal that fails must not be reported as a clean rollback."""
+    step = "mkdir locked && touch locked/kept && chmod 555 locked && false"
+    monkeypatch.setattr(
+        sc,
+        "bootstrap_commands",
+        lambda answers, packs_dir, dest: [(dest, ["sh", "-c", step])],
+    )
+    dest = tmp_path / "proj"
+    try:
+        assert sc.main(_new_argv(tmp_path, dest)) == 2
+        err = capsys.readouterr().err
+        assert "new rollback incomplete" in err and str(dest / "locked/kept") in err
+        assert "is as it was before this run" not in err
+        assert (dest / "locked/kept").exists()  # the message tells the truth
+    finally:
+        (dest / "locked").chmod(0o755)
+
+
+def test_the_record_number_is_one_rule_with_migrate_py(tmp_path):
+    mig = load_module(REPO / "scripts/migrate.py", "migrate_number_parity")
+    for names in ([], ["0001-a.md", "0012-b.md"], ["001-a.md"], ["_template.md"]):
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
+        folder.mkdir()
+        for n in names:
+            (folder / n).write_text("# x\n")
+        assert sc.next_record_number(folder) == mig.next_record_number(folder), names
+
+
+def test_update_keeps_the_last_migration_list_as_previous(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    """R10: a v0.2.0 project keeps its leftovers list for the v0.2.1 migration record; it is not reprinted."""
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    proj = _committed(_project(tmp_path, "v0.2.0", src=str(tmp_path / "clone")))
+    state = sc.git_dir(proj) / "scaffold"
+    state.mkdir()
+    (state / "legacy-targets").write_text("Makefile:3: v0.1.x target 'guard'\n")
+    assert sc.update(proj, None, False) == 0
+    assert (
+        state / "legacy-targets.previous"
+    ).read_text() == "Makefile:3: v0.1.x target 'guard'\n"
+    assert not (state / "legacy-targets").exists()
+    assert "v0.1.x target 'guard'" not in capsys.readouterr().out
+
+
+def test_the_record_rules_are_one_rule_with_migrate_py(tmp_path, monkeypatch):
+    """Fix round 1: the copies migrate.py keeps of scaffold.py's record rules (plan-mandated) stay equal."""
+    mig = load_module(REPO / "scripts/migrate.py", "migrate_record_parity")
+    assert sc.RECORD_NUMBER.pattern == mig.RECORD_NUMBER.pattern
+    baseline = tmp_path / "guard.baseline"
+    baseline.write_text(
+        "# guard baseline\na.py\tsuppression\tnoqa\t2\n\nb.py\tsuppression\ttype: ignore\t3\n"
+    )
+    assert sc.baseline_entries(baseline) == mig._baseline_entries(baseline) == 5
+    missing = tmp_path / "missing"
+    assert sc.baseline_entries(missing) == mig._baseline_entries(missing) == 0
+    record = mig.migration_record(
+        "0001", "v0.2.1", "trunk", 0, True, [], "2026-10-01"
+    ).splitlines()
+    decisions = sc.open_decisions({"base_branch": "trunk"})
+    assert decisions  # presence sibling
+    for d in decisions:
+        assert f"- {d}" in record, d
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 31, 23, 30, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(sc, "datetime", Frozen)
+    monkeypatch.setattr(mig, "datetime", Frozen)
+    assert sc.today() == mig.today()
+    assert sc.today() == Frozen.now().astimezone().date().isoformat()
+
+
+def test_update_base_branch_at_the_plugin_version_is_not_nothing_to_do(
+    tmp_path, capsys, monkeypatch
+):
+    """Review Focus 4 at the same version: the rename runs at the project's own `_commit`, not an early exit."""
+    proj = _project(
+        tmp_path, f"v{PLUGIN_V}", src=str(tmp_path / "clone"), base_branch="master"
+    )
+    assert (
+        sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "main"])
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert (
+        f"--data base_branch=main --vcs-ref v{PLUGIN_V}" in out
+        and "nothing to update" not in out
+    )
+    assert (
+        sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "master"])
+        == 0
+    )
+    out = (
+        capsys.readouterr().out
+    )  # sibling: an equal answer keeps the early exit and says so
+    assert (
+        "nothing to update. The base branch is already master." in out
+        and "copier@" not in out
+    )
+    assert (
+        sc.main(
+            ["update", "--dest", str(proj), "--dry-run", "--base-branch", "bad name"]
+        )
+        == 2
+    )
+    # M3: the rename path probes the tag too; an unreachable remote source exits 2 before copier (README exit 2)
+    (tmp_path / "remote").mkdir()
+    remote = _project(tmp_path / "remote", f"v{PLUGIN_V}", base_branch="master")
+    calls = _fake_ls_remote(monkeypatch, 2)
+    assert (
+        sc.main(["update", "--dest", str(remote), "--dry-run", "--base-branch", "main"])
+        == 2
+    )
+    out = capsys.readouterr().out
+    assert calls and "copier@" not in out
+
+
+def test_update_at_the_plugin_version_records_a_renamed_base_branch(
+    tmp_path, monkeypatch
+):
+    """Review Focus 4, real copier: master -> main right after an update to this version changes the answer and
+    exactly the files that render it."""
+    from e2e.support import commit_working_tree, sh
+
+    monkeypatch.setattr(sc, "timestamp", lambda: "20261001-1200")
+    clone = tmp_path / "project-scaffold"
+    sh(["git", "clone", "-q", str(REPO), str(clone)], tmp_path)
+    commit_working_tree(clone)
+    sh(
+        ["git", "tag", "-f", f"v{PLUGIN_V}"], clone
+    )  # throwaway clone: the project is at the plugin version
+    proj = tmp_path / "proj"
+    data = {**ADOPT_NO_BASE, "base_branch": "master"}
+    run_copy(
+        str(clone),
+        str(proj),
+        data=data,
+        vcs_ref=f"v{PLUGIN_V}",
+        defaults=True,
+        unsafe=True,
+        quiet=True,
+    )
+    af = proj / ".copier-answers.scaffold.yml"
+    assert yaml.safe_load(af.read_text())["_commit"] == f"v{PLUGIN_V}"
+    _committed(proj)
+    depends = [
+        "scripts/scaffold/review-diff.sh",
+        ".github/workflows/scaffold-ci.yml",
+        "scaffold.mk",
+        "docs/scaffold/about.md",
+    ]
+    assert all(
+        "master" in (proj / rel).read_text() for rel in depends
+    )  # presence sibling
+    assert sc.update(proj, None, False, base_branch="main") == 0
+    assert yaml.safe_load(af.read_text())["base_branch"] == "main"
+    for rel in depends:
+        text = (proj / rel).read_text()
+        assert "main" in text and "master" not in text, rel
+    # no other managed file changes, and no new file
+    changed = set(_git_out(proj, "diff", "--name-only", "HEAD").splitlines())
+    assert changed == {".copier-answers.scaffold.yml", *depends}
+    assert _git_out(proj, "ls-files", "--others", "--exclude-standard") == ""

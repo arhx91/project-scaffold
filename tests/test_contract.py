@@ -15,9 +15,11 @@ from helpers import (
     BASE_ANSWERS,
     PERSONAL_MARKERS,
     REPO,
+    gate_contract_errors,
     load_module,
     load_yaml_docs,
     ownership,
+    pack_questions,
     previous_tag,
     remote_src_prefixes,
     render,
@@ -29,6 +31,9 @@ from helpers import (
 PACKS_DIR = REPO / "template/packs"
 AGENT_DIR = REPO / "template/project/{% if agent_layer %}.claude{% endif %}"
 SKILL_CMD = re.compile(r"!`([^`]+)`")
+PY_FRAMEWORK = set(
+    yaml.safe_load((PACKS_DIR / "python/pack.yml").read_text())["framework_owned"]
+)
 
 
 def _skip_if_exists_union() -> set[str]:
@@ -192,8 +197,8 @@ def test_about_names_every_path_class(tmp_path, answers):
         for pat in patterns:
             if (
                 cls == "framework"
-            ):  # never rendered: listed whenever the pack that bootstraps it is selected
-                applies = "python" in full["packs"]
+            ):  # never rendered: the pack's own files with the pack, the core's always
+                applies = "python" in full["packs"] if pat in PY_FRAMEWORK else True
             elif (
                 cls == "local"
             ):  # never rendered: the plugin writes it only with the agent layer
@@ -277,6 +282,9 @@ INCLUDED = {
     "doctrine.md.jinja",
     "dependabot.yml.jinja",
     "gitignore.lines",
+    "guard-exempt.lines",
+    "guard-suppressions.lines",
+    "rubric.md",
 }
 REQUIRED = {"pack.yml", "questions.yml"} | INCLUDED
 
@@ -508,10 +516,12 @@ def test_scaffold_doc_updating_points_plugin_users_at_the_skill(tmp_path, agent_
 
 
 def test_reviewer_stops_on_an_unresolved_base():
-    script = (REPO / "template/project/scripts/scaffold/review-diff.sh").read_text()
+    script = (
+        REPO / "template/project/scripts/scaffold/review-diff.sh.jinja"
+    ).read_text()
     agent = (AGENT_DIR / "agents/scaffold-reviewer.md").read_text()
     assert (
-        'echo "BASE UNRESOLVED: main, master"' in script
+        'echo "BASE UNRESOLVED: {{ base_branch }}"' in script
     )  # presence: the script emits it
     assert "BASE UNRESOLVED:" in agent and "DO NOT SHIP" in agent
 
@@ -717,3 +727,160 @@ def test_readme_quotes_the_leftovers_header_exactly():
     )
     assert quoted  # presence sibling
     assert set(quoted) == {header}
+
+
+def _mk(*gates: str) -> str:
+    return "".join(f"SCAFFOLD_{g.upper()}_TARGETS += scaffold-x-{g}\n" for g in gates)
+
+
+def test_every_pack_meets_the_gate_contract():
+    packs = sorted(p for p in PACKS_DIR.iterdir() if (p / "pack.yml").is_file())
+    assert [p.name for p in packs] == [
+        "python"
+    ]  # presence sibling; extend it with each new pack
+    for pack in packs:
+        assert gate_contract_errors(pack) == [], pack.name
+
+
+@pytest.mark.parametrize(
+    ("make_mk", "gates_na", "error"),
+    [
+        (
+            _mk("lint", "test", "audit"),
+            {},
+            "x: gate typecheck has neither a real target nor a gates_na entry",
+        ),
+        (
+            _mk("lint", "typecheck", "test", "audit")
+            + "scaffold-x-style-na:\n\t@true\n",
+            {},
+            "x: hand-written -na target scaffold-x-style-na (list the gate under gates_na in pack.yml)",
+        ),
+        (
+            _mk("lint", "test", "audit")
+            + "SCAFFOLD_TYPECHECK_TARGETS += scaffold-x-typecheck-na\n",
+            {"typecheck": {"reason": "r", "trigger": "t"}},
+            "x: hand-written -na target scaffold-x-typecheck-na (list the gate under gates_na in pack.yml)",
+        ),
+        (
+            _mk("lint", "typecheck", "test", "audit"),
+            {"typecheck": {"reason": "r", "trigger": "t"}},
+            "x: gate typecheck has a real target and a gates_na entry",
+        ),
+        (
+            _mk("lint", "test", "audit"),
+            {"typecheck": {"reason": "r"}},
+            "x: gates_na.typecheck needs a reason and a trigger",
+        ),
+        (
+            _mk("lint", "typecheck", "test", "audit"),
+            {"style": {"reason": "r", "trigger": "t"}},
+            "x: gates_na has an unknown gate 'style'",
+        ),
+    ],
+    ids=[
+        "missing",
+        "hand-written-target",
+        "hand-written-list-entry",
+        "both",
+        "no-trigger",
+        "unknown-gate",
+    ],
+)
+def test_the_gate_contract_refuses(tmp_path, make_mk, gates_na, error):
+    pack = tmp_path / "x"
+    pack.mkdir()
+    (pack / "pack.yml").write_text(yaml.safe_dump({"name": "x", "gates_na": gates_na}))
+    (pack / "make.mk.jinja").write_text(make_mk)
+    assert error in gate_contract_errors(pack)
+
+
+PACK_TOOL = re.compile(r"\buv add\b|\bty\b|\bruff\b|\bpytest\b|\bdeptry\b")
+
+
+def test_every_core_task_naming_a_pack_tool_is_copy_time_and_pack_gated():
+    """Spec §2.1 row e: such a task carries scaffold_real_dst, the copy check and the pack check, so it never
+    reruns on an update."""
+    tasks = load_yaml_docs(REPO / "copier.yml")[0]["_tasks"]
+    packs = [p.name for p in PACKS_DIR.iterdir() if (p / "pack.yml").is_file()]
+    named = [t for t in tasks if PACK_TOOL.search(t["command"])]
+    assert len(named) == 2  # presence sibling: the two python `uv add` tasks
+    for t in named:
+        assert (
+            "scaffold_real_dst" in t["when"]
+            and "_copier_operation == 'copy'" in t["when"]
+        ), t
+        assert any(f"'{p}' in packs" in t["when"] for p in packs), t
+
+
+def test_pack_questions_lists_the_python_questions():
+    assert pack_questions("python") == ["python_version", "observability"]
+
+
+def test_the_decision_records_are_framework_inside_the_seed_folder():
+    """R7: the only paths in two classes. copier never renders them, so the seed rule never applies to them."""
+    classes = {k: spec_for(v) for k, v in ownership().items()}
+    for rel in (
+        "docs/decisions/0002-adopt-project-scaffold.md",
+        "docs/decisions/0003-scaffold-migration-record.md",
+    ):
+        assert [k for k, s in classes.items() if s.match_file(rel)] == [
+            "seed",
+            "framework",
+        ], rel
+    assert [
+        k for k, s in classes.items() if s.match_file(".scaffold/guard.baseline")
+    ] == ["framework"]
+    assert [
+        k for k, s in classes.items() if s.match_file("docs/decisions/0004-team.md")
+    ] == ["seed"]  # sibling
+
+
+def test_the_skills_describe_the_v021_practices():
+    adopt = (SKILLS_DIR / "adopt/SKILL.md").read_text()
+    update = (SKILLS_DIR / "update-project/SKILL.md").read_text()
+    new = (SKILLS_DIR / "new-project/SKILL.md").read_text()
+    for fact in (
+        "`base_branch`",
+        "adopt-project-scaffold.md",
+        ".scaffold/guard.baseline",
+        "not valid JSON",
+    ):
+        assert fact in adopt, fact
+    for fact in (
+        "--base-branch",
+        "scaffold-migration-record.md",
+        ".scaffold/guard.baseline",
+    ):
+        assert fact in update, fact
+    assert "rolled back" in new and "Delete the destination directory" not in new
+
+
+def test_the_add_a_pack_checklist_names_every_required_fragment():
+    checklist = _readme_section("Add-a-pack checklist")
+    assert [f for f in sorted(REQUIRED) if f"`{f}`" not in checklist] == []
+    assert "`gates_na`" in checklist and "inputs.py" in checklist
+
+
+def test_about_explains_the_baseline(tmp_path):
+    about = (render(tmp_path / "p") / "docs/scaffold/about.md").read_text()
+    for fact in (
+        "`make scaffold-guard-baseline`",
+        "`make scaffold-guard-prune`",
+        "`.scaffold/guard.baseline`",
+    ):
+        assert fact in about, fact
+    # I1: `--defaults` records `main` for a missing base_branch; both Updating branches name the flag
+    for agent_layer in (True, False):
+        rendered = (
+            about
+            if agent_layer
+            else (
+                render(tmp_path / "core", agent_layer=False) / "docs/scaffold/about.md"
+            ).read_text()
+        )
+        updating = rendered.split("## Updating\n", 1)[1].split("\n## ", 1)[0]
+        assert (
+            "update --trust --defaults" in updating
+        )  # presence sibling: the plugin-less command
+        assert "`-d base_branch=<branch>`" in updating, agent_layer

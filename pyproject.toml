@@ -14,6 +14,7 @@ dev = [
   "zizmor>=1.30",
   "actionlint-py>=1.7",
   "ruff>=0.14",
+  "packaging>=24",
 ]
 
 [tool.uv]
@@ -21,7 +22,7 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["e2e: end-to-end, needs network (deselected by default)"]
+markers = ["e2e: end-to-end, needs network (deselected by default)", "matrix: the render matrix (make matrix; part of make ci)"]
 addopts = "-m 'not e2e'"
 # tests render the uncommitted working tree via vcs_ref="HEAD" by design
 filterwarnings = ["ignore::copier.errors.DirtyLocalWarning"]

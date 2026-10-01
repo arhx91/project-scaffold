@@ -1,12 +1,13 @@
 #!/bin/sh
-# Base: main, then master (v0.2.1 renders the stored base_branch answer instead). Never fall back to HEAD:
-# an empty diff reads as a clean review. Always exit 0: a failing !`cmd` aborts the whole skill (spec C6).
+# Base: the stored base_branch answer, the remote-tracking branch first, then the local one (spec §2.2 practice 5,
+# plan R4). Never fall back to HEAD: an empty diff reads as a clean review. Always exit 0: a failing !`cmd` aborts
+# the whole skill (spec C6).
 base=""
-for b in main master; do
+for b in "origin/{{ base_branch }}" "{{ base_branch }}"; do
   if mb=$(git merge-base HEAD "$b" 2>/dev/null); then base=$mb; break; fi
 done
 if [ -z "$base" ]; then
-  echo "BASE UNRESOLVED: main, master"
+  echo "BASE UNRESOLVED: {{ base_branch }}"
   exit 0
 fi
 # core.quotePath=false: non-ASCII paths print as-is, not "caf\303\251.py" (which names no file)

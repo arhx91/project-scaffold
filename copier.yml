@@ -48,6 +48,13 @@ _migrations:
   - version: v0.2.0
     when: "{{ _stage == 'after' and 'python' in packs }}"
     command: uv run --script scripts/scaffold/bump_tools.py "ty=={{ ty_version }}" "ruff=={{ ruff_version }}"
+  # v0.2.1 practices (spec §5.1 "v0.2.1 migration", plan R11): the guard baseline when it is missing, and a
+  # migration record when no adoption record exists. After-stage (copier's default): it needs the answers and the
+  # new render (scaffold.mk). No path stops rendering in v0.2.1, so template/migrations.yml has no v0.2.1 entry.
+  - version: v0.2.1
+    command: >-
+      uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" practices --version v0.2.1
+      --decisions-dir "{{ decisions_dir }}" --base-branch "{{ base_branch }}"
 
 project_name:
   type: str
@@ -86,6 +93,16 @@ decisions_dir:
   # (docs, scripts), would turn its owned files into never-updated seeds; a `.` segment would put `./**` into
   # _skip_if_exists.
   validator: "{% if decisions_dir.split() | length != 1 or decisions_dir.startswith('/') or decisions_dir.endswith('/') or '.' in decisions_dir.split('/') or '..' in decisions_dir.split('/') or (decisions_dir ~ '/').startswith(('docs/scaffold/', 'scripts/scaffold/', '.claude/', '.github/')) or 'docs/scaffold/'.startswith(decisions_dir ~ '/') or 'scripts/scaffold/'.startswith(decisions_dir ~ '/') or '.claude/'.startswith(decisions_dir ~ '/') or '.github/'.startswith(decisions_dir ~ '/') %}decisions_dir must be a relative path inside the repo, without a trailing slash, spaces or ./.. segments, and neither inside nor above docs/scaffold, scripts/scaffold, .claude and .github{% endif %}"
+base_branch:
+  type: str
+  default: main
+  help: The branch pull requests merge into; the reviewer, the guard ratchet and scaffold-ci.yml compare with it
+  # mirrored by scripts/scaffold.py base_branch_error (parity test). The answer is quoted into sh, YAML and a copier
+  # migration command, so only git-ref-safe names pass (plan R6). An update never relies on the default (C5).
+  # regex_search is re.search, whose `$` also matches before a trailing newline: `\Z` anchors at the true end. A
+  # block scalar keeps YAML from reading the backslashes; Jinja turns `\\Z` into `\Z`.
+  validator: >-
+    {% if not (base_branch | regex_search('^[A-Za-z0-9][A-Za-z0-9._/-]*\\Z')) or '..' in base_branch or '//' in base_branch or base_branch.endswith(('/', '.', '.lock')) %}base_branch must be a branch name: letters, digits and . _ / -, starting with a letter or digit, without '..' or '//', and not ending in '/', '.' or '.lock'{% endif %}
 # Computed, never asked or stored. Must NOT start with `_`: copier treats `_` keys as settings and renders
 # them empty, which would silently disable every task (spec §1.5, decision 0002 P4). Relies on copier's
 # private temp-dir prefix, so copier stays exact-pinned. No path separator: the prefix is on the basename.
