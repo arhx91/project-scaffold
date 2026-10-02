@@ -11,6 +11,8 @@ from copier import run_copy
 from helpers import (
     ALLOWLIST,
     BASE_ANSWERS,
+    DBT_ANSWERS,
+    DBT_TOKENS,
     MANAGED,
     MANAGED_PRETTIER,
     PERSONAL_MARKERS,
@@ -63,7 +65,12 @@ def core_proj(tmp_path_factory):
     return render(tmp_path_factory.mktemp("core") / "p", sync=True, packs=[])
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj"])
+@pytest.fixture(scope="module")
+def dbt_proj(tmp_path_factory):
+    return render(tmp_path_factory.mktemp("dbt") / "p", sync=True, **DBT_ANSWERS)
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
 def test_yaml_files_parse_and_lint(which, request):
     project = request.getfixturevalue(which)
     files = [
@@ -71,6 +78,11 @@ def test_yaml_files_parse_and_lint(which, request):
         project / ".github/workflows/scaffold-ci.yml",
         project / ".github/dependabot.yml",
     ]
+    deps = project / ".github/workflows/scaffold-dbt-deps.yml"
+    assert deps.is_file() == (
+        which == "dbt_proj"
+    )  # H4: yamllint sees the deps workflow too
+    files += [deps] if deps.is_file() else []
     for f in files:
         yaml.safe_load(f.read_text())
     subprocess.run(
@@ -81,10 +93,18 @@ def test_yaml_files_parse_and_lint(which, request):
     )
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj"])
-def test_workflow_linters(which, request):
+@pytest.mark.parametrize(
+    ("which", "workflow"),
+    [
+        ("proj", "scaffold-ci.yml"),
+        ("core_proj", "scaffold-ci.yml"),
+        ("dbt_proj", "scaffold-ci.yml"),
+        ("dbt_proj", "scaffold-dbt-deps.yml"),
+    ],
+)
+def test_workflow_linters(which, workflow, request):
     project = request.getfixturevalue(which)
-    wf = str(project / ".github/workflows/scaffold-ci.yml")
+    wf = str(project / ".github/workflows" / workflow)
     subprocess.run(["uv", "run", "actionlint", wf], check=True)
     subprocess.run(
         [
@@ -100,6 +120,34 @@ def test_workflow_linters(which, request):
         ],
         check=True,
     )
+
+
+# C10: scaffold-dbt-deps.yml is the one named exception to `contents: read`; it pushes a branch and opens a PR
+WORKFLOW_PERMISSIONS = {
+    "scaffold-ci.yml": {"contents": "read"},
+    "scaffold-dbt-deps.yml": {"contents": "write", "pull-requests": "write"},
+}
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
+def test_every_workflow_reads_contents_only_except_the_deps_workflow(which, request):
+    workflows = sorted(
+        (request.getfixturevalue(which) / ".github/workflows").glob("*.yml")
+    )
+    assert workflows  # zero-input rule
+    for wf in workflows:
+        data = yaml.safe_load(wf.read_text())
+        # the top level grants nothing, so each job's own block is what it gets
+        assert data["permissions"] == {}, wf.name
+        jobs = data["jobs"].values()
+        assert jobs, wf.name
+        for job in jobs:
+            assert job["permissions"] == WORKFLOW_PERMISSIONS[wf.name], wf.name
+
+
+def test_a_dbt_render_has_the_deps_workflow_and_a_python_render_has_not(dbt_proj, proj):
+    assert (dbt_proj / ".github/workflows/scaffold-dbt-deps.yml").is_file()
+    assert not (proj / ".github/workflows/scaffold-dbt-deps.yml").exists()
 
 
 def test_constitution_rules_have_enforcement(proj):
@@ -205,6 +253,12 @@ def test_agent_layer_off_keeps_a_team_claude_md(tmp_path):
     assert (p / "Makefile").exists()  # presence sibling: sync ran
 
 
+def _dbt_row(row: dict) -> dict:
+    """A dbt row; with agent_layer False it has no claude_commits, as the core rows (copier never asks it)."""
+    answers = {**DBT_ANSWERS, "audience": "client", "agent_layer": True, **row}
+    return answers | ({"claude_commits": "never"} if answers["agent_layer"] else {})
+
+
 MATRIX = [
     *[
         {"audience": a, "agent_layer": True, "claude_commits": c, "observability": o}
@@ -227,11 +281,35 @@ MATRIX = [
         }
         for a in (True, False)
     ],
+    *[
+        _dbt_row(row)
+        for row in (
+            {
+                "dbt_adapter": "bigquery",
+                "dbt_adapter_version": "1.10.2",
+                "sql_formatter": "sqlfmt",
+                "sql_formatter_version": "0.28.2",
+            },
+            {
+                "dbt_projects": ["transform"],
+                "dbt_adapter": "snowflake",
+                "dbt_adapter_version": "1.10.0",
+                "agent_layer": False,
+            },
+            {"dbt_projects": ["projects/core", "projects/mkt"]},
+            {
+                "engine": "v2-oss",
+                "dbt_version": "2.0.5",
+                "dbt_adapter_version": "",
+                "audience": "personal",
+            },
+        )
+    ],
 ]
 
 
 def test_matrix_size():
-    assert len(MATRIX) == 23
+    assert len(MATRIX) == 27
 
 
 @pytest.mark.matrix
@@ -626,21 +704,88 @@ def test_a_pack_gates_na_entry_generates_its_target_and_its_omission(tmp_path):
     assert "No SQL tests yet. Trigger to revisit: a test runner exists." in omissions
 
 
-def test_every_real_gate_counts_its_inputs_first(proj):
+@pytest.mark.parametrize(("which", "pack"), [("proj", "python"), ("dbt_proj", "dbt")])
+def test_every_real_gate_counts_its_inputs_first(which, pack, request):
     """R14: each real gate runs inputs.py as its first recipe line; a generated -na target counts nothing."""
-    mk = (proj / "scaffold.mk").read_text()
+    mk = (request.getfixturevalue(which) / "scaffold.mk").read_text()
     listed = re.findall(
         r"^SCAFFOLD_[A-Z]+_TARGETS \+= (scaffold-[a-z0-9-]+)$", mk, re.MULTILINE
     )
     real = [t for t in ["scaffold-core-audit", *listed] if not t.endswith("-na")]
-    # presence: the core audit and four python gates
-    assert len(real) == 5 and "scaffold-python-lint" in real
+    # presence: the core audit and the pack's four gates
+    assert len(real) == 5 and f"scaffold-{pack}-lint" in real
     for t in real:
         first = mk.split(f"\n{t}:", 1)[1].split("\n")[1]
         assert first.startswith("\t@uv run --script scripts/scaffold/inputs.py "), (
             t,
             first,
         )
+
+
+def test_the_deps_workflow_and_the_ci_cache_follow_the_answers(tmp_path):
+    """H2: the locks come from the branch the PR targets. H3: a dbt upgrade changes the package cache key."""
+    p = render(tmp_path / "p", **{**DBT_ANSWERS, "base_branch": "develop"})
+    deps = yaml.safe_load((p / ".github/workflows/scaffold-dbt-deps.yml").read_text())
+    steps = deps["jobs"]["scaffold-dbt-deps"]["steps"]
+    checkout = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkout) == 1 and checkout[0]["with"]["ref"] == "develop"
+    assert any("gh pr create --base 'develop'" in s.get("run", "") for s in steps)
+    # R6 (final review M3): the run force-pushes the branch, so the pull request says not to push to it
+    assert any(
+        "rewrites the branch scaffold/dbt-deps every week" in s.get("run", "")
+        for s in steps
+    )
+    ci = yaml.safe_load((p / ".github/workflows/scaffold-ci.yml").read_text())
+    cache = [
+        s
+        for s in ci["jobs"]["scaffold-ci"]["steps"]
+        if s.get("uses", "").startswith("actions/cache@")
+    ]
+    assert len(cache) == 1
+    assert cache[0]["with"]["key"].startswith("dbt-1.12.5-${{ hashFiles(")
+
+
+def test_a_dbt_render_ships_the_sql_suppression_rules(dbt_proj, proj):
+    """S14: a literal `{#` in the pack's .lines file opens a Jinja comment and breaks the render (Task 4)."""
+    rules = (dbt_proj / "scripts/scaffold/guard-suppressions.lines").read_text()
+    assert "sql-jinja-noqa" in rules
+    assert (
+        "sql-jinja-noqa"
+        not in (proj / "scripts/scaffold/guard-suppressions.lines").read_text()
+    )
+
+
+@pytest.mark.parametrize(
+    ("projects", "pathspecs"),
+    [
+        (["."], ["':(glob)**/*.sql'", "'dbt_project.yml'"]),
+        (
+            ["transform"],
+            ["':(glob)transform/**/*.sql'", "'transform/dbt_project.yml'"],
+        ),
+    ],
+)
+def test_the_dbt_gates_name_each_project_exactly(tmp_path, projects, pathspecs):
+    """S14: a root project's pathspec has no `./` or `/` prefix; a subfolder's carries its folder."""
+    p = render(tmp_path / "p", **{**DBT_ANSWERS, "dbt_projects": projects})
+    mk = (p / "scaffold.mk").read_text()
+    inputs = [
+        ln
+        for ln in mk.splitlines()
+        if ln.startswith("\t@uv run --script scripts/scaffold/inputs.py ")
+        and " gitleaks " not in ln
+    ]
+    assert (
+        len(inputs) == 4
+    )  # one per dbt gate (the core audit's gitleaks line left out)
+    for spec in pathspecs:
+        assert any(ln.endswith(" " + spec) for ln in inputs), spec
+    assert (
+        "'./" not in mk
+        and "'/" not in mk
+        and "glob)/" not in mk
+        and "glob)./" not in mk
+    )
 
 
 LEAK = [
@@ -679,6 +824,81 @@ def test_a_core_only_render_has_no_python_leakage(core_proj):
 def test_a_python_render_has_every_leakage_token(py_proj):  # presence sibling
     text = "\n".join(_texts(py_proj).values())
     assert [t for t in LEAK if not re.search(t, text)] == []
+
+
+# R5 of the v0.3.0 final fix batch: sqlfluff also reads its config from pyproject.toml, so the dbt gates name that
+# file in their one sqlfluff-config table (parity with scaffold.py). This exact line is the one sanctioned mention.
+SANCTIONED = {
+    "scripts/scaffold/dbt_gates.py": '    "pyproject.toml": re.compile(r"^\\[tool\\.sqlfluff", re.MULTILINE),\n'
+}
+
+
+def test_a_dbt_render_has_no_python_leakage(dbt_proj):
+    texts = _texts(dbt_proj)
+    for rel, line in SANCTIONED.items():
+        assert texts[rel].count(line) == 1, (
+            rel
+        )  # presence: the carve-out matches the shipped line
+        texts[rel] = texts[rel].replace(line, "")
+    hits = {rel: [t for t in LEAK if re.search(t, text)] for rel, text in texts.items()}
+    assert {rel: found for rel, found in hits.items() if found} == {}
+
+
+def test_a_python_render_has_no_dbt_leakage(py_proj):
+    hits = {
+        rel: [t for t in DBT_TOKENS if re.search(t, text)]
+        for rel, text in _texts(py_proj).items()
+    }
+    assert {rel: found for rel, found in hits.items() if found} == {}
+
+
+def test_a_dbt_render_has_every_dbt_token(dbt_proj):  # presence sibling
+    text = "\n".join(_texts(dbt_proj).values())
+    assert [t for t in DBT_TOKENS if not re.search(t, text)] == []
+
+
+@pytest.mark.parametrize(
+    ("projects", "ignored"),
+    [
+        (["."], ["/target/", "/dbt_packages/", "/logs/"]),
+        (
+            ["transform"],
+            ["/transform/target/", "/transform/dbt_packages/", "/transform/logs/"],
+        ),
+    ],
+)
+def test_the_dbt_gitignore_block_anchors_every_project(tmp_path, projects, ignored):
+    p = render(tmp_path / "p", sync=True, **{**DBT_ANSWERS, "dbt_projects": projects})
+    block = (
+        (p / ".gitignore")
+        .read_text()
+        .split("# >>> scaffold:dbt >>>")[1]
+        .split("# <<< scaffold:dbt <<<")[0]
+    )
+    assert [line for line in ignored if line not in block.splitlines()] == []
+    assert "/.scaffold/dbt/" in block.splitlines()
+
+
+def test_no_gitignore_block_hides_a_baseline(dbt_proj):
+    """Spec §2.3 Tracking: both baselines must be committed, so no scaffold block may ignore them."""
+    subprocess.run(["git", "init", "-q"], cwd=dbt_proj, check=True)
+    for rel in (
+        ".scaffold/guard.baseline",
+        ".dbt-bouncer-baseline.json",
+        "transform/.dbt-bouncer-baseline.json",
+    ):
+        r = subprocess.run(
+            ["git", "check-ignore", "-q", rel], cwd=dbt_proj, check=False
+        )
+        assert r.returncode == 1, f"{rel} is ignored"
+    assert (
+        subprocess.run(
+            ["git", "check-ignore", "-q", ".scaffold/dbt/profiles.yml"],
+            cwd=dbt_proj,
+            check=False,
+        ).returncode
+        == 0
+    )
 
 
 def test_the_settings_layer_rubric_line_comes_from_the_python_pack(core_proj, py_proj):
@@ -748,7 +968,7 @@ def _bad_endings(project: Path) -> tuple[int, list[str]]:
     return seen, bad
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj"])
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
 def test_text_files_end_with_one_newline(which, request):
     seen, bad = _bad_endings(request.getfixturevalue(which))
     assert seen >= 5, seen  # zero-input rule: the check must see files
@@ -771,7 +991,7 @@ SEEDS = ["docs/decisions/_template.md", "docs/handovers/_template.md"]
 
 
 @pytest.mark.matrix
-@pytest.mark.parametrize("which", ["proj", "core_proj"])
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
 def test_managed_files_are_prettier_stable(which, request):
     """v0.2.2: a sync and a team's prettier run never undo each other."""
     project = request.getfixturevalue(which)

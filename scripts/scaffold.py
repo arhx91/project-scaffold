@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from datetime import datetime
 from pathlib import Path
 
@@ -111,6 +112,331 @@ def base_branch_error(value: str) -> str | None:
     return None
 
 
+# the dbt pack's answers (template/packs/dbt/questions.yml; parity tests). dbt-oss 2.0.5 parses only these four
+# adapters (decision 0005 P6): postgres and fabric stay v1-only.
+DBT_ADAPTERS = frozenset(
+    {"bigquery", "snowflake", "databricks", "postgres", "fabric", "duckdb"}
+)
+V2_OSS_ADAPTERS = frozenset({"bigquery", "snowflake", "duckdb", "databricks"})
+# mirror of the version validators in template/packs/dbt/questions.yml: fullmatch, so no trailing newline passes
+EXACT_VERSION = re.compile(r"\d+\.\d+\.\d+")
+# a dbt_projects entry goes into shell, Makefile pathspecs and a pre-commit regex unescaped (H1, review M6)
+PROJECT_CHARS = re.compile(r"[A-Za-z0-9_./-]+")
+DBT_VERSION_ANSWERS = (
+    "dbt_version",
+    "dbt_adapter_version",
+    "dbt_bouncer_version",
+    "sql_formatter_version",
+)
+# decision 0005 P3: the first dbt-bouncer release with `baseline` and `run --baseline` (copier's validator: parity test)
+BOUNCER_BASELINE_MIN = "4.0.0"
+DASH_PROJECT = "dbt_projects entries cannot start with - (a command would read the folder as an option)"
+
+
+def _version(v: str) -> tuple[int, ...]:
+    """An exact X.Y.Z as numbers, so 10.0.0 sorts above 4.0.0."""
+    return tuple(int(n) for n in v.split("."))
+
+
+def bouncer_floor_error(version: object) -> str | None:
+    """Ruben 2026-10-02: a dbt-bouncer pin without baselines is refused, never run in an advisory mode."""
+    if (
+        isinstance(version, str)
+        and EXACT_VERSION.fullmatch(version)
+        and _version(version) < _version(BOUNCER_BASELINE_MIN)
+    ):
+        return (
+            f"dbt-bouncer {version} has no baseline support; the dbt pack needs {BOUNCER_BASELINE_MIN} or later."
+            " Upgrade the team's pin, then run the command again"
+        )
+    return None
+
+
+def dbt_errors(answers: dict) -> list[str]:
+    """The dbt answers copier's choices cannot refuse (spec §3.1, C9, S18)."""
+    # N3: copier always supplies these; the adopt and add-pack code reads them by key
+    errors = [
+        f"{k} is required with the dbt pack"
+        for k in ("dbt_projects", "dbt_adapter", "engine", "sql_formatter")
+        if k not in answers
+    ]
+    engine = answers.get("engine", "v1")
+    adapter = answers.get("dbt_adapter")
+    if engine == "v2-oss" and adapter not in V2_OSS_ADAPTERS:
+        errors.append(f"engine v2-oss has no {adapter} adapter")
+    orchestration = answers.get("orchestration", "self-hosted")
+    if orchestration != "self-hosted":
+        errors.append(f"orchestration {orchestration} ships in v0.4.0")
+    projects = answers.get("dbt_projects", ["."])
+    if not isinstance(projects, list) or not projects:
+        errors.append("dbt_projects needs at least one folder")
+        projects = []
+    for p in projects:
+        # a trailing `/` or a `.` segment below the root would double or skew every rendered path
+        segments = p.split("/") if isinstance(p, str) else []
+        if (
+            not isinstance(p, str)
+            or not PROJECT_CHARS.fullmatch(p)
+            or p.startswith("/")
+            or ".." in segments
+            or (p != "." and ("." in segments or "" in segments))
+        ):
+            errors.append("dbt_projects entries are relative folders inside the repo")
+        elif p.startswith("-"):
+            errors.append(DASH_PROJECT)
+    for p in sorted(
+        {p for p in projects if isinstance(p, str) and projects.count(p) > 1}
+    ):
+        errors.append(f"dbt_projects lists {p!r} twice")
+    for name in DBT_VERSION_ANSWERS:
+        value = answers.get(name, "")
+        if name == "dbt_adapter_version" and engine == "v2-oss" and value == "":
+            continue  # dbt-oss ships its adapters
+        if not isinstance(value, str) or not EXACT_VERSION.fullmatch(value):
+            errors.append(f"{name} must be an exact version X.Y.Z")
+        elif name == "dbt_bouncer_version" and (err := bouncer_floor_error(value)):
+            errors.append(err)
+    version = answers.get("dbt_version", "")
+    if isinstance(version, str) and EXACT_VERSION.fullmatch(version):
+        major = "2" if engine == "v2-oss" else "1"
+        if version.split(".")[0] != major:
+            errors.append(
+                f"engine {engine} needs a {major}.x dbt_version, not {version}"
+            )
+    return errors
+
+
+# the team's own pins, in the A12 order after the pre-commit hook rev: the two locks, then requirements*.txt
+LOCKS = ("uv.lock", "poetry.lock")
+REQUIREMENT_PIN = re.compile(
+    r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*(?P<version>[^\s;#]+)"
+)
+DBT_PROJECT = "dbt_project.yml"
+PROFILES = "profiles.yml"
+# require-dbt-version that names one exact version: "1.10.13", "==1.10.13" or a one-item list of either
+EXACT_REQUIRE = re.compile(r"(?:==\s*)?v?(?P<version>\d+\.\d+\.\d+)")
+
+
+def _dist(name: str) -> str:
+    """PEP 503 normalised distribution name: dbt_core, DBT.Core and dbt-core are one package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _pin(version: object) -> str | None:
+    """An exact X.Y.Z, without a leading v. A prerelease (rc, a, b, dev) is never a pin (research §1.1)."""
+    v = str(version).strip().removeprefix("v")
+    return v if EXACT_VERSION.fullmatch(v) else None
+
+
+def _locked(dest: Path, dist: str) -> list[tuple[str, str]]:
+    """Every (source file, version) that a lock or a requirements*.txt `==` line gives for `dist`, in A12 order."""
+    found: list[tuple[str, str]] = []
+    for name in LOCKS:
+        path = dest / name
+        if not path.is_file():
+            continue
+        try:
+            packages = tomllib.loads(path.read_text()).get("package") or []
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+            continue  # a lock we cannot read names nothing; the skill still asks or falls back
+        found += [
+            (name, str(p["version"]))
+            for p in packages
+            if isinstance(p, dict)
+            and _dist(str(p.get("name", ""))) == dist
+            and "version" in p
+        ]
+    for path in sorted(dest.glob("requirements*.txt")):
+        for line in path.read_text(errors="replace").splitlines():
+            m = REQUIREMENT_PIN.match(line)
+            if m and _dist(m["name"]) == dist:
+                found.append((path.name, m["version"]))
+    return found
+
+
+def team_pin(
+    dest: Path,
+    dist: str,
+    hook_ids: tuple[str, ...] = (),
+    notes: list[str] | None = None,
+    precommit: dict | None = None,
+) -> tuple[str, str] | None:
+    """The team's own exact version of `dist` and where it came from (A12): the rev of a pre-commit repo with one
+    of `hook_ids`, then uv.lock, poetry.lock and requirements*.txt. team_precommit drops the scaffold: blocks, so
+    the scaffold's own hooks never count as the team's. A source that gives no exact release is skipped, and named
+    in `notes` when it is given (L2). `precommit`: team_precommit(dest), when the caller read it already."""
+    if precommit is None:
+        precommit = team_precommit(dest)
+    candidates = [
+        (PRECOMMIT, str(repo.get("rev", "")))
+        for repo in precommit.get("repos") or []
+        if isinstance(repo, dict)
+        and {h.get("id") for h in repo.get("hooks") or [] if isinstance(h, dict)}
+        & set(hook_ids)
+    ]
+    for source, version in [*candidates, *_locked(dest, _dist(dist))]:
+        if v := _pin(version):
+            return v, source
+        if notes is not None:
+            notes.append(f"{source} pins {dist} {version}, not an exact X.Y.Z; skipped")
+    return None
+
+
+def dbt_projects_in(dest: Path) -> list[str]:
+    """The folders of the tracked dbt_project.yml files, `.` for the root, sorted. dbt_packages/ is git-ignored,
+    so installed packages never count. [] when dest is not a git repo (S29)."""
+    r = git(dest, "ls-files", "-z", "--", f"*{DBT_PROJECT}", DBT_PROJECT, check=False)
+    if r.returncode != 0:
+        return []
+    folders = {
+        str(Path(f).parent)
+        for f in r.stdout.split("\0")
+        if Path(f).name == DBT_PROJECT and "dbt_packages" not in Path(f).parts
+    }
+    return sorted(folders)
+
+
+def _yaml_file(path: Path) -> dict:
+    try:
+        loaded = yaml.safe_load(path.read_text()) if path.is_file() else None
+    except (yaml.YAMLError, UnicodeDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _profiles_adapter(dest: Path, projects: list[str]) -> str | None:
+    """The `type:` of the first output of a committed profiles.yml (root first, then each project folder). The
+    profile that a dbt_project.yml `profile:` names comes before the others (Task 8 review M3)."""
+    tracked = set(git(dest, "ls-files", "-z", check=False).stdout.split("\0"))
+    named = {str(_yaml_file(dest / p / DBT_PROJECT).get("profile")) for p in projects}
+    for folder in [".", *projects]:
+        rel = str(Path(folder) / PROFILES)
+        if rel not in tracked:
+            continue
+        candidates = [
+            (name, outputs)
+            for name, profile in _yaml_file(dest / rel).items()
+            if name != "config"
+            and isinstance(profile, dict)
+            and isinstance(outputs := profile.get("outputs"), dict)
+            and outputs
+        ]
+        if not candidates:
+            continue
+        _, outputs = next((c for c in candidates if str(c[0]) in named), candidates[0])
+        first = next(iter(outputs.values()))
+        adapter = first.get("type") if isinstance(first, dict) else None
+        return adapter if adapter in DBT_ADAPTERS else None
+    return None
+
+
+def _required_dbt_version(dest: Path, projects: list[str]) -> str | None:
+    """A require-dbt-version that names one exact version, the same in every project that sets one."""
+    versions = set()
+    for folder in projects:
+        req = _yaml_file(dest / folder / DBT_PROJECT).get("require-dbt-version")
+        if req is None:
+            continue
+        items = req if isinstance(req, list) else [req]
+        m = EXACT_REQUIRE.fullmatch(str(items[0]).strip()) if len(items) == 1 else None
+        if not m:
+            return None  # a range: the skill asks
+        versions.add(m["version"])
+    return versions.pop() if len(versions) == 1 else None
+
+
+def detect_dbt(dest: Path) -> dict | None:
+    """The dbt answers an adopt can propose (Task 8): the team's pins first, then the scaffold pins. None without a
+    tracked dbt project. A None value means the skill asks, and its `sources` entry is None too (review M5).
+    `notes` names each team pin that was skipped, and an adapter choice it could not make (L2): the adopt skill
+    prints them. Files only: no network."""
+    projects = dbt_projects_in(dest)
+    if not projects:
+        return None
+    sources: dict[str, str | None] = {}
+    notes: list[str] = []
+    precommit = team_precommit(dest)  # read once (Task 8 review M6)
+
+    def team(key: str, pin: tuple[str, str] | None) -> str | None:
+        sources[key] = f"team {pin[1]}" if pin else None
+        return pin[0] if pin else None
+
+    def or_scaffold(key: str, pin: tuple[str, str] | None, scaffold: str) -> str:
+        if pin:
+            sources[key] = f"team {pin[1]}"
+            return pin[0]
+        sources[key] = "scaffold pin"
+        return PINS[scaffold]["default"]
+
+    # L1: one pinned adapter wins; among several, profiles.yml decides, else the skill asks
+    pinned = {
+        a: pin
+        for a in sorted(DBT_ADAPTERS)
+        if (pin := team_pin(dest, f"dbt-{a}", notes=notes, precommit=precommit))
+    }
+    profiles_adapter = _profiles_adapter(dest, projects)
+    adapter, adapter_pin = None, None
+    if len(pinned) == 1:
+        adapter, adapter_pin = next(iter(pinned.items()))
+    elif profiles_adapter in pinned:
+        adapter, adapter_pin = profiles_adapter, pinned[profiles_adapter]
+    elif pinned:
+        notes.append(
+            f"several adapters pinned ({', '.join(pinned)}) and {PROFILES} does not decide"
+        )
+    else:
+        adapter = profiles_adapter
+    adapter_version = team("dbt_adapter_version", adapter_pin)
+
+    dbt_version = team(
+        "dbt_version", team_pin(dest, "dbt-core", notes=notes, precommit=precommit)
+    )
+    if dbt_version is None and (required := _required_dbt_version(dest, projects)):
+        dbt_version = required
+        sources["dbt_version"] = f"team {DBT_PROJECT} require-dbt-version"
+
+    hooks = {
+        h.get("id")
+        for r in precommit.get("repos") or []
+        if isinstance(r, dict)
+        for h in r.get("hooks") or []
+        if isinstance(h, dict)
+    }
+    # a team pin of shandy-sqlfmt in a lock or in requirements*.txt (A12 sources; Task 8 review M1)
+    sqlfmt = "sqlfmt" in hooks or bool(_locked(dest, "shandy-sqlfmt"))
+    if sqlfmt:
+        formatter_pin = team_pin(dest, "shandy-sqlfmt", ("sqlfmt",), notes, precommit)
+    else:
+        formatter_pin = team_pin(
+            dest, "sqlfluff", ("sqlfluff-lint", "sqlfluff-fix"), notes, precommit
+        )
+
+    deps = [_yaml_file(dest / p / "dependencies.yml") for p in projects]
+    return {
+        "dbt_projects": projects,
+        "dbt_adapter": adapter,
+        "dbt_version": dbt_version,
+        "dbt_adapter_version": adapter_version,
+        "dbt_bouncer_version": or_scaffold(
+            "dbt_bouncer_version",
+            # R2 (A12): the rev of the team's dbt-bouncer hook first, as for the formatter
+            team_pin(dest, "dbt-bouncer", ("dbt-bouncer",), notes, precommit),
+            "dbt_bouncer_pin",
+        ),
+        "sql_formatter": "sqlfmt" if sqlfmt else "sqlfluff",
+        "sql_formatter_version": or_scaffold(
+            "sql_formatter_version",
+            formatter_pin,
+            "sqlfmt_pin" if sqlfmt else "sqlfluff_pin",
+        ),
+        "mesh": any(d.get("projects") for d in deps),
+        "packages": any(d.get("packages") for d in deps)
+        or any((dest / p / "packages.yml").is_file() for p in projects),
+        "sources": sources,
+        "notes": notes,
+    }
+
+
 def detect_base_branch(dest: Path) -> str | None:
     """Spec §2.2 practice 5: the remote's default branch, from refs/remotes/origin/HEAD. None when git does not
     know it (no remote, or a shallow single-branch fetch): then the skill asks (plan R5)."""
@@ -138,6 +464,7 @@ LEGACY_ANSWERS_FILE = ".copier-answers.yml"  # v0.1.x: means "migrate", never "a
 BASELINE = ".scaffold/guard.baseline"  # one rule with guard.BASELINE and migrate.BASELINE (parity tests)
 ADOPTION_RECORD = "adopt-project-scaffold"  # <decisions_dir>/NNNN-adopt-project-scaffold.md (spec §2.2 practice 6)
 MIGRATION_RECORD = "scaffold-migration-record"  # written by migrate.py practices when no adoption record exists
+ADD_PACK_RECORD = "scaffold-add-pack"  # <decisions_dir>/NNNN-scaffold-add-pack-<pack>.md (Task 10), framework too
 RECORD_NUMBER = re.compile(r"^(\d{3,})-")
 
 
@@ -178,7 +505,9 @@ def adoption_record(
     *,
     new: bool,
     exclude: str = "not needed",
+    dbt: dict | None = None,
 ) -> str:
+    """`dbt` (the dbt pack): its `sources` and `baselines`, from adopt (S31); None without the pack."""
     packs = ", ".join(answers.get("packs") or []) or "none (core only)"
     how = (
         "This project was started from project-scaffold."
@@ -213,6 +542,7 @@ def adoption_record(
             ),
             # manual: the instruction rides along, so the team can still apply it after the adopt run is gone
             f"- Pre-commit exclude for scaffold-owned files: {exclude}",
+            *(dbt_record_lines(answers, dbt) if dbt is not None else []),
             "",
             "## Open team decisions",
             "",
@@ -239,10 +569,386 @@ def write_guard_baseline(dest: Path) -> int:
     return baseline_entries(dest / BASELINE)
 
 
-def _record_path(dest: Path, answers: dict, rendered: Path | None = None) -> str:
+# --- the dbt pack's framework files (spec §3.4, §3.8, A15, A18): created only when missing, never rendered ---------
+BOUNCER_CONFIG = (
+    "dbt-bouncer.yml"  # one rule with dbt_gates.BOUNCER_CONFIG (parity test)
+)
+BOUNCER_BASELINE = (
+    ".dbt-bouncer-baseline.json"  # one rule with dbt_gates.BASELINE_FILE (parity test)
+)
+SQLFLUFF_CONFIG = ".sqlfluff"
+# S32: one table with dbt_gates.SQLFLUFF_DIALECT (parity test). Decision 0005 P5: sqlfluff has no fabric dialect
+SQLFLUFF_DIALECT = {
+    "bigquery": "bigquery",
+    "snowflake": "snowflake",
+    "databricks": "databricks",
+    "postgres": "postgres",
+    "duckdb": "duckdb",
+    "fabric": "tsql",
+}
+FRAMEWORK_HEADER = "# Written once by project-scaffold adopt (framework file). The team owns it from now on."
+# spec §3.8 "Every model has a description"
+BOUNCER_SEED = f"""{FRAMEWORK_HEADER}
+dbt_artifacts_dir: target
+manifest_checks:
+  - name: check_model_description_populated
+"""
+# spec §3.4, A20, 0005 P8. S33: one placeholder and str.replace, so the Jinja braces stay literal
+SQLFLUFF_SEED = (
+    FRAMEWORK_HEADER
+    + """
+[sqlfluff]
+templater = jinja
+dialect = @DIALECT@
+ignore = templating
+
+[sqlfluff:templater:jinja]
+load_macros_from_path = macros
+
+[sqlfluff:templater:jinja:macros]
+env_var_stub = {% macro env_var(k, d='') %}{{ d or 'env' }}{% endmacro %}
+"""
+)
+BOUNCER_BASELINE_TARGET = "scaffold-dbt-bouncer-baseline"
+DBT_DIR = (
+    ".scaffold/dbt/"  # the gates write profiles.yml there: it must stay ignored (S30)
+)
+
+
+def _in(project: str, name: str) -> str:
+    return (Path(project) / name).as_posix()
+
+
+def dbt_refusal(dest: Path, answers: dict) -> str | None:
+    """The dbt pack's preconditions at adopt and add-pack (Task 9), before any side effect; None means go.
+    The `.scaffold/dbt/` ignore check needs the render: dbt_ignore_refusal (S30)."""
+    projects = answers.get("dbt_projects", ["."])
+    for p in projects:
+        if not (dest / p / DBT_PROJECT).is_file():
+            return f"dbt_projects lists {p}, but {_in(p, DBT_PROJECT)} does not exist"
+    if answers.get("engine") == "v2-oss":
+        for p in projects:
+            if _yaml_file(dest / p / "dependencies.yml").get("projects"):
+                return (
+                    f"engine v2-oss cannot resolve cross-project refs ({_in(p, 'dependencies.yml')} lists projects):"
+                    " use engine v1, whose gates resolve them through dbt-loom"
+                )
+    if err := bouncer_floor_error(answers.get("dbt_bouncer_version")):
+        return err
+    for p in projects:
+        if (dest / p / BOUNCER_BASELINE).exists():
+            return (
+                f"{_in(p, BOUNCER_BASELINE)} already exists: the dbt pack takes each bouncer baseline once"
+                " (remove it only if an aborted run left it)"
+            )
+    return None
+
+
+def dbt_pin_argvs(answers: dict) -> list[list[str]]:
+    """R1 (spec §3.1 trial resolve): each pinned tool the gates run, in the argv shape of dbt_gates.dbt_argv,
+    bouncer_argv and formatter_tool (parity test), with --version: uvx resolves and installs it, and runs nothing."""
+    if answers.get("engine") == "v2-oss":
+        dbt = ["uvx", "--from", f"dbt-oss=={answers['dbt_version']}", "dbt"]
+    else:
+        dbt = [
+            "uvx",
+            "--from",
+            f"dbt-core=={answers['dbt_version']}",
+            "--with",
+            f"dbt-{answers['dbt_adapter']}=={answers['dbt_adapter_version']}",
+            "dbt",
+        ]
+    bouncer = [
+        "uvx",
+        "--from",
+        f"dbt-bouncer=={answers['dbt_bouncer_version']}",
+        "dbt-bouncer",
+    ]
+    v = answers["sql_formatter_version"]
+    if answers.get("sql_formatter") == "sqlfmt":
+        formatter = ["uvx", "--from", f"shandy-sqlfmt[jinjafmt]=={v}", "sqlfmt"]
+    else:
+        formatter = ["uvx", "--from", f"sqlfluff=={v}", "sqlfluff"]
+    return [[*argv, "--version"] for argv in (dbt, bouncer, formatter)]
+
+
+PIN_TAIL = 8  # the resolver's explanation; uv prints it in the last lines
+
+
+def _run_pin(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    env = {**os.environ, "DBT_SEND_ANONYMOUS_USAGE_STATS": "false", "NO_COLOR": "1"}
+    try:
+        return subprocess.run(
+            argv, cwd=cwd, env=env, capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError as e:  # no uvx: the same line as the gates' runner
+        return subprocess.CompletedProcess(
+            argv, 127, f"cannot run {argv[0]}: {e.strerror}", ""
+        )
+
+
+PIN_RUN = _run_pin  # the unit tests replace it: they never reach the network
+
+
+def dbt_pin_refusal(answers: dict, run=None) -> str | None:
+    """R1: every answered pin installs, before any write. Network, like the uvx copier render. The check runs in a
+    scratch folder, so no tool reads the team's files. None means go."""
+    run = run or PIN_RUN
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="scaffold-pins-") as tmp:
+        for argv in dbt_pin_argvs(answers):
+            r = run(argv, Path(tmp))
+            if r.returncode:
+                out = f"{r.stdout or ''}{r.stderr or ''}".strip().splitlines()[
+                    -PIN_TAIL:
+                ]
+                failures.append(
+                    "\n".join(
+                        [
+                            f"{' '.join(argv)} failed (exit {r.returncode}):",
+                            *(f"  {ln}" for ln in out),
+                        ]
+                    )
+                )
+    if not failures:
+        return None
+    return (
+        "the dbt pins do not install: "
+        + "\n".join(failures)
+        + "\nPick versions that install together, then run the command again"
+    )
+
+
+def merged_managed(rendered: Path, dest: Path, rel: str) -> str | None:
+    """The text a managed file has after copier's sync task: the team's file with the render's blocks in it."""
+    sync_blocks = rendered / "scripts/scaffold/sync_blocks.py"
+    if not sync_blocks.is_file():
+        return None
+    sb = _load(sync_blocks, "preview_sync_blocks")
+    for t in sb.TARGETS:
+        source = rendered / sb.BLOCKS / (t.source + getattr(sb, "SUFFIX", ""))
+        if t.path != rel or not source.is_file():
+            continue
+        old = _read_managed(sb, dest / t.path)
+        parts = sb.parse_source(source.read_text(), t.source)
+        preamble = parts.pop(sb.PREAMBLE, None)
+        return sb.apply(
+            old if old is not None else (preamble + "\n" if preamble else ""),
+            t,
+            parts,
+        )[0]
+    return None
+
+
+def dbt_ignore_refusal(rendered: Path, dest: Path) -> str | None:
+    """S30: git ignores `.scaffold/dbt/` once the render's .gitignore block is in. Checked in a scratch repo with
+    that .gitignore (and the team's .scaffold/.gitignore, which can un-ignore it): dest itself is unchanged yet."""
+    gitignore = merged_managed(rendered, dest, ".gitignore") or ""
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        git(scratch, "init", "-q")
+        (scratch / ".gitignore").write_text(gitignore)
+        if (dest / ".scaffold/.gitignore").is_file():
+            (scratch / ".scaffold").mkdir()
+            shutil.copy2(
+                dest / ".scaffold/.gitignore", scratch / ".scaffold/.gitignore"
+            )
+        probe = f"{DBT_DIR}profiles.yml"
+        if (
+            git(
+                scratch, "check-ignore", "-q", "--no-index", probe, check=False
+            ).returncode
+            == 0
+        ):
+            return None
+    return (
+        f"git would not ignore {DBT_DIR} after the render (check .gitignore and .scaffold/.gitignore for a rule that"
+        f" un-ignores it): the dbt gates write a generated profiles.yml there, which must never be committed"
+    )
+
+
+# N2: every file sqlfluff reads its config from, and the section that makes it a sqlfluff config (None: any)
+SQLFLUFF_CONFIGS = {
+    "setup.cfg": re.compile(r"^\[sqlfluff", re.MULTILINE),
+    "tox.ini": re.compile(r"^\[sqlfluff", re.MULTILINE),
+    "pep8.ini": re.compile(r"^\[sqlfluff", re.MULTILINE),
+    SQLFLUFF_CONFIG: None,
+    "pyproject.toml": re.compile(r"^\[tool\.sqlfluff", re.MULTILINE),
+}
+
+
+def sqlfluff_config(dest: Path, project: str) -> str | None:
+    """The team's sqlfluff config that applies to the project, or None. sqlfluff reads the files above in each
+    folder from the project up to the repo root and nests them, so a seed would override any of them."""
+    folder = Path(project)
+    for d in [folder, *folder.parents]:
+        for name, section in SQLFLUFF_CONFIGS.items():
+            path = dest / d / name
+            if path.is_file() and (
+                section is None or section.search(path.read_text(errors="replace"))
+            ):
+                return (d / name).as_posix()
+    return None
+
+
+def _dbt_seeds(dest: Path, answers: dict) -> dict[str, str]:
+    """The per-project framework files the team does not have yet: path -> text."""
+    seeds: dict[str, str] = {}
+    for p in answers["dbt_projects"]:
+        files = {BOUNCER_CONFIG: BOUNCER_SEED}
+        if (
+            answers.get("sql_formatter") == "sqlfluff"
+            and sqlfluff_config(dest, p) is None
+        ):
+            files[SQLFLUFF_CONFIG] = SQLFLUFF_SEED.replace(
+                "@DIALECT@", SQLFLUFF_DIALECT[answers["dbt_adapter"]]
+            )
+        for name, text in files.items():
+            if not (dest / p / name).exists():
+                seeds[_in(p, name)] = text
+    return seeds
+
+
+def dbt_framework_plan(dest: Path, answers: dict) -> list[str]:
+    """What write_dbt_framework creates, and the guard rebaseline before it (A18)."""
+    return [
+        f"framework edit    {BASELINE} (rebaselined for pack dbt)",
+        *(f"framework create  {rel}" for rel in _dbt_seeds(dest, answers)),
+        *(
+            f"framework create  {_in(p, BOUNCER_BASELINE)}"
+            for p in answers["dbt_projects"]
+        ),
+    ]
+
+
+def take_bouncer_baselines(dest: Path) -> None:
+    """The rendered target (dbt_gates.py bouncer-baseline): network for uvx, and a dbt parse per project."""
+    subprocess.run(
+        ["make", BOUNCER_BASELINE_TARGET],
+        cwd=dest,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def rebaseline_guard(dest: Path, pack: str) -> None:
+    """A18: the pack's rules replace the core rule for their extensions, so the guard baseline moves that debt to
+    them and gets the `# rebaselined for pack <pack>` line that ratchet case 4b accepts."""
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "--script",
+            "scripts/scaffold/guard.py",
+            "--rebaseline-pack",
+            pack,
+        ],
+        cwd=dest,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def write_dbt_seeds(dest: Path, answers: dict) -> list[str]:
+    """The missing dbt-bouncer.yml (and, where no sqlfluff config applies, .sqlfluff) per project."""
+    seeds = _dbt_seeds(dest, answers)
+    for rel, text in seeds.items():
+        (dest / rel).write_text(text)
+    return list(seeds)
+
+
+def write_dbt_framework(dest: Path, answers: dict) -> list[str]:
+    """The missing dbt-bouncer.yml (and, for a sqlfluff team, .sqlfluff) per project, then the bouncer baselines.
+    A team file at these paths stays the team's. Returns the paths it wrote; a failed make raises
+    CalledProcessError after the config files exist."""
+    seeds = write_dbt_seeds(dest, answers)
+    take_bouncer_baselines(dest)
+    return [
+        *seeds,
+        *(
+            _in(p, BOUNCER_BASELINE)
+            for p in answers["dbt_projects"]
+            if (dest / p / BOUNCER_BASELINE).is_file()
+        ),
+    ]
+
+
+def bouncer_failures(dest: Path, project: str) -> int:
+    """The baselined failures of one project: the rule of the rendered guard.bouncer_total. N4: a file without a
+    `failures` list is a ValueError that names it, so adopt and add-pack exit 3 instead of a traceback."""
+    rel = _in(project, BOUNCER_BASELINE)
+    try:
+        failures = json.loads((dest / rel).read_text())["failures"]
+        if not isinstance(failures, list):
+            raise TypeError(f"failures is a {type(failures).__name__}, not a list")
+    except (ValueError, KeyError, TypeError) as e:
+        raise ValueError(
+            f"{rel} is not a dbt-bouncer baseline ({type(e).__name__}: {e}); check the output of"
+            f" make {BOUNCER_BASELINE_TARGET}"
+        ) from e
+    return len(failures)
+
+
+def dbt_sources(dest: Path, answers: dict) -> dict[str, str]:
+    """S31: where each tool version came from. detect_dbt's source when the answer is the detected value (for the
+    adapter and the formatter, of the same tool), else `answer`. Read before copier writes anything."""
+    found = detect_dbt(dest) or {}
+    tool = {
+        "dbt_adapter_version": "dbt_adapter",
+        "sql_formatter_version": "sql_formatter",
+    }
+    sources: dict[str, str] = {}
+    for key in DBT_VERSION_ANSWERS:
+        source = (found.get("sources") or {}).get(key)
+        same = found.get(key) == answers.get(key) and (
+            key not in tool or found.get(tool[key]) == answers.get(tool[key])
+        )
+        sources[key] = source if source and same else "answer"
+    return sources
+
+
+def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
+    """The dbt pack's lines of the adoption (or add-pack) record: projects, engine, adapter, each tool version with
+    its source, and the bouncer baselines (`baselines` None: the make failed)."""
+    sources = dbt.get("sources") or {}
+    projects = dbt.get("dbt_projects") or answers["dbt_projects"]
+    adapter = answers["dbt_adapter"]
+
+    def tool(label: str, key: str) -> str:
+        return f"- {label}: {answers[key]} ({sources.get(key) or 'answer'})"
+
+    lines = [
+        f"- dbt projects: {', '.join(f'`{p}`' for p in projects)}. Engine: {answers['engine']}. Adapter: {adapter}.",
+        tool("dbt", "dbt_version"),
+    ]
+    if answers.get(
+        "dbt_adapter_version"
+    ):  # empty on v2-oss: dbt-oss ships its adapters
+        lines.append(tool(f"dbt-{adapter}", "dbt_adapter_version"))
+    lines += [
+        tool("dbt-bouncer", "dbt_bouncer_version"),
+        tool(answers["sql_formatter"], "sql_formatter_version"),
+    ]
+    baselines = dbt.get("baselines")
+    if baselines is None:
+        return [
+            *lines,
+            f"- Bouncer baselines: not taken: run make {BOUNCER_BASELINE_TARGET}",
+        ]
+    return lines + [
+        f"- Bouncer baseline `{_in(p, BOUNCER_BASELINE)}`: {n} baselined failures"
+        for p, n in baselines.items()
+    ]
+
+
+def _record_path(
+    dest: Path, answers: dict, rendered: Path | None = None, name: str = ADOPTION_RECORD
+) -> str:
     folder = answers.get("decisions_dir", DEFAULT_DECISIONS_DIR)
     more = [rendered / folder] if rendered is not None else []
-    return f"{folder}/{next_record_number(dest / folder, *more)}-{ADOPTION_RECORD}.md"
+    return f"{folder}/{next_record_number(dest / folder, *more)}-{name}.md"
 
 
 def framework_plan(
@@ -252,24 +958,68 @@ def framework_plan(
     previewed number is the one write_framework writes after copier ran (R8)."""
     return [
         f"framework create  {BASELINE}",
+        *(
+            dbt_framework_plan(dest, answers)
+            if "dbt" in answers.get("packs", [])
+            else []
+        ),
         f"framework create  {_record_path(dest, answers, rendered)}",
     ]
 
 
+def write_dbt_pack_files(
+    dest: Path, answers: dict, dbt: dict
+) -> tuple[list[str], dict, subprocess.CalledProcessError | None]:
+    """write_dbt_framework, then the baselines counted from the written files (S31). A failed bouncer baseline is
+    returned, not raised, so the caller still writes its record. A malformed baseline raises ValueError (N4)."""
+    seeds = list(_dbt_seeds(dest, answers))
+    try:
+        written = write_dbt_framework(dest, answers)
+    except subprocess.CalledProcessError as e:
+        return [r for r in seeds if (dest / r).is_file()], {**dbt, "baselines": None}, e
+    baselines = {p: bouncer_failures(dest, p) for p in answers["dbt_projects"]}
+    return written, {**dbt, "baselines": baselines}, None
+
+
+def write_dbt_pack(
+    dest: Path, answers: dict, dbt: dict
+) -> tuple[list[str], dict, subprocess.CalledProcessError | None]:
+    """A18, then the dbt framework files: the rebaseline, write_dbt_framework, and the baselines counted from the
+    written files (S31). A failed bouncer baseline is returned, not raised, so the caller still writes its record."""
+    rebaseline_guard(dest, "dbt")
+    return write_dbt_pack_files(dest, answers, dbt)
+
+
 def write_framework(
-    dest: Path, answers: dict, *, new: bool, exclude: str = "not needed"
+    dest: Path,
+    answers: dict,
+    *,
+    new: bool,
+    exclude: str = "not needed",
+    dbt: dict | None = None,
 ) -> list[str]:
-    """The two framework files of adopt (spec §2 amendment to §1.2): created once, never touched again."""
+    """The framework files of adopt (spec §2 amendment to §1.2): created once, never touched again. With the dbt
+    pack (`dbt`: its sources), the guard rebaseline and the dbt files come before the record, which names them.
+    A failed bouncer baseline still writes the record ("not taken"), then raises (exit 3, A9)."""
     entries = write_guard_baseline(dest)
+    written, failed = [BASELINE], None
+    if dbt is not None:
+        dbt_written, dbt, failed = write_dbt_pack(dest, answers, dbt)
+        written += dbt_written
+        entries = baseline_entries(dest / BASELINE)  # after the rebaseline
     rel = _record_path(
         dest, answers
     )  # numbered after copier ran: a rendered record (logfire ADR) counts
     number = Path(rel).name.split("-", 1)[0]
     (dest / rel).parent.mkdir(parents=True, exist_ok=True)
     (dest / rel).write_text(
-        adoption_record(answers, number, entries, today(), new=new, exclude=exclude)
+        adoption_record(
+            answers, number, entries, today(), new=new, exclude=exclude, dbt=dbt
+        )
     )
-    return [BASELINE, rel]
+    if failed is not None:
+        raise failed
+    return [*written, rel]
 
 
 def platform_refusal(
@@ -383,6 +1133,8 @@ def adopt_refusal(dest: Path, answers: dict, *, new: bool = False) -> str | None
                 " (adopting existing Python repos is out of scope in this chapter)"
             )
         return "the python pack is for new projects only in this release: adopt with no packs (core only)"
+    if "dbt" in answers.get("packs", []):
+        return dbt_refusal(dest, answers)
     return None
 
 
@@ -785,6 +1537,19 @@ def adopt(
             except SystemExit as e:
                 print(f"adopt refused before any change — {e}", file=sys.stderr)
                 return 2
+            dbt = None
+            if "dbt" in answers.get("packs", []):
+                # R1: the answered pins install together (network), checked before any write
+                if err := dbt_ignore_refusal(rendered, dest) or dbt_pin_refusal(
+                    answers
+                ):
+                    print(f"adopt refused before any change — {err}", file=sys.stderr)
+                    return 2
+                # S31: read before copier writes anything; the baselines are counted after write_dbt_framework
+                dbt = {
+                    "dbt_projects": answers["dbt_projects"],
+                    "sources": dbt_sources(dest, answers),
+                }
             add_exclude = bool(hooks) and bool(answers.get("exclude_owned"))
             # with add_exclude, the edit's own outcome replaces this after copier ran
             exclude = "declined" if hooks else "not needed"
@@ -834,9 +1599,11 @@ def adopt(
             else:
                 path.write_bytes(text.encode())
         try:
-            written = write_framework(dest, answers, new=new, exclude=exclude)
-        except (subprocess.CalledProcessError, OSError) as e:
-            detail = (getattr(e, "stderr", None) or str(e)).strip()
+            written = write_framework(dest, answers, new=new, exclude=exclude, dbt=dbt)
+        except (subprocess.CalledProcessError, OSError, ValueError) as e:
+            # a failed make prints its gate errors on stdout (dbt_gates.py) and its own line on stderr
+            output = [getattr(e, n, None) for n in ("stdout", "stderr")]
+            detail = "\n".join(o.strip() for o in output if o and o.strip()) or str(e)
             print(
                 f"writing the framework files failed after copier ran{where}: {detail}. The tree is partly"
                 f" written.{leave}",
@@ -955,6 +1722,8 @@ def validate(answers: dict, packs_dir: Path = PACKS_DIR) -> list[str]:
             )
         elif err := base_branch_error(value):
             errors.append(err)
+    if "dbt" in answers.get("packs", []):
+        errors += dbt_errors(answers)
     return errors
 
 
@@ -1179,6 +1948,16 @@ def _rollback(dest: Path, branch: str) -> None:
     git(dest, "branch", "-D", branch, check=False)
 
 
+def recorded_base_branch_error(answers_file: Path, kept: object) -> str | None:
+    """An unquoted `1.10` loads as the float 1.1: copier would cast it to the wrong branch name "1.1"."""
+    if isinstance(kept, str) and base_branch_error(kept) is None:
+        return None
+    return (
+        f"base_branch in {answers_file.name} is {kept!r}, not a branch name (YAML reads an unquoted 1.10"
+        " as the number 1.1): quote it, or run the update again with --base-branch <name>"
+    )
+
+
 def update(
     dest: Path, ref: str | None, dry_run: bool, base_branch: str | None = None
 ) -> int:
@@ -1261,15 +2040,8 @@ def update(
             )
             return 2
         data["base_branch"] = found
-    elif not isinstance(kept := recorded["base_branch"], str) or base_branch_error(
-        kept
-    ):
-        # an unquoted `1.10` loads as the float 1.1: copier would cast it to the wrong branch name "1.1"
-        print(
-            f"base_branch in {answers_file.name} is {kept!r}, not a branch name (YAML reads an unquoted 1.10"
-            " as the number 1.1): quote it, or run the update again with --base-branch <name>",
-            file=sys.stderr,
-        )
+    elif err := recorded_base_branch_error(answers_file, recorded["base_branch"]):
+        print(err, file=sys.stderr)
         return 2
     cmd = update_argv(ref or f"v{PLUGIN_VERSION}", data)
     # by version, not by answers-file name: a rerun after an aborted run already has the rename committed
@@ -1396,6 +2168,349 @@ def update(
     return 0
 
 
+ADDABLE_PACKS = ("dbt",)  # the python pack is for new projects only (D19)
+
+
+def pack_questions(pack: str) -> set[str]:
+    """The question names of template/packs/<pack>/questions.yml (copier's `_` settings are not questions)."""
+    docs = yaml.load_all(
+        (PACKS_DIR / pack / "questions.yml").read_text(), Loader=_Loader
+    )
+    return {
+        k for d in docs if isinstance(d, dict) for k in d if not str(k).startswith("_")
+    }
+
+
+REBASELINE_COMMAND = (
+    "uv run --script scripts/scaffold/guard.py --rebaseline-pack {pack}"
+)
+
+
+def add_pack_record(
+    answers: dict,
+    pack: str,
+    number: str,
+    entries: int,
+    date: str,
+    dbt: dict,
+    *,
+    rebaselined: bool = True,
+) -> str:
+    """The framework record of `update --add-pack` (Task 10), next to the adoption record. N5: a step that was not
+    taken (`rebaselined` False, `baselines` None) is named with its command."""
+    packs = ", ".join(answers["packs"])
+    guard = (
+        f"- Guard baseline: `{BASELINE}`, rebaselined for pack {pack}"
+        f" (`# rebaselined for pack {pack}`), {entries} baselined suppression(s)."
+        if rebaselined
+        else f"- Guard baseline: `{BASELINE}`, not rebaselined for pack {pack}: run"
+        f" `{REBASELINE_COMMAND.format(pack=pack)}`"
+    )
+    return "\n".join(
+        [
+            f"# {number} — Add the {pack} pack to project-scaffold ({date}, scaffold.py)",
+            "",
+            "**Status:** proposed — the team confirms the tool versions below",
+            "**Supersedes:** —",
+            "**Spec:** project-scaffold, `docs/scaffold/about.md`",
+            "",
+            "## Context",
+            "",
+            (
+                f"The {pack} pack was added to this adopted repository with `scaffold.py update --add-pack {pack}`."
+                " The scaffold judges only what changes after the pack arrives: the pack's rules replace the core"
+                " rule for their file types, so the guard baseline moved the existing suppressions in those files"
+                " to the pack's rules, and the bouncer baselines record today's failures."
+            ),
+            "",
+            "## Choice",
+            "",
+            f"- Packs: {packs}.",
+            guard,
+            *dbt_record_lines(answers, dbt),
+            "",
+            "## Consequences accepted",
+            "",
+            f"- The {pack} gates run in `make scaffold-ci` and `scaffold-ci.yml` from now on.",
+            "- Existing models are not retrofitted: the baselines hold today's debt, and the ratchet stops it growing.",
+            "",
+        ]
+    )
+
+
+def add_pack(
+    dest: Path, pack: str, pack_answers: dict, ref: str | None, dry_run: bool
+) -> int:
+    """`update --add-pack`: add a pack to an adopted repo (Task 10). The update rules, a pre-check of the new owned
+    paths against two previews, copier update on a branch, then the rebaseline, the framework files and the record.
+
+    Exit 0 ok, 1 conflicts left, 2 refused or rolled back (nothing changed), 3 a step after copier failed."""
+    if pack not in ADDABLE_PACKS:
+        print(
+            f"only the {', '.join(ADDABLE_PACKS)} pack can be added to an adopted repo",
+            file=sys.stderr,
+        )
+        return 2
+    answers_file = dest / ANSWERS_FILE
+    # S40: adopted = the answers file exists, as in adopt_refusal
+    if not answers_file.is_file():
+        print(
+            f"{dest} is not adopted ({ANSWERS_FILE} not found): run /scaffold:adopt first",
+            file=sys.stderr,
+        )
+        return 2
+    status = git(dest, "status", "--porcelain", check=False)
+    if status.returncode or status.stdout.strip():
+        print(
+            "the working tree is not clean: commit or stash first (copier refuses to update a dirty tree)",
+            file=sys.stderr,
+        )
+        return 2
+    recorded = yaml.safe_load(answers_file.read_text()) or {}
+    packs = list(recorded.get("packs") or [])
+    if pack in packs:
+        print(
+            f"this repository already has the {pack} pack ({ANSWERS_FILE}): nothing to add",
+            file=sys.stderr,
+        )
+        return 2
+    # N1: the answers hold the pack's questions only; a `packs` key would replace the merged list in copier's data
+    if unknown := sorted(set(pack_answers) - pack_questions(pack)):
+        print(
+            f"{', '.join(unknown)}: not a question of the {pack} pack; the --answers file holds only the"
+            f" pack's answers ({', '.join(sorted(pack_questions(pack)))})",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        project = parse_template_version(str(recorded.get("_commit", "")))
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    if project > parse_template_version(f"v{PLUGIN_VERSION}"):
+        print(
+            f"project is on template v{'.'.join(map(str, project))} but the installed plugin is v{PLUGIN_VERSION}"
+            f" — update the plugin first: {PLUGIN_UPDATE}",
+            file=sys.stderr,
+        )
+        return 2
+    # update()'s C5 fills these in; add-pack takes them as recorded, so an older answers file updates first
+    if missing := [k for k in ("base_branch", "decisions_dir") if k not in recorded]:
+        print(
+            f"{ANSWERS_FILE} has no {' or '.join(missing)}: run /scaffold:update-project first",
+            file=sys.stderr,
+        )
+        return 2
+    # N7: update()'s refusal; add-pack has no --base-branch, so the fix is the update-project run
+    if err := recorded_base_branch_error(answers_file, recorded["base_branch"]):
+        print(err, file=sys.stderr)
+        return 2
+    src = str(recorded.get("_src_path", DEFAULT_SRC))
+    if (
+        ref is None
+        and src.startswith(REMOTE_PREFIXES)
+        and (err := missing_release(src))
+    ):
+        print(err, file=sys.stderr)
+        return 2
+    ref = ref or f"v{PLUGIN_VERSION}"
+    # S39: copier's own `_` keys never go into a --data-file
+    old = {k: v for k, v in recorded.items() if not str(k).startswith("_")}
+    merged = {**old, **pack_answers, "packs": [*packs, pack]}
+    if errors := validate(merged):
+        print("\n".join(errors), file=sys.stderr)
+        return 2
+    if err := dbt_refusal(dest, merged):
+        print(err, file=sys.stderr)
+        return 2
+    if err := dbt_pin_refusal(merged):  # R1: before the renders and any write
+        print(f"add-pack refused before any change — {err}", file=sys.stderr)
+        return 2
+    patterns = skip_patterns(merged)
+    with tempfile.TemporaryDirectory(prefix="scaffold-add-pack-") as tmp:
+        renders = []
+        for name, data in (("old", old), ("new", merged)):
+            (Path(tmp) / f"{name}.json").write_text(json.dumps(data))
+            try:
+                renders.append(
+                    render_preview(
+                        Path(tmp) / f"{name}.json", Path(tmp) / name, ref, src
+                    )
+                )
+            except (subprocess.CalledProcessError, OSError) as e:
+                print(
+                    f"the pre-check render failed with exit code {getattr(e, 'returncode', e)}; nothing was changed"
+                    " (check network access and the template ref)",
+                    file=sys.stderr,
+                )
+                return 2
+        before, rendered = renders
+        seeds = _seed_spec(patterns)
+        added = sorted(set(_files(rendered)) - set(_files(before)) - {ANSWERS_FILE})
+        owned = [r for r in added if not seeds.match_file(r)]
+        if hits := [r for r in owned if (dest / r).exists()]:
+            print(
+                f"add-pack refused before any change — these scaffold-owned paths of the {pack} pack already exist:",
+                *hits,
+                sep="\n  ",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            blocks = [
+                ln
+                for ln in adopt_plan(rendered, dest, patterns)
+                if ln.startswith("block") and ln.split()[1] in ("insert", "create")
+            ]
+        except SystemExit as e:
+            print(f"add-pack refused before any change — {e}", file=sys.stderr)
+            return 2
+        if err := dbt_ignore_refusal(rendered, dest):
+            print(f"add-pack refused before any change — {err}", file=sys.stderr)
+            return 2
+        plan = [
+            *(f"owned  add            {r}" for r in owned),
+            *(
+                f"seed   create         {r}"
+                for r in added
+                if seeds.match_file(r) and not (dest / r).exists()
+            ),
+            *blocks,
+            *dbt_framework_plan(dest, merged),
+            f"framework create  {_record_path(dest, merged, rendered, f'{ADD_PACK_RECORD}-{pack}')}",
+        ]
+        print("\n".join(plan))
+    # S31: read before copier writes anything
+    dbt = {"dbt_projects": merged["dbt_projects"], "sources": dbt_sources(dest, merged)}
+    # S40: a list answer goes to --data as JSON, which copier reads as YAML
+    data = {
+        k: json.dumps(v) if isinstance(v, (list, dict)) else v
+        for k, v in {
+            **pack_answers,
+            "packs": merged["packs"],
+        }.items()  # N1: the merged packs last
+    }
+    cmd = update_argv(ref, data)
+    if dry_run:
+        print(dest, " ".join(cmd))
+        return 0
+    # the rollback switches back by name (`switch -`), which a detached HEAD does not have
+    if git(dest, "symbolic-ref", "-q", "HEAD", check=False).returncode:
+        print(
+            "HEAD is detached: switch to a branch first (the update branch starts from it)",
+            file=sys.stderr,
+        )
+        return 2
+    # again after the slow renders: the rollback's reset and clean rely on a clean tree here
+    if git(dest, "status", "--porcelain").stdout.strip():
+        print(
+            "the working tree is not clean: commit or stash first (copier refuses to update a dirty tree)",
+            file=sys.stderr,
+        )
+        return 2
+    branch = f"scaffold-update-{timestamp()}"
+    if git(dest, "switch", "-c", branch, check=False).returncode:
+        print(
+            f"could not create branch {branch} (it may already exist)", file=sys.stderr
+        )
+        return 2
+    print(f"created branch {branch}")
+    try:
+        rc = subprocess.run(cmd, cwd=dest, check=False).returncode
+    except OSError as e:
+        print(f"could not run {cmd[0]} ({e})", file=sys.stderr)
+        rc = None
+    if rc != 0:
+        # the tree was clean on this commit just before the branch: every untracked file is copier's
+        git(dest, "clean", "-fdq", check=False)
+        _rollback(dest, branch)
+        print(
+            f"copier update failed{f' (exit {rc})' if rc is not None else ''}; its output is above. The add-pack"
+            f" was rolled back: branch {branch} is gone and nothing was changed",
+            file=sys.stderr,
+        )
+        return 2
+    hits = conflict_scan(dest)
+    if hits:
+        print(
+            "the update left conflicts; resolve them, then run make scaffold-guard:",
+            *hits,
+            sep="\n  ",
+        )
+    leave = (
+        f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
+    )
+    # step 5, in order: A18's rebaseline, the seeds, the bouncer baselines, the record. N5: a failed step leaves
+    # the record naming what was not taken, and the exit-3 message the commands that are left, in order. Every
+    # failure is shown, and the framework files on disk are listed even when a step after them failed.
+    failures: list[Exception] = []
+    left: list[str] = []
+    framework = [
+        *_dbt_seeds(dest, merged),
+        *(_in(p, BOUNCER_BASELINE) for p in merged["dbt_projects"]),
+    ]
+    written: list[str] = []
+    rebaselined = False
+    try:
+        rebaseline_guard(dest, pack)
+        rebaselined = True
+    except (subprocess.CalledProcessError, OSError) as e:
+        failures.append(e)
+        left.append(REBASELINE_COMMAND.format(pack=pack))
+    try:
+        if rebaselined:
+            written, dbt, dbt_failed = write_dbt_pack_files(dest, merged, dbt)
+            failures += [dbt_failed] if dbt_failed else []
+        else:  # the bouncer baseline needs the seeded dbt-bouncer.yml when the user runs it later
+            written, dbt = write_dbt_seeds(dest, merged), {**dbt, "baselines": None}
+    except (subprocess.CalledProcessError, OSError, ValueError) as e:
+        failures.append(e)
+        written = [r for r in framework if (dest / r).is_file()]
+        dbt = {**dbt, "baselines": None}
+    if dbt["baselines"] is None:
+        left.append(f"make {BOUNCER_BASELINE_TARGET}")
+    rel: str | None = _record_path(dest, merged, name=f"{ADD_PACK_RECORD}-{pack}")
+    try:
+        text = add_pack_record(
+            merged,
+            pack,
+            Path(rel).name.split("-", 1)[0],
+            baseline_entries(dest / BASELINE),
+            today(),
+            dbt,
+            rebaselined=rebaselined,
+        )
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        (dest / rel).write_text(text)
+    except (OSError, ValueError) as e:
+        failures.append(e)
+        rel = None
+    for path in [*written, *([rel] if rel else [])]:
+        print(f"framework wrote   {path}")
+    if failures:
+        details = []
+        for failed in failures:
+            output = [getattr(failed, n, None) for n in ("stdout", "stderr")]
+            details.append(
+                "\n".join(o.strip() for o in output if o and o.strip()) or str(failed)
+            )
+        first = " (resolve the conflicts first)" if hits else ""
+        print(
+            f"a step after the copier update failed on branch {branch}: {'; '.join(details)}. The tree is partly"
+            f" written.{' The record names the steps not taken.' if rel else ''}",
+            *(
+                [f"the steps left, in this order{first}:", *(f"  {c}" for c in left)]
+                if left
+                else []
+            ),
+            leave.strip(),
+            sep="\n",
+            file=sys.stderr,
+        )
+        return COPIER_FAILED
+    return 1 if hits else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1428,6 +2543,16 @@ def main(argv: list[str] | None = None) -> int:
         "--base-branch",
         help="the branch pull requests merge into; replaces a recorded answer",
     )
+    upd.add_argument(
+        "--add-pack",
+        choices=ADDABLE_PACKS,
+        help="add this pack to an adopted repo (needs --answers with the pack's answers)",
+    )
+    upd.add_argument(
+        "--answers",
+        type=Path,
+        help="with --add-pack: a JSON file of the pack's answers",
+    )
     for name in ("personal-skill", "detect"):
         sub.add_parser(name).add_argument("--dest", type=Path, required=True)
     args = ap.parse_args(argv)
@@ -1448,6 +2573,7 @@ def main(argv: list[str] | None = None) -> int:
                     "base_branch": detect_base_branch(args.dest),
                     "formatter_hooks": team_formatter_hooks(args.dest),
                     "precommit_exclude": team_precommit(args.dest).get("exclude"),
+                    "dbt": detect_dbt(args.dest),
                 }
             )
         )
@@ -1457,6 +2583,13 @@ def main(argv: list[str] | None = None) -> int:
         print(err, file=sys.stderr)
         return 2
     if args.cmd == "update":
+        if args.add_pack:
+            if args.answers is None or args.base_branch is not None:
+                ap.error("--add-pack needs --answers, and takes no --base-branch")
+            pack_answers = json.loads(args.answers.read_text())
+            return add_pack(
+                args.dest, args.add_pack, pack_answers, args.ref, dry_run=args.dry_run
+            )
         return update(args.dest, args.ref, args.dry_run, args.base_branch)
 
     answers = json.loads(args.answers.read_text())
@@ -1468,6 +2601,9 @@ def main(argv: list[str] | None = None) -> int:
             "new needs at least one pack; a core-only scaffold is an adopt (/scaffold:adopt)",
             file=sys.stderr,
         )
+        return 2
+    if args.cmd == "new" and "dbt" in answers["packs"]:  # C8
+        print("new dbt projects: not yet; adopt an existing dbt repo", file=sys.stderr)
         return 2
     remote = args.src.startswith(REMOTE_PREFIXES)
     if answers.get("audience") == "client" and not remote and not args.allow_local_src:

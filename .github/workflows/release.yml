@@ -8,7 +8,7 @@ permissions: {}
 concurrency: {group: "${{ github.workflow }}", cancel-in-progress: false}
 jobs:
   verify:
-    name: verify (make ci + make e2e)
+    name: verify (make ci + make test-serial + make e2e)
     # releases only from main: a dispatch on any other branch would tag an unmerged commit
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -22,6 +22,7 @@ jobs:
       - run: git config --global user.email ci@local && git config --global user.name ci
       - run: uv sync --locked
       - run: make ci
+      - run: make test-serial
       - run: make e2e
   release:
     name: create GitHub release

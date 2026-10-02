@@ -1,0 +1,7 @@
+- **No dbt-project-evaluator.** It builds models in the warehouse, and its findings are warnings. Trigger: its checks run without a warehouse.
+- **No `dbt check` on adopt.** It has no baseline, so old debt would fail every pull request. Trigger: `dbt check` gains a baseline.
+- **No column-level check in the free gates.** It needs warehouse metadata. Trigger: the warehouse tier (v0.4.0).
+- **No offline guarantee when packages are declared.** The first `dbt deps` needs network; later runs use the cache. Trigger: `dbt deps` installs from the lock without network.
+{%- if sql_formatter == 'sqlfluff' %}
+- **No lint of package-macro calls under sqlfluff (`ignore = templating`).** The jinja templater cannot resolve package macros without the warehouse-bound dbt templater. Trigger: sqlfluff gains a free dbt-aware templater.
+{%- endif %}

@@ -7,9 +7,16 @@ from pathlib import Path
 
 import pytest
 import yaml
-from helpers import REPO, load_module, render
+from helpers import DBT_ANSWERS, REPO, load_module, render
 
 GUARD = "scripts/scaffold/guard.py"
+
+
+# S47: the bouncer remedy is the dbt pack's (Task 7 passes it from dbt_gates.py); core guard.py names no pack tool
+BOUNCER_REMEDY_TEXT = (
+    "run make scaffold-dbt-bouncer-baseline",
+    "fix the new dbt-bouncer failure instead of baselining it",
+)
 
 
 def load(proj: Path):
@@ -61,6 +68,37 @@ def test_the_scaffold_scripts_pass_the_rendered_projects_own_ruff(_rendered):
         check=False,
     )
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_a_python_and_dbt_render_passes_its_own_ruff_on_the_scaffold_scripts(tmp_path):
+    """J1: with both packs, the python lint gate examines dbt_gates.py, which merges os.environ into the tool env
+    (S20). The rendered ruff.toml exempts scripts/scaffold/** from the os.environ ban (TID251)."""
+    p = render(tmp_path / "p", sync=True, **{**DBT_ANSWERS, "packs": ["python", "dbt"]})
+    ruff = yaml.safe_load((REPO / "template/pins.yml").read_text())["ruff_version"][
+        "default"
+    ]
+    scripts = sorted(
+        str(f.relative_to(p)) for f in (p / "scripts/scaffold").glob("*.py")
+    )
+    assert "scripts/scaffold/dbt_gates.py" in scripts  # the scan covers the dbt script
+    # K8: the python lint gate runs both ruff check and ruff format --check
+    for command in (["check"], ["format", "--check"]):
+        r = subprocess.run(
+            [
+                "uvx",
+                f"ruff@{ruff}",
+                *command,
+                "--no-cache",
+                "--config",
+                "ruff.toml",
+                *scripts,
+            ],
+            cwd=p,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r.returncode == 0, (command, r.stdout + r.stderr)
 
 
 def add_rule(proj: Path, line: str) -> None:
@@ -779,3 +817,286 @@ def test_cli_baseline_and_prune_commands(proj):
     assert pruned.returncode == 0 and "pruned 1" in pruned.stdout
     check = run("--base-branch", "main")
     assert check.returncode == 0 and "ratchet: skipped" in check.stdout
+
+
+@pytest.mark.parametrize(
+    "before, with_origin, want_ref",
+    [
+        (None, True, "origin/main"),
+        ("0" * 40, True, "origin/main"),
+        ("HEAD", True, "HEAD"),
+        ("no-such-ref", True, "origin/main"),
+        (None, False, "main"),
+    ],
+)
+def test_inputs_and_guard_resolve_the_same_base(proj, before, with_origin, want_ref):
+    """origin/main, main and HEAD are three distinct commits, so each case has one right answer."""
+    _repo_with_base(proj, baseline_at_base=True)
+    if with_origin:
+        tip = subprocess.run(
+            [*G, "commit-tree", "HEAD^{tree}", "-p", "main", "-m", "origin"],
+            cwd=proj,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/origin/main", tip], cwd=proj, check=True
+        )
+    guard = load(proj)
+    shas = {r: guard._commit_of(proj, r) for r in ("origin/main", "main", "HEAD")}
+    assert len({shas["main"], shas["HEAD"], shas["origin/main"]} - {None}) == (
+        3 if with_origin else 2
+    )
+    inputs = load_module(proj / "scripts/scaffold/inputs.py", "inputs_parity")
+    assert inputs.resolve_base(proj, "main", before) == guard._commit_of(proj, want_ref)
+
+
+DBT_RULES = (REPO / "template/packs/dbt/guard-suppressions.lines").read_text()
+
+
+def _with_dbt_rules(proj):
+    (proj / "scripts/scaffold/guard-suppressions.lines").write_text(DBT_RULES)
+
+
+def _add_pack_on_feature(proj, pack: str) -> None:
+    """S5: case 4b reads `packs` from the answers file at HEAD (the working tree) and at the base."""
+    f = proj / ".copier-answers.scaffold.yml"
+    assert (
+        "packs:\n- python\n" in f.read_text()
+    )  # the render's answers file, committed on main
+    f.write_text(f.read_text().replace("packs:\n", f"packs:\n- {pack}\n", 1))
+
+
+@pytest.mark.parametrize(
+    ("line", "rule"),
+    [
+        ("select 1 -- noqa: CP01 why: x until: y", "sql-noqa-trailing"),
+        ("select 1 -- noqa", "sql-noqa"),
+        ("select 1 -- noqa: CP01", "sql-noqa"),
+        ("select 1 {# noqa #}", "sql-jinja-noqa"),
+    ],
+)
+def test_dbt_rules_reject(proj, line, rule):
+    _with_dbt_rules(proj)
+    (proj / "models").mkdir()
+    (proj / "models/m.sql").write_text(line + "\n")
+    assert [v.rule for v in load(proj).suppression_violations(proj)] == [rule]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "select 1 /* why: x until: y */ -- noqa: CP01",
+        "select 1 /* why: x until: y */ -- noqa: disable=CP01",
+        "select 1 -- noqa: enable=all",
+        "select 1 /* why: x until: y */ -- noqa: CP01, LT01",
+    ],
+)
+def test_dbt_rules_accept(proj, line):  # presence sibling of the rejects
+    _with_dbt_rules(proj)
+    (proj / "models").mkdir()
+    (proj / "models/m.sql").write_text(line + "\n")
+    assert load(proj).suppression_violations(proj) == []
+
+
+def test_rebaseline_pack_moves_sql_debt_to_the_pack_rule_and_the_ratchet_passes(proj):
+    (proj / "models").mkdir()
+    (proj / "models/m.sql").write_text(
+        "select 1 -- noqa\nselect 2 -- noqa: CP01 why: a until: b\n"
+    )
+    _repo_with_base(
+        proj, baseline_at_base=True
+    )  # core rule: one bare noqa baselined, the why/until line passes
+    _with_dbt_rules(proj)
+    _add_pack_on_feature(proj, "dbt")
+    g = load(proj)
+    assert (
+        g.rebaseline_pack(proj, "dbt") == 2
+    )  # the trailing-text line is new debt under the dbt rule
+    assert g.check_suppressions(proj) == []
+    ok, msg = g.ratchet(proj, "main")
+    assert ok and "re-baselined for pack dbt by this change" in msg
+
+
+@pytest.mark.parametrize("pack", ["python", "x"])
+def test_a_rebaselined_line_for_a_pack_not_added_by_this_change_does_not_pass_growth(
+    proj, pack
+):
+    """S5: `python` is in `packs` at the base and at HEAD, `x` in neither: case 4b skips both, case 7 fails."""
+    _repo_with_base(proj, baseline_at_base=True, entries=1)
+    f = proj / ".scaffold/guard.baseline"
+    f.write_text(f.read_text() + f"# rebaselined for pack {pack}\n")
+    _grow(f, "scripts/new.py")
+    ok, msg = load(proj).ratchet(proj, "main")
+    assert not ok and "grew from 1 to 2 baselined suppressions" in msg
+
+
+def test_prune_and_a_second_rebaseline_keep_the_rebaselined_line(proj):
+    """S8: format_baseline carries the `# rebaselined for pack` lines over, once each."""
+    (proj / "models").mkdir()
+    (proj / "models/m.sql").write_text("select 1 -- noqa\nselect 2 -- noqa\n")
+    load(proj).write_baseline(proj)
+    _with_dbt_rules(proj)
+    g = load(proj)
+    assert g.rebaseline_pack(proj, "dbt") == 2
+    (proj / "models/m.sql").write_text("select 1 -- noqa\n")
+    assert g.prune_baseline(proj) == 1
+    assert g.rebaseline_pack(proj, "dbt") == 1
+    lines = (proj / ".scaffold/guard.baseline").read_text().splitlines()
+    assert lines[0].startswith("# guard baseline")
+    assert lines.count("# rebaselined for pack dbt") == 1
+    assert g.check_suppressions(proj) == []
+
+
+def test_rebaseline_pack_refuses_without_a_baseline(proj):
+    with pytest.raises(SystemExit, match="run make scaffold-guard-baseline"):
+        load(proj).rebaseline_pack(proj, "dbt")
+
+
+def test_cli_rebaseline_pack(proj, monkeypatch, capsys):
+    (proj / "models").mkdir()
+    (proj / "models/m.sql").write_text("select 1 -- noqa\n")
+    g = load(proj)
+    g.write_baseline(proj)
+    _with_dbt_rules(proj)
+    monkeypatch.chdir(proj)
+    assert g.main(["--rebaseline-pack", "dbt"]) == 0
+    assert "for pack dbt: 1 baselined suppression(s)" in capsys.readouterr().out
+
+
+def test_ratchet_on_a_bouncer_baseline(proj):
+    f = proj / "jaffle/.dbt-bouncer-baseline.json"
+    f.parent.mkdir()
+    f.write_text(json.dumps({"version": 1, "failures": [{"fingerprint": "a::m.x"}]}))
+    _repo_with_base(proj, baseline_at_base=False)
+    subprocess.run([*G, "checkout", "-q", "main"], cwd=proj, check=True)
+    _commit(proj, "bouncer baseline on main")
+    subprocess.run([*G, "checkout", "-q", "feature"], cwd=proj, check=True)
+    subprocess.run([*G, "merge", "-q", "main"], cwd=proj, check=True)
+    f.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "failures": [{"fingerprint": "a::m.x"}, {"fingerprint": "b::m.y"}],
+            }
+        )
+    )
+    g = load(proj)
+    ok, msg = g.ratchet(
+        proj,
+        "main",
+        path=Path("jaffle/.dbt-bouncer-baseline.json"),
+        total=g.bouncer_total,
+        noun="baselined bouncer failures",
+        remedy=g.Remedy(*BOUNCER_REMEDY_TEXT),
+    )
+    assert not ok and "grew from 1 to 2 baselined bouncer failures" in msg
+    assert "why: and until:" not in msg  # S6: no guard advice for a bouncer baseline
+
+
+@pytest.mark.parametrize(
+    ("setup", "ok_want", "text"),
+    [
+        ("add_on_feature", True, "added by this change"),
+        ("delete_on_feature", False, "was deleted"),
+        ("unresolvable_base", False, "cannot verify"),
+        ("missing_everywhere", False, "make scaffold-dbt-bouncer-baseline"),
+    ],
+)
+def test_bouncer_ratchet_adoption_deleted_and_unresolvable(proj, setup, ok_want, text):
+    """Spec §2.3 "Bouncer ratchet": the seven cases per dbt project, at least growth, adoption, deleted, unresolvable."""
+    rel = Path("jaffle/.dbt-bouncer-baseline.json")
+    body = json.dumps({"version": 1, "failures": []})
+    if setup not in ("add_on_feature", "missing_everywhere"):
+        (proj / rel).parent.mkdir()
+        (proj / rel).write_text(body)
+    _repo_with_base(proj, baseline_at_base=False)
+    if setup == "add_on_feature":
+        (proj / rel).parent.mkdir()
+        (proj / rel).write_text(body)
+    if setup == "delete_on_feature":
+        (proj / rel).unlink()
+    g = load(proj)
+    base = "trunk" if setup == "unresolvable_base" else "main"
+    ok, msg = g.ratchet(
+        proj,
+        base,
+        path=rel,
+        total=g.bouncer_total,
+        noun="baselined bouncer failures",
+        remedy=g.Remedy(*BOUNCER_REMEDY_TEXT),
+    )
+    assert ok is ok_want and text in msg
+
+
+def test_the_pack_adding_change_still_fails_growth_outside_the_pack_files(proj):
+    """G1: case 4b exempts only the pack-covered entries; a new bare .py noqa in the same change goes through case 7."""
+    (proj / "models").mkdir()
+    (proj / "models/m.sql").write_text(
+        "select 1 -- noqa\nselect 2 -- noqa: CP01 why: a until: b\n"
+    )
+    _repo_with_base(proj, baseline_at_base=True)
+    _with_dbt_rules(proj)
+    _add_pack_on_feature(proj, "dbt")
+    (proj / "scripts/new.py").write_text(f"x = 1  {_noqa()}\n")
+    g = load(proj)
+    g.rebaseline_pack(proj, "dbt")
+    _grow(proj / ".scaffold/guard.baseline", "scripts/new.py")
+    ok, msg = g.ratchet(proj, "main")
+    assert not ok and "grew from 0 to 1 baselined suppressions" in msg
+    # fix re-review 1 Minor 2: the counts are partial totals, and the message says which part
+    assert "(outside the files of pack dbt)" in msg
+
+
+def test_rebaseline_pack_refuses_without_a_pack_rule(proj, monkeypatch):
+    """G2: the python pack ships no rule, so nothing moves and no marker is written."""
+    g = load(proj)
+    g.write_baseline(proj)
+    before = (proj / ".scaffold/guard.baseline").read_text()
+    with pytest.raises(SystemExit, match="no pack rule"):
+        g.rebaseline_pack(proj, "python")
+    monkeypatch.chdir(proj)
+    with pytest.raises(SystemExit) as cli:
+        g.main(["--rebaseline-pack", "python"])
+    assert cli.value.code not in (0, None)  # a string code: the interpreter exits 1
+    assert (proj / ".scaffold/guard.baseline").read_text() == before
+
+
+@pytest.mark.parametrize("body", ["not json", '{"version": 1}', "[1]"])
+def test_an_unreadable_bouncer_baseline_is_a_red_ratchet_message(proj, body):
+    """G3: a malformed bouncer baseline fails the ratchet with a message naming the file, not a traceback."""
+    rel = Path("jaffle/.dbt-bouncer-baseline.json")
+    (proj / rel).parent.mkdir()
+    (proj / rel).write_text(json.dumps({"version": 1, "failures": []}))
+    _repo_with_base(proj, baseline_at_base=False)
+    (proj / rel).write_text(body)
+    g = load(proj)
+    ok, msg = g.ratchet(
+        proj,
+        "main",
+        path=rel,
+        total=g.bouncer_total,
+        noun="baselined bouncer failures",
+        remedy=g.Remedy(*BOUNCER_REMEDY_TEXT),
+    )
+    assert not ok and f"ratchet: cannot read {rel}" in msg
+
+
+def test_a_marker_already_at_the_base_does_not_pass_growth(proj):
+    """G4: the marker must be new in this change; one the base already has leaves the growth to case 7."""
+    _repo_with_base(proj, baseline_at_base=True, entries=1)
+    f = proj / ".scaffold/guard.baseline"
+    subprocess.run([*G, "checkout", "-q", "main"], cwd=proj, check=True)
+    f.write_text(f.read_text() + "# rebaselined for pack dbt\n")
+    _commit(proj, "marker on main")
+    subprocess.run([*G, "checkout", "-q", "feature"], cwd=proj, check=True)
+    subprocess.run([*G, "merge", "-q", "main"], cwd=proj, check=True)
+    _with_dbt_rules(proj)
+    _add_pack_on_feature(proj, "dbt")
+    _grow(f, "models/new.sql")
+    ok, msg = load(proj).ratchet(proj, "main")
+    assert not ok and "grew from 1 to 2 baselined suppressions" in msg
+    assert (
+        "outside the files" not in msg
+    )  # no exemption: the full totals, the default message

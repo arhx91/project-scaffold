@@ -81,7 +81,7 @@ pkg:
 packs:
   type: str
   multiselect: true
-  choices: [python]
+  choices: [python, dbt]
   default: [python]
 audience:
   type: str

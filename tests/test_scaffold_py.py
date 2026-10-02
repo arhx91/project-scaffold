@@ -10,6 +10,7 @@ import yaml
 from copier import run_copy
 from helpers import (
     BASE_ANSWERS,
+    DBT_ANSWERS,
     PRETTIER,
     REPO,
     load_module,
@@ -331,6 +332,10 @@ def _no_network(monkeypatch):
         raise AssertionError(f"unexpected ls-remote {url} {tag}")
 
     monkeypatch.setattr(sc, "ls_remote_tag", refuse)
+    # R1: the dbt pin check resolves through uvx; here every pin resolves, and a test that needs a failure fakes one
+    monkeypatch.setattr(
+        sc, "PIN_RUN", lambda argv, cwd: subprocess.CompletedProcess(argv, 0, "", "")
+    )
 
 
 def _fake_ls_remote(monkeypatch, rc: int) -> list[tuple[str, str]]:
@@ -693,6 +698,254 @@ def test_base_branch_validation_matches_copier(tmp_path, value):
 
 
 @pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (
+            {"engine": "v2-oss", "dbt_adapter": "postgres", "dbt_version": "2.0.5"},
+            "engine v2-oss has no postgres adapter",
+        ),
+        (
+            {"engine": "v2-oss", "dbt_adapter": "fabric", "dbt_version": "2.0.5"},
+            "engine v2-oss has no fabric adapter",
+        ),
+        ({"orchestration": "platform"}, "orchestration platform ships in v0.4.0"),
+        (
+            {"dbt_projects": ["../x"]},
+            "dbt_projects entries are relative folders inside the repo",
+        ),
+        (
+            {"dbt_projects": ["/abs"]},
+            "dbt_projects entries are relative folders inside the repo",
+        ),
+        (
+            {"dbt_projects": ["a/../b"]},
+            "dbt_projects entries are relative folders inside the repo",
+        ),
+        ({"dbt_projects": [".", "."]}, "dbt_projects lists '.' twice"),
+        ({"dbt_projects": []}, "dbt_projects needs at least one folder"),
+        (
+            {"dbt_projects": ["-x"]},
+            "dbt_projects entries cannot start with - (a command would read the folder as an option)",
+        ),
+        ({"dbt_version": "1.12"}, "dbt_version must be an exact version X.Y.Z"),
+        (
+            {"dbt_adapter_version": ""},
+            "dbt_adapter_version must be an exact version X.Y.Z",
+        ),
+        (
+            {"dbt_bouncer_version": "4.0"},
+            "dbt_bouncer_version must be an exact version X.Y.Z",
+        ),
+        (
+            {"sql_formatter_version": "latest"},
+            "sql_formatter_version must be an exact version X.Y.Z",
+        ),
+        # S18: the engine and the dbt major version agree
+        (
+            {"engine": "v2-oss", "dbt_version": "1.12.5", "dbt_adapter_version": ""},
+            "engine v2-oss needs a 2.x dbt_version, not 1.12.5",
+        ),
+        ({"dbt_version": "2.0.5"}, "engine v1 needs a 1.x dbt_version, not 2.0.5"),
+    ],
+)
+def test_validate_refuses_bad_dbt_answers(change, error):
+    assert error in sc.validate({**BASE_ANSWERS, **DBT_ANSWERS, **change})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"engine": "v2-oss", "dbt_version": "2.0.5", "dbt_adapter_version": ""},
+        {"engine": "v2-oss", "dbt_adapter": "databricks", "dbt_version": "2.0.5"},
+        {"dbt_projects": ["transform", "projects/core"]},
+    ],
+)
+def test_validate_accepts_the_dbt_answers(change):  # presence sibling
+    assert sc.validate({**BASE_ANSWERS, **DBT_ANSWERS, **change}) == []
+
+
+def test_v2_oss_adapters_are_dbt_adapters():
+    """0005 P6: dbt-oss 2.0.5 parses these four; postgres and fabric stay v1-only."""
+    assert sc.V2_OSS_ADAPTERS == {"bigquery", "snowflake", "duckdb", "databricks"}
+    assert sc.V2_OSS_ADAPTERS < sc.DBT_ADAPTERS
+
+
+def test_dbt_adapters_match_the_copier_choices():
+    from helpers import load_yaml_docs
+
+    docs = load_yaml_docs(PACKS / "dbt/questions.yml")
+    assert set(docs[0]["dbt_adapter"]["choices"]) == sc.DBT_ADAPTERS
+
+
+# (engine, dbt_version): the X.Y.Z form, and S18's major version per engine
+DBT_VERSION_ACCEPTED = [("v1", "1.12.5"), ("v2-oss", "2.0.5")]
+
+
+@pytest.mark.parametrize(
+    ("engine", "value"),
+    [
+        *DBT_VERSION_ACCEPTED,
+        ("v1", "1.12"),
+        (
+            "v1",
+            "1.12.5\n",
+        ),  # regex_search is re.search: `$` would accept a trailing newline
+        ("v1", "v1.12.5"),
+        ("v1", "2.0.5"),
+        ("v2-oss", "1.12.5"),
+    ],
+)
+def test_dbt_version_validation_matches_copier(tmp_path, engine, value):
+    """Parity: scaffold.py refuses exactly what copier's dbt_version validator refuses."""
+    answers = {
+        **DBT_ANSWERS,
+        "engine": engine,
+        "dbt_version": value,
+        "dbt_adapter_version": "" if engine == "v2-oss" else "1.11.0",
+    }
+    try:
+        render(tmp_path / "p", **answers)
+        copier_ok = True
+    except ValueError as e:  # copier's non-interactive validator failure
+        assert "Validation error for question 'dbt_version'" in str(e)
+        copier_ok = False
+    assert copier_ok == ((engine, value) in DBT_VERSION_ACCEPTED)
+    assert (sc.validate({**BASE_ANSWERS, **answers}) == []) == copier_ok
+
+
+@pytest.mark.parametrize(
+    ("engine", "value", "ok"),
+    [
+        ("v1", "1.11.0", True),
+        ("v2-oss", "", True),
+        ("v1", "", False),
+        ("v2-oss", "1.11", False),
+    ],
+)
+def test_dbt_adapter_version_validation_matches_copier(tmp_path, engine, value, ok):
+    """Parity: an empty adapter version passes only on v2-oss, where dbt-oss ships its adapters."""
+    answers = {
+        **DBT_ANSWERS,
+        "engine": engine,
+        "dbt_version": "2.0.5" if engine == "v2-oss" else "1.12.5",
+        "dbt_adapter_version": value,
+    }
+    try:
+        render(tmp_path / "p", **answers)
+        copier_ok = True
+    except ValueError as e:
+        assert "Validation error for question 'dbt_adapter_version'" in str(e)
+        copier_ok = False
+    assert copier_ok == ok
+    assert (sc.validate({**BASE_ANSWERS, **answers}) == []) == copier_ok
+
+
+def _dbt_parity(tmp_path, question: str, change: dict, ok: bool) -> None:
+    """H1 parity: copier refuses (so a plain `copier update -d` cannot bypass validate()) exactly what validate()
+    refuses, with the same message."""
+    answers = {**DBT_ANSWERS, **change}
+    errors = sc.validate({**BASE_ANSWERS, **answers})
+    try:
+        render(tmp_path / "p", **answers)
+        copier_error = None
+    except ValueError as e:  # copier's non-interactive validator failure
+        copier_error = str(e)
+        assert f"Validation error for question '{question}'" in copier_error
+    # absolute expectation too: parity alone stays green if both validators drift together
+    assert (copier_error is None) == ok
+    assert (errors == []) == ok
+    if not ok:
+        assert any(err in copier_error for err in errors), (errors, copier_error)
+
+
+V2_OSS = {"engine": "v2-oss", "dbt_version": "2.0.5", "dbt_adapter_version": ""}
+
+
+@pytest.mark.parametrize(
+    ("change", "ok"),
+    [
+        ({**V2_OSS, "dbt_adapter": "postgres"}, False),
+        ({**V2_OSS, "dbt_adapter": "fabric"}, False),
+        ({**V2_OSS, "dbt_adapter": "databricks"}, True),
+        ({**V2_OSS, "dbt_adapter": "bigquery"}, True),
+        ({"dbt_adapter": "postgres"}, True),  # v1 has every adapter
+    ],
+)
+def test_dbt_adapter_validation_matches_copier(tmp_path, change, ok):
+    _dbt_parity(tmp_path, "dbt_adapter", change, ok)
+
+
+@pytest.mark.parametrize(
+    ("projects", "ok"),
+    [
+        (["."], True),
+        (["transform", "projects/core", "my.proj", "a_b-c"], True),
+        ([".", "transform"], True),
+        (["/abs"], False),  # absolute
+        (["../x"], False),  # `..` segment
+        (["a/../b"], False),
+        (["transform/"], False),  # trailing slash
+        (["a//b"], False),  # empty segment
+        (["./x"], False),  # `.` only as the whole entry
+        ([".", "."], False),  # duplicate
+        (["x", "y", "x"], False),
+        (["a b"], False),  # bad character
+        (["x'y"], False),
+        (["x(y)"], False),
+        (["-x"], False),  # a leading `-` reads as an option on a command line
+        (["transform", "--help"], False),
+        (["a/-b"], True),  # sibling: only the first character
+        ([], False),
+    ],
+)
+def test_dbt_projects_validation_matches_copier(tmp_path, projects, ok):
+    _dbt_parity(tmp_path, "dbt_projects", {"dbt_projects": projects}, ok)
+
+
+@pytest.mark.parametrize(
+    ("question", "value", "ok"),
+    [
+        ("dbt_bouncer_version", "4.0.0", True),
+        ("dbt_bouncer_version", "4.0", False),
+        ("dbt_bouncer_version", "4.0.0\n", False),
+        ("sql_formatter_version", "4.3.0", True),
+        ("sql_formatter_version", "latest", False),
+        ("sql_formatter_version", "v4.3.0", False),
+    ],
+)
+def test_tool_version_validation_matches_copier(tmp_path, question, value, ok):
+    _dbt_parity(tmp_path, question, {question: value}, ok)
+
+
+def test_new_refuses_the_dbt_pack(tmp_path, capsys):
+    answers = tmp_path / "a.json"
+    answers.write_text(json.dumps({**BASE_ANSWERS, **DBT_ANSWERS}))
+    assert (
+        sc.main(
+            [
+                "new",
+                "--answers",
+                str(answers),
+                "--dest",
+                str(tmp_path / "p"),
+                "--ref",
+                "HEAD",
+                "--src",
+                str(REPO),
+                "--allow-local-src",
+            ]
+        )
+        == 2
+    )
+    assert (
+        "new dbt projects: not yet; adopt an existing dbt repo"
+        in capsys.readouterr().err
+    )
+    assert not (tmp_path / "p").exists()
+
+
+@pytest.mark.parametrize(
     ("dirs", "want"),
     [
         ([], "docs/decisions"),
@@ -721,6 +974,7 @@ def test_detect_subcommand_prints_json(tmp_path, capsys):
         "base_branch": None,
         "formatter_hooks": [],
         "precommit_exclude": None,
+        "dbt": None,
     }
 
 
@@ -2874,3 +3128,1306 @@ def test_update_at_the_plugin_version_records_a_renamed_base_branch(
     changed = set(_git_out(proj, "diff", "--name-only", "HEAD").splitlines())
     assert changed == {".copier-answers.scaffold.yml", *depends}
     assert _git_out(proj, "ls-files", "--others", "--exclude-standard") == ""
+
+
+# --- v0.3.0: detect the dbt answers, with the team's pins first (Task 8) -----------------------------------
+
+
+def _dbt_repo(tmp_path, *, lock="", precommit="", profiles=""):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "dbt_project.yml").write_text("name: jaffle\nprofile: jaffle\n")
+    for name, text in (
+        ("uv.lock", lock),
+        (".pre-commit-config.yaml", precommit),
+        ("profiles.yml", profiles),
+    ):
+        if text:
+            (tmp_path / name).write_text(text)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+LOCK = "".join(
+    f'[[package]]\nname = "{n}"\nversion = "{v}"\n\n'
+    for n, v in [
+        ("dbt-core", "1.10.13"),
+        ("dbt-bigquery", "1.10.2"),
+        ("dbt-bouncer", "1.25.0"),
+        ("shandy-sqlfmt", "0.28.2"),
+    ]
+)
+SQLFMT_HOOK = "repos:\n  - repo: https://github.com/tconbeer/sqlfmt\n    rev: v0.21.3\n    hooks:\n      - id: sqlfmt\n"
+
+
+def test_detect_dbt_uses_the_team_pins_and_names_their_sources(tmp_path):
+    d = sc.detect_dbt(_dbt_repo(tmp_path, lock=LOCK, precommit=SQLFMT_HOOK))
+    assert (d["dbt_adapter"], d["dbt_version"], d["dbt_adapter_version"]) == (
+        "bigquery",
+        "1.10.13",
+        "1.10.2",
+    )
+    assert (d["sql_formatter"], d["sql_formatter_version"]) == (
+        "sqlfmt",
+        "0.21.3",
+    )  # the hook rev wins (A12)
+    assert d["dbt_bouncer_version"] == "1.25.0"
+    assert d["sources"]["sql_formatter_version"] == "team .pre-commit-config.yaml"
+    assert d["sources"]["dbt_version"] == "team uv.lock"
+    assert d["notes"] == []  # presence sibling of the L2 notes tests
+
+
+BOUNCER_HOOK = (
+    "repos:\n  - repo: https://github.com/godatadriven/dbt-bouncer\n    rev: v1.25.0\n"
+    "    hooks:\n      - id: dbt-bouncer\n"
+)
+
+
+def test_detect_dbt_reads_the_bouncer_pin_of_the_team_hook(tmp_path):
+    """R2 (A12): a team that pins dbt-bouncer only through its pre-commit hook is detected, and refused below 4.0.0."""
+    repo = _dbt_repo(tmp_path, precommit=BOUNCER_HOOK)
+    d = sc.detect_dbt(repo)
+    assert d["dbt_bouncer_version"] == "1.25.0"
+    assert d["sources"]["dbt_bouncer_version"] == "team .pre-commit-config.yaml"
+    err = sc.dbt_refusal(
+        repo,
+        {
+            **BASE_ANSWERS,
+            **DBT_ANSWERS,
+            "dbt_bouncer_version": d["dbt_bouncer_version"],
+        },
+    )
+    assert err.startswith("dbt-bouncer 1.25.0 has no baseline support")
+
+
+def test_detect_dbt_falls_back_to_the_scaffold_pins(tmp_path):
+    d = sc.detect_dbt(
+        _dbt_repo(
+            tmp_path, profiles="jaffle:\n  outputs:\n    dev:\n      type: snowflake\n"
+        )
+    )
+    assert (
+        d["dbt_adapter"] == "snowflake" and d["dbt_version"] is None
+    )  # the skill asks (spec §3.1 rule 3)
+    assert (d["sql_formatter"], d["sql_formatter_version"]) == (
+        "sqlfluff",
+        sc.PINS["sqlfluff_pin"]["default"],
+    )
+    assert d["sources"]["dbt_bouncer_version"] == "scaffold pin"
+
+
+def test_detect_dbt_ignores_a_prerelease_pin(tmp_path):
+    lock = '[[package]]\nname = "dbt-core"\nversion = "2.0.0rc3"\n'
+    assert sc.detect_dbt(_dbt_repo(tmp_path, lock=lock))["dbt_version"] is None
+
+
+def test_detect_dbt_finds_subfolder_projects_and_mesh(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    for p, name in (("projects/core", "core"), ("projects/mkt", "mkt")):
+        (tmp_path / p).mkdir(parents=True)
+        (tmp_path / p / "dbt_project.yml").write_text(
+            f"name: {name}\nprofile: {name}\n"
+        )
+    (tmp_path / "projects/mkt/dependencies.yml").write_text(
+        "projects:\n  - name: core\n"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    d = sc.detect_dbt(tmp_path)
+    assert d["dbt_projects"] == ["projects/core", "projects/mkt"] and d["mesh"] is True
+
+
+def test_detect_dbt_is_none_without_a_dbt_project(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    assert sc.detect_dbt(tmp_path) is None
+
+
+def test_dbt_projects_in_is_empty_outside_a_git_repo(tmp_path):  # S29
+    (tmp_path / "dbt_project.yml").write_text("name: jaffle\n")
+    assert sc.dbt_projects_in(tmp_path) == []
+
+
+def test_detect_dbt_never_counts_the_scaffold_hooks_as_the_teams(tmp_path):
+    scaffold_block = (
+        "repos:\n  # >>> scaffold:dbt >>>\n  - repo: https://github.com/tconbeer/sqlfmt\n    rev: v0.21.3\n"
+        "    hooks:\n      - id: sqlfmt\n  # <<< scaffold:dbt <<<\n"
+    )
+    d = sc.detect_dbt(_dbt_repo(tmp_path, precommit=scaffold_block))
+    assert (d["sql_formatter"], d["sources"]["sql_formatter_version"]) == (
+        "sqlfluff",
+        "scaffold pin",
+    )
+    assert sc.team_pin(tmp_path, "shandy-sqlfmt", ("sqlfmt",)) is None
+
+
+# --- v0.3.0 Task 8 fix round 1: several pinned adapters (L1) and notes on skipped pins (L2) ----------------
+
+TWO_ADAPTERS = "".join(
+    f'[[package]]\nname = "{n}"\nversion = "{v}"\n\n'
+    for n, v in [("dbt-duckdb", "1.9.1"), ("dbt-snowflake", "1.9.2")]
+)
+
+
+def test_detect_dbt_lets_profiles_pick_among_several_pinned_adapters(tmp_path):  # L1
+    d = sc.detect_dbt(
+        _dbt_repo(
+            tmp_path,
+            lock=TWO_ADAPTERS,
+            profiles="jaffle:\n  outputs:\n    dev:\n      type: snowflake\n",
+        )
+    )
+    assert (d["dbt_adapter"], d["dbt_adapter_version"]) == ("snowflake", "1.9.2")
+    assert d["sources"]["dbt_adapter_version"] == "team uv.lock"
+    assert d["notes"] == []
+
+
+def test_detect_dbt_asks_when_several_adapters_are_pinned_and_nothing_decides(
+    tmp_path,
+):  # L1, L2
+    d = sc.detect_dbt(_dbt_repo(tmp_path, lock=TWO_ADAPTERS))
+    assert (d["dbt_adapter"], d["dbt_adapter_version"]) == (None, None)
+    assert d["notes"] == [
+        "several adapters pinned (duckdb, snowflake) and profiles.yml does not decide"
+    ]
+
+
+def test_detect_dbt_notes_a_skipped_team_pin(tmp_path):  # L2
+    lock = '[[package]]\nname = "dbt-core"\nversion = "1.10.13.post1"\n'
+    d = sc.detect_dbt(_dbt_repo(tmp_path, lock=lock))
+    assert d["dbt_version"] is None
+    assert d["notes"] == [
+        "uv.lock pins dbt-core 1.10.13.post1, not an exact X.Y.Z; skipped"
+    ]
+
+
+# --- v0.3.0 final fix batch: the parked Task 8 Minors (M1, M3, M4, M6) ----------------------------------------
+
+
+def _with_files(repo, files: dict[str, str]):
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    return repo
+
+
+def test_detect_dbt_finds_a_sqlfmt_team_that_pins_only_in_requirements(tmp_path):
+    """Task 8 review M1: A12 counts requirements*.txt as a team pin, so it decides the formatter too."""
+    repo = _with_files(
+        _dbt_repo(tmp_path),
+        {"requirements-dev.txt": "shandy-sqlfmt[jinjafmt]==0.21.0\n"},
+    )
+    d = sc.detect_dbt(repo)
+    assert (d["sql_formatter"], d["sql_formatter_version"]) == ("sqlfmt", "0.21.0")
+    assert d["sources"]["sql_formatter_version"] == "team requirements-dev.txt"
+
+
+def test_detect_dbt_reads_the_profile_that_dbt_project_names(tmp_path):
+    """Task 8 review M3: a profiles.yml with several profiles; the project's `profile:` picks the adapter."""
+    profiles = (
+        "sandbox:\n  outputs:\n    dev:\n      type: duckdb\n"
+        "jaffle:\n  outputs:\n    dev:\n      type: snowflake\n"
+    )
+    assert (
+        sc.detect_dbt(_dbt_repo(tmp_path, profiles=profiles))["dbt_adapter"]
+        == "snowflake"
+    )
+
+
+def test_detect_dbt_takes_the_first_profile_when_the_project_names_none_of_them(
+    tmp_path,
+):
+    profiles = "sandbox:\n  outputs:\n    dev:\n      type: duckdb\n"
+    assert (
+        sc.detect_dbt(_dbt_repo(tmp_path, profiles=profiles))["dbt_adapter"] == "duckdb"
+    )
+
+
+POETRY_LOCK = '[[package]]\nname = "dbt-core"\nversion = "1.9.4"\n\n[[package]]\nname = "dbt-postgres"\nversion = "1.9.0"\n'
+
+
+@pytest.mark.parametrize(
+    ("files", "key", "value", "source"),
+    [
+        ({"poetry.lock": POETRY_LOCK}, "dbt_version", "1.9.4", "team poetry.lock"),
+        (
+            {"poetry.lock": POETRY_LOCK},
+            "dbt_adapter_version",
+            "1.9.0",
+            "team poetry.lock",
+        ),
+        (
+            {"requirements-dev.txt": "dbt-bouncer[extra] == 4.1.0  # the team's pin\n"},
+            "dbt_bouncer_version",
+            "4.1.0",
+            "team requirements-dev.txt",
+        ),
+        (
+            {
+                ".pre-commit-config.yaml": "repos:\n  - repo: https://github.com/sqlfluff/sqlfluff\n"
+                "    rev: 3.3.1\n    hooks:\n      - id: sqlfluff-lint\n"
+            },
+            "sql_formatter_version",
+            "3.3.1",
+            "team .pre-commit-config.yaml",
+        ),
+    ],
+)
+def test_detect_dbt_reads_each_team_pin_source(tmp_path, files, key, value, source):
+    """Task 8 review M4: poetry.lock, a requirements line with extras and a comment, a hook rev without v."""
+    d = sc.detect_dbt(_with_files(_dbt_repo(tmp_path), files))
+    assert (d[key], d["sources"][key]) == (value, source)
+
+
+@pytest.mark.parametrize(
+    ("required", "expected"),
+    [
+        ('"1.10.13"', "1.10.13"),
+        ('"==1.10.13"', "1.10.13"),
+        ('["1.10.13"]', "1.10.13"),
+        ('[">=1.10.0", "<1.11.0"]', None),
+        ('">=1.10.0"', None),
+    ],
+)
+def test_detect_dbt_reads_one_exact_require_dbt_version(tmp_path, required, expected):
+    """Task 8 review M4: only one exact version counts; a range leaves the question to the skill."""
+    repo = _dbt_repo(tmp_path)
+    _with_files(
+        repo,
+        {
+            "dbt_project.yml": f"name: jaffle\nprofile: jaffle\nrequire-dbt-version: {required}\n"
+        },
+    )
+    d = sc.detect_dbt(repo)
+    assert d["dbt_version"] == expected
+    if expected:
+        assert d["sources"]["dbt_version"] == "team dbt_project.yml require-dbt-version"
+
+
+def test_detect_dbt_asks_when_two_projects_require_different_versions(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    _with_files(
+        repo,
+        {
+            "dbt_project.yml": 'name: jaffle\nprofile: jaffle\nrequire-dbt-version: "1.10.13"\n',
+            "sub/dbt_project.yml": 'name: sub\nprofile: sub\nrequire-dbt-version: "1.10.12"\n',
+        },
+    )
+    assert sc.detect_dbt(repo)["dbt_version"] is None
+
+
+@pytest.mark.parametrize(
+    ("files", "packages"),
+    [
+        (
+            {
+                "packages.yml": "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.4.1\n"
+            },
+            True,
+        ),
+        (
+            {
+                "dependencies.yml": "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.4.1\n"
+            },
+            True,
+        ),
+        ({}, False),
+    ],
+)
+def test_detect_dbt_reports_declared_packages(tmp_path, files, packages):
+    assert (
+        sc.detect_dbt(_with_files(_dbt_repo(tmp_path), files))["packages"] is packages
+    )
+
+
+def test_detect_dbt_reads_the_pre_commit_config_once(tmp_path, monkeypatch):
+    """Task 8 review M6: one parse of the team's hooks per detect, not one per tool."""
+    repo = _dbt_repo(tmp_path, lock=LOCK, precommit=SQLFMT_HOOK)
+    calls, real = [], sc.team_precommit
+    monkeypatch.setattr(
+        sc, "team_precommit", lambda dest: calls.append(dest) or real(dest)
+    )
+    assert sc.detect_dbt(repo)["sql_formatter_version"] == "0.21.3"
+    assert len(calls) == 1
+
+
+# --- v0.3.0 Task 9: adopt with the dbt pack (refusals, framework files, bouncer baselines, record) ----------
+
+
+def test_adopt_refuses_a_bouncer_without_baseline_support(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    answers = {
+        **BASE_ANSWERS,
+        **DBT_ANSWERS,
+        "dbt_bouncer_version": "0.1.0",
+    }  # below any release with baselines
+    # S35: the same text serves add-pack, so it ends "then run the command again", not "then adopt again"
+    assert sc.dbt_refusal(repo, answers) == (
+        f"dbt-bouncer 0.1.0 has no baseline support; the dbt pack needs {sc.BOUNCER_BASELINE_MIN} or later."
+        " Upgrade the team's pin, then run the command again"
+    )
+
+
+def test_adopt_refuses_v2_oss_with_mesh(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    (repo / "dependencies.yml").write_text("projects:\n  - name: core\n")
+    answers = {
+        **BASE_ANSWERS,
+        **DBT_ANSWERS,
+        "engine": "v2-oss",
+        "dbt_version": "2.0.5",
+        "dbt_adapter_version": "",
+    }
+    assert "v2-oss cannot resolve cross-project refs" in sc.dbt_refusal(repo, answers)
+
+
+def test_adopt_refuses_an_existing_bouncer_baseline(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    (repo / ".dbt-bouncer-baseline.json").write_text("{}")
+    assert ".dbt-bouncer-baseline.json already exists" in sc.dbt_refusal(
+        repo, {**BASE_ANSWERS, **DBT_ANSWERS}
+    )
+
+
+def test_dbt_refusal_accepts_a_plain_dbt_repo(tmp_path):  # presence sibling
+    assert sc.dbt_refusal(_dbt_repo(tmp_path), {**BASE_ANSWERS, **DBT_ANSWERS}) is None
+
+
+def test_adopt_refuses_a_dbt_project_without_dbt_project_yml(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    answers = {**BASE_ANSWERS, **DBT_ANSWERS, "dbt_projects": [".", "transform"]}
+    assert "transform/dbt_project.yml does not exist" in sc.dbt_refusal(repo, answers)
+
+
+def test_adopt_refusal_runs_the_dbt_refusal_for_the_dbt_pack(tmp_path):
+    repo = _team_repo(
+        tmp_path,
+        {"dbt_project.yml": "name: jaffle\n", ".dbt-bouncer-baseline.json": "{}"},
+    )
+    assert ".dbt-bouncer-baseline.json already exists" in sc.adopt_refusal(
+        repo, {**ADOPT, **DBT_ANSWERS}
+    )
+    assert (
+        sc.adopt_refusal(repo, ADOPT) is None
+    )  # sibling: a core-only adopt never asks for it
+
+
+UV_NO_SOLUTION = (
+    "  × No solution found when resolving tool dependencies:\n"
+    "  ╰─▶ Because dbt-databricks==1.12.0 depends on dbt-core>=1.11.2,<1.11.9 and\n"
+    "      you require dbt-core==1.12.5, we can conclude that your requirements and\n"
+    "      dbt-databricks==1.12.0 are incompatible.\n"
+)
+
+
+class PinRunner:
+    """R1: a stand-in for uvx. `fail` maps a package spec in the argv to (exit code, output)."""
+
+    def __init__(self, fail: dict[str, tuple[int, str]] | None = None):
+        self.calls: list[list[str]] = []
+        self.fail = fail or {}
+
+    def __call__(self, argv, cwd):
+        self.calls.append(list(argv))
+        for spec, (code, out) in self.fail.items():
+            if spec in argv:
+                return subprocess.CompletedProcess(argv, code, out, "")
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+
+DATABRICKS_1_12_0 = {"dbt_adapter": "databricks", "dbt_adapter_version": "1.12.0"}
+
+
+def test_dbt_pin_refusal_names_the_resolver_text_and_the_fix():
+    run = PinRunner(fail={"dbt-databricks==1.12.0": (1, UV_NO_SOLUTION)})
+    err = sc.dbt_pin_refusal({**DBT_ANSWERS, **DATABRICKS_1_12_0}, run=run)
+    assert err.startswith(
+        "the dbt pins do not install: uvx --from dbt-core==1.12.5 --with dbt-databricks==1.12.0 dbt --version"
+        " failed (exit 1):"
+    )
+    assert "depends on dbt-core>=1.11.2,<1.11.9" in err
+    # S35: the same text serves adopt and add-pack
+    assert err.endswith(
+        "Pick versions that install together, then run the command again"
+    )
+
+
+def test_dbt_pin_refusal_resolves_dbt_bouncer_and_the_formatter():  # presence sibling
+    run = PinRunner()
+    assert sc.dbt_pin_refusal(DBT_ANSWERS, run=run) is None
+    assert run.calls == [
+        [
+            "uvx",
+            "--from",
+            "dbt-core==1.12.5",
+            "--with",
+            "dbt-duckdb==1.11.0",
+            "dbt",
+            "--version",
+        ],
+        ["uvx", "--from", "dbt-bouncer==4.0.0", "dbt-bouncer", "--version"],
+        ["uvx", "--from", "sqlfluff==4.3.0", "sqlfluff", "--version"],
+    ]
+
+
+def test_dbt_pin_refusal_resolves_dbt_oss_and_sqlfmt_alone():
+    run = PinRunner(fail={"shandy-sqlfmt[jinjafmt]==9.9.9": (1, "no version 9.9.9")})
+    answers = {
+        **DBT_ANSWERS,
+        "engine": "v2-oss",
+        "dbt_version": "2.0.5",
+        "dbt_adapter_version": "",
+        "sql_formatter": "sqlfmt",
+        "sql_formatter_version": "9.9.9",
+    }
+    err = sc.dbt_pin_refusal(answers, run=run)
+    assert run.calls[0] == ["uvx", "--from", "dbt-oss==2.0.5", "dbt", "--version"]
+    assert "shandy-sqlfmt[jinjafmt]==9.9.9 sqlfmt --version failed (exit 1)" in err
+    assert "no version 9.9.9" in err
+
+
+def test_adopt_refuses_pins_that_do_not_install_before_any_change(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    """R1 (spec §3.1 trial resolve): the dry-run says so, and the real run creates no branch."""
+    run = PinRunner(fail={"dbt-databricks==1.12.0": (1, UV_NO_SOLUTION)})
+    monkeypatch.setattr(sc, "PIN_RUN", run)
+    repo = _team_repo(tmp_path, DBT_FILES)
+    answers = {**DBT_ADOPT, **DATABRICKS_1_12_0}
+    for dry_run in (True, False):
+        assert sc.adopt(answers, repo, "HEAD", str(REPO), dry_run=dry_run) == 2
+        err = capsys.readouterr().err
+        assert "adopt refused before any change — the dbt pins do not install" in err
+    assert copier_spy == [] and _git_out(repo, "status", "--porcelain") == ""
+    assert _git_out(repo, "branch", "--format=%(refname:short)") == "main"
+
+
+def test_add_pack_refuses_pins_that_do_not_install_before_any_change(
+    tmp_path, monkeypatch, capsys
+):
+    run = PinRunner(fail={"dbt-databricks==1.12.0": (1, UV_NO_SOLUTION)})
+    monkeypatch.setattr(sc, "PIN_RUN", run)
+    p = _adopted_core_repo(tmp_path)
+    answers = {**PACK_ANSWERS, **DATABRICKS_1_12_0}
+    for dry_run in (True, False):
+        assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=dry_run) == 2
+        assert "the dbt pins do not install" in capsys.readouterr().err
+    assert _git_out(p, "status", "--porcelain") == ""
+    assert _git_out(p, "branch", "--show-current") == "main"
+
+
+def test_v1_with_mesh_is_not_refused(tmp_path):  # sibling of the v2-oss mesh refusal
+    repo = _dbt_repo(tmp_path)
+    (repo / "dependencies.yml").write_text("projects:\n  - name: core\n")
+    assert sc.dbt_refusal(repo, {**BASE_ANSWERS, **DBT_ANSWERS}) is None
+
+
+def test_the_adoption_record_names_each_tool_version_and_its_source():
+    dbt = {
+        "dbt_projects": ["."],
+        "sources": {
+            "dbt_version": "team uv.lock",
+            "dbt_bouncer_version": "scaffold pin",
+        },
+        "baselines": {".": 4},
+    }
+    text = sc.adoption_record(
+        {**BASE_ANSWERS, **DBT_ANSWERS, "base_branch": "main"},
+        "0001",
+        0,
+        "2026-10-02",
+        new=False,
+        dbt=dbt,
+    )
+    assert "- dbt: 1.12.5 (team uv.lock)" in text
+    assert "- dbt-bouncer: 4.0.0 (scaffold pin)" in text
+    assert (
+        "- Bouncer baseline `.dbt-bouncer-baseline.json`: 4 baselined failures" in text
+    )
+    assert "- sqlfluff: 4.3.0 (answer)" in text  # no detected source: the user's answer
+
+
+def test_the_adoption_record_says_when_the_bouncer_baselines_were_not_taken():
+    dbt = {"dbt_projects": ["."], "sources": {}, "baselines": None}
+    text = sc.adoption_record(
+        {**BASE_ANSWERS, **DBT_ANSWERS, "base_branch": "main"},
+        "0001",
+        0,
+        "2026-10-02",
+        new=False,
+        dbt=dbt,
+    )
+    assert (
+        "- Bouncer baselines: not taken: run make scaffold-dbt-bouncer-baseline" in text
+    )
+
+
+def test_the_bouncer_minimum_is_at_most_the_scaffold_pin():
+    assert sc._version(sc.BOUNCER_BASELINE_MIN) == (4, 0, 0)  # decision 0005 P3
+    assert sc._version(sc.PINS["dbt_bouncer_pin"]["default"]) >= sc._version(
+        sc.BOUNCER_BASELINE_MIN
+    )
+
+
+@pytest.mark.parametrize("value", ["3.8.0", "0.1.0", "3.99.99"])
+def test_validate_refuses_a_bouncer_below_the_minimum(value):
+    errors = sc.validate({**BASE_ANSWERS, **DBT_ANSWERS, "dbt_bouncer_version": value})
+    assert f"dbt-bouncer {value} has no baseline support" in " ".join(errors)
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        ("4.0.0", True),
+        ("4.10.0", True),
+        ("10.0.0", True),
+        ("3.8.0", False),
+        ("3.10.0", False),
+        ("0.1.0", False),
+    ],
+)
+def test_bouncer_minimum_validation_matches_copier(tmp_path, value, ok):
+    """Ruben 2026-10-02: copier refuses a pin below 4.0.0 too, so a plain `copier update -d` cannot bypass it."""
+    _dbt_parity(tmp_path, "dbt_bouncer_version", {"dbt_bouncer_version": value}, ok)
+
+
+def _dbt_gates_constants() -> dict:
+    """dbt_gates.py's literal constants, read without importing it (its import puts the template folder on sys.path)."""
+    import ast
+
+    src = (
+        REPO
+        / "template/project/scripts/scaffold/{% if 'dbt' in packs %}dbt_gates.py{% endif %}"
+    )
+    return {
+        t.id: ast.literal_eval(node.value)
+        for node in ast.parse(src.read_text()).body
+        if isinstance(node, ast.Assign)
+        for t in node.targets
+        if isinstance(t, ast.Name)
+        and t.id in ("SQLFLUFF_DIALECT", "BASELINE_FILE", "BOUNCER_CONFIG")
+    }
+
+
+def test_the_dbt_file_names_and_dialects_are_one_rule_with_dbt_gates():  # S32
+    gates = _dbt_gates_constants()
+    assert sc.SQLFLUFF_DIALECT == gates["SQLFLUFF_DIALECT"]
+    assert (
+        set(sc.SQLFLUFF_DIALECT) == sc.DBT_ADAPTERS
+        and sc.SQLFLUFF_DIALECT["fabric"] == "tsql"
+    )  # 0005 P5
+    assert sc.BOUNCER_BASELINE == gates["BASELINE_FILE"] == ".dbt-bouncer-baseline.json"
+    assert sc.BOUNCER_CONFIG == gates["BOUNCER_CONFIG"] == "dbt-bouncer.yml"
+
+
+def _two_projects(tmp_path, *, team_files: dict[str, str] | None = None):
+    repo = _dbt_repo(tmp_path)
+    (repo / "transform").mkdir()
+    (repo / "transform/dbt_project.yml").write_text("name: t\nprofile: t\n")
+    for rel, text in (team_files or {}).items():
+        (repo / rel).write_text(text)
+    return repo, {**BASE_ANSWERS, **DBT_ANSWERS, "dbt_projects": [".", "transform"]}
+
+
+def test_write_dbt_framework_writes_only_the_missing_files(tmp_path, monkeypatch):
+    repo, answers = _two_projects(
+        tmp_path, team_files={"transform/dbt-bouncer.yml": "team: yes\n"}
+    )
+    answers["dbt_adapter"] = "fabric"
+
+    def baselines(dest):
+        for p in (".", "transform"):
+            (dest / p / ".dbt-bouncer-baseline.json").write_text('{"failures": []}')
+
+    monkeypatch.setattr(sc, "take_bouncer_baselines", baselines)
+    written = sc.write_dbt_framework(repo, answers)
+    assert written == [
+        "dbt-bouncer.yml",
+        ".sqlfluff",
+        "transform/.sqlfluff",
+        ".dbt-bouncer-baseline.json",
+        "transform/.dbt-bouncer-baseline.json",
+    ]
+    assert (
+        repo / "transform/dbt-bouncer.yml"
+    ).read_text() == "team: yes\n"  # the team's file stays the team's
+    bouncer = (repo / "dbt-bouncer.yml").read_text()
+    assert yaml.safe_load(bouncer) == {
+        "dbt_artifacts_dir": "target",
+        "manifest_checks": [{"name": "check_model_description_populated"}],
+    }
+    sqlfluff = (repo / ".sqlfluff").read_text()
+    assert "dialect = tsql\n" in sqlfluff  # 0005 P5: fabric speaks T-SQL
+    # S33: only the dialect is filled in; the Jinja stub stays literal
+    assert (
+        "env_var_stub = {% macro env_var(k, d='') %}{{ d or 'env' }}{% endmacro %}\n"
+        in sqlfluff
+    )
+    assert sqlfluff.startswith(
+        "# Written once by project-scaffold adopt (framework file)."
+    )
+
+
+def test_write_dbt_framework_writes_no_sqlfluff_for_a_sqlfmt_team(
+    tmp_path, monkeypatch
+):
+    repo, answers = _two_projects(tmp_path)
+    answers.update(sql_formatter="sqlfmt", sql_formatter_version="0.28.2")
+    monkeypatch.setattr(sc, "take_bouncer_baselines", lambda dest: None)
+    assert sc.write_dbt_framework(repo, answers) == [
+        "dbt-bouncer.yml",
+        "transform/dbt-bouncer.yml",
+    ]
+    assert not (repo / ".sqlfluff").exists()
+
+
+DBT_FILES = {
+    "README.md": "# team\n",
+    "dbt_project.yml": "name: jaffle\nprofile: jaffle\n",
+}
+DBT_ADOPT = {**ADOPT, **DBT_ANSWERS}
+
+
+def test_adopt_dry_run_lists_the_dbt_framework_files(
+    tmp_path, offline_preview, copier_spy, capsys
+):
+    repo = _team_repo(
+        tmp_path, {**DBT_FILES, ".sqlfluff": "[sqlfluff]\ndialect = duckdb\n"}
+    )
+    assert sc.adopt(DBT_ADOPT, repo, "HEAD", str(REPO), dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"owned\s+add\s+scripts/scaffold/dbt_gates.py", out)
+    for line in (
+        "framework create  dbt-bouncer.yml",
+        "framework create  .dbt-bouncer-baseline.json",
+        "framework edit    .scaffold/guard.baseline (rebaselined for pack dbt)",
+    ):
+        assert line in out, line
+    assert "framework create  .sqlfluff" not in out  # the team has one
+    assert copier_spy == [] and not (repo / "dbt-bouncer.yml").exists()
+
+
+def test_adopt_refuses_a_scaffold_dbt_folder_git_would_not_ignore(
+    tmp_path, offline_preview, copier_spy, capsys
+):
+    """S30: the gates write profiles there; checked against the .gitignore the render will leave, not the team's."""
+    repo = _team_repo(tmp_path, {**DBT_FILES, ".scaffold/.gitignore": "!dbt/\n"})
+    assert sc.adopt(DBT_ADOPT, repo, "HEAD", str(REPO), dry_run=True) == 2
+    assert "git would not ignore .scaffold/dbt/" in capsys.readouterr().err
+    assert copier_spy == [] and _git_out(repo, "status", "--porcelain") == ""
+
+
+def _baseline_of(n: int):
+    def write(dest):
+        (dest / ".dbt-bouncer-baseline.json").write_text(
+            json.dumps({"failures": [{"x": i} for i in range(n)]})
+        )
+
+    return write
+
+
+def _adopt_with_dbt(tmp_path, monkeypatch, *, files=None, answers=None, baselines=None):
+    calls: list[str] = []
+    baselines = baselines or _baseline_of(0)
+    monkeypatch.setattr(
+        sc, "write_guard_baseline", lambda dest: calls.append("guard baseline") or 0
+    )
+
+    def rebaseline(dest, pack):
+        calls.append(f"rebaseline {pack}")
+
+    def take(dest):
+        calls.append("bouncer baselines")
+        baselines(dest)
+
+    monkeypatch.setattr(sc, "rebaseline_guard", rebaseline)
+    monkeypatch.setattr(sc, "take_bouncer_baselines", take)
+    monkeypatch.setattr(sc, "today", lambda: "2026-10-02")
+    repo = _team_repo(tmp_path, files or DBT_FILES)
+    rc = sc.adopt({**DBT_ADOPT, **(answers or {})}, repo, "HEAD", str(REPO))
+    return repo, rc, calls
+
+
+def test_adopt_with_dbt_writes_the_framework_files_and_the_record(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, calls = _adopt_with_dbt(tmp_path, monkeypatch, baselines=_baseline_of(2))
+    # N6: the guard baseline first, then A18's rebaseline, then the bouncer baselines
+    assert rc == 0 and calls == [
+        "guard baseline",
+        "rebaseline dbt",
+        "bouncer baselines",
+    ]
+    assert (
+        sc.validate(copier_data[0]) == []
+    )  # the answers adopt hands to copier pass validate()
+    out = capsys.readouterr().out
+    assert (
+        "framework wrote   dbt-bouncer.yml" in out
+        and "framework wrote   .dbt-bouncer-baseline.json" in out
+    )
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    for fact in (
+        "Packs: dbt.",
+        f"- dbt-bouncer: 4.0.0 ({'scaffold pin' if sc.PINS['dbt_bouncer_pin']['default'] == '4.0.0' else 'answer'})",
+        "- dbt: 1.12.5 (answer)",  # the repo pins no dbt-core: the user answered it
+        "- Bouncer baseline `.dbt-bouncer-baseline.json`: 2 baselined failures",
+    ):
+        assert fact in record, fact
+
+
+def test_adopt_names_a_team_pin_as_the_source_and_a_changed_answer_as_answer(
+    tmp_path, offline_preview, copier_data, monkeypatch
+):
+    lock = '[[package]]\nname = "dbt-core"\nversion = "1.12.5"\n\n[[package]]\nname = "dbt-duckdb"\nversion = "1.10.0"\n'
+    repo, rc, _ = _adopt_with_dbt(
+        tmp_path, monkeypatch, files={**DBT_FILES, "uv.lock": lock}
+    )
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert rc == 0
+    assert "- dbt: 1.12.5 (team uv.lock)" in record
+    assert (
+        "- dbt-duckdb: 1.11.0 (answer)" in record
+    )  # the user changed the team's 1.10.0
+
+
+def test_a_failed_bouncer_baseline_still_writes_the_record_and_exits_3(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    def fails(dest):
+        raise subprocess.CalledProcessError(
+            2,
+            ["make", "scaffold-dbt-bouncer-baseline"],
+            output="scaffold-dbt-bouncer-baseline: .: dbt parse failed\n",
+            stderr="make: *** [scaffold-dbt-bouncer-baseline] Error 1\n",
+        )
+
+    repo, rc, _ = _adopt_with_dbt(tmp_path, monkeypatch, baselines=fails)
+    assert rc == sc.COPIER_FAILED
+    err = capsys.readouterr().err
+    assert (
+        "dbt parse failed" in err and "Error 1" in err
+    )  # the make output, stdout and stderr
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert (
+        "- Bouncer baselines: not taken: run make scaffold-dbt-bouncer-baseline"
+        in record
+    )
+    assert (repo / "dbt-bouncer.yml").is_file()  # written before the make ran
+
+
+def test_the_detected_dbt_answers_pass_validate(tmp_path):
+    """Controller note (Task 5 review): validate() refuses an absent version; detect_dbt gives the bouncer and the
+    formatter versions itself, and the skill asks for a None dbt_version, so the answers adopt writes pass."""
+    d = sc.detect_dbt(
+        _dbt_repo(
+            tmp_path, profiles="jaffle:\n  outputs:\n    dev:\n      type: duckdb\n"
+        )
+    )
+    answers = {
+        **BASE_ANSWERS,
+        "packs": ["dbt"],
+        "engine": "v1",
+        "orchestration": "self-hosted",
+    }
+    answers.update(
+        {
+            k: d[k]
+            for k in (
+                "dbt_projects",
+                "dbt_adapter",
+                "dbt_bouncer_version",
+                "sql_formatter",
+                "sql_formatter_version",
+            )
+        }
+    )
+    answers.update(
+        dbt_version="1.12.5", dbt_adapter_version="1.11.0"
+    )  # the two the skill asks for here
+    assert sc.validate(answers) == []
+
+
+# --- v0.3.0 Task 10: update --add-pack adds the dbt pack to an adopted repo -----------------------------------
+
+G = ["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
+PACK_ANSWERS = {k: v for k, v in DBT_ANSWERS.items() if k != "packs"}
+
+
+def _adopted_core_repo(tmp_path):
+    p = render(tmp_path / "p", sync=True, packs=[])
+    (p / "dbt_project.yml").write_text("name: jaffle\nprofile: jaffle\n")
+    (p / "models").mkdir()
+    (p / "models/m.sql").write_text("select 1 -- noqa\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=p, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "adopted"], cwd=p, check=True)
+    return p
+
+
+def test_add_pack_refuses_a_pack_that_is_already_there(
+    tmp_path, offline_preview, capsys
+):
+    p = _adopted_core_repo(tmp_path)
+    answers = yaml.safe_load((p / ".copier-answers.scaffold.yml").read_text())
+    answers["packs"] = ["dbt"]
+    (p / ".copier-answers.scaffold.yml").write_text(yaml.safe_dump(answers))
+    subprocess.run([*G, "commit", "-qam", "dbt already"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", {}, "HEAD", dry_run=True) == 2
+    assert "already has the dbt pack" in capsys.readouterr().err
+
+
+def test_add_pack_dry_run_lists_the_new_owned_paths_and_writes_nothing(
+    tmp_path, offline_preview, capsys
+):
+    p = _adopted_core_repo(tmp_path)
+    before = sorted(rendered_files(p))
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 0
+    out = capsys.readouterr().out
+    # S38: adopt_plan's line format, so the assertions are regexes
+    assert re.search(r"owned\s+add\s+scripts/scaffold/dbt_gates\.py", out)
+    assert re.search(r"owned\s+add\s+\.github/workflows/scaffold-dbt-deps\.yml", out)
+    assert not re.search(
+        r"owned\s+add\s+scaffold\.mk", out
+    )  # in both renders: an update, not a new path
+    assert re.search(r"framework\s+create\s+\.dbt-bouncer-baseline\.json", out)
+    assert re.search(
+        r"framework\s+create\s+docs/decisions/\d{4}-scaffold-add-pack-dbt\.md", out
+    )
+    assert re.search(r"block\s+insert\s+\.gitignore \[scaffold:dbt\]", out)
+    assert (
+        '--data packs=["dbt"]' in out and '--data dbt_projects=["."]' in out
+    )  # S40: lists as JSON
+    assert sorted(rendered_files(p)) == before
+    assert (
+        _git_out(p, "branch", "--show-current") == "main"
+        and _git_out(p, "status", "--porcelain") == ""
+    )
+
+
+def test_add_pack_refuses_a_collision_with_a_new_owned_path(
+    tmp_path, offline_preview, capsys
+):
+    p = _adopted_core_repo(tmp_path)
+    (p / ".github/workflows/scaffold-dbt-deps.yml").write_text("name: team\n")
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "team file"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 2
+    assert ".github/workflows/scaffold-dbt-deps.yml" in capsys.readouterr().err
+
+
+def test_add_pack_refuses_a_repo_that_is_not_adopted(tmp_path, capsys):
+    repo = _team_repo(tmp_path, DBT_FILES)
+    assert sc.add_pack(repo, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 2
+    assert "not adopted" in capsys.readouterr().err
+
+
+def test_add_pack_refuses_a_dirty_tree(tmp_path, capsys):
+    p = _adopted_core_repo(tmp_path)
+    (p / "models/m.sql").write_text("select 2\n")
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 2
+    assert "not clean" in capsys.readouterr().err
+
+
+def test_add_pack_refuses_a_project_newer_than_the_plugin(tmp_path, capsys):
+    p = _adopted_core_repo(tmp_path)
+    answers = yaml.safe_load((p / ".copier-answers.scaffold.yml").read_text())
+    answers["_commit"] = "v99.0.0"
+    (p / ".copier-answers.scaffold.yml").write_text(yaml.safe_dump(answers))
+    subprocess.run([*G, "commit", "-qam", "newer"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 2
+    assert "update the plugin first" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("change", "fragment"),
+    [
+        (
+            {"dbt_bouncer_version": "3.8.0"},
+            "dbt-bouncer 3.8.0 has no baseline support",
+        ),  # validate()
+        (
+            {"dbt_projects": [".", "transform"]},
+            "transform/dbt_project.yml does not exist",
+        ),  # dbt_refusal
+    ],
+)
+def test_add_pack_refuses_bad_pack_answers(tmp_path, capsys, change, fragment):
+    p = _adopted_core_repo(tmp_path)
+    assert sc.add_pack(p, "dbt", {**PACK_ANSWERS, **change}, "HEAD", dry_run=True) == 2
+    assert fragment in capsys.readouterr().err
+
+
+def _add_pack_run(tmp_path, monkeypatch, *, copier_rc=0):
+    """add_pack without --dry-run: copier stubbed (the e2e test of Task 11 runs the real one), the guard rebaseline
+    and the bouncer baselines recorded."""
+    p = _adopted_core_repo(tmp_path)
+    real, calls = subprocess.run, []
+
+    def spy(cmd, **kw):
+        if any("copier@" in str(c) for c in cmd):
+            calls.append([str(c) for c in cmd])
+            (Path(kw["cwd"]) / "copier-wrote.txt").write_text(
+                "x\n"
+            )  # an untracked file the rollback must remove
+            return subprocess.CompletedProcess(cmd, copier_rc)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", spy)
+    monkeypatch.setattr(
+        sc, "rebaseline_guard", lambda dest, pack: calls.append(f"rebaseline {pack}")
+    )
+    monkeypatch.setattr(
+        sc,
+        "take_bouncer_baselines",
+        lambda dest: (calls.append("bouncer"), _baseline_of(3)(dest)),
+    )
+    monkeypatch.setattr(sc, "today", lambda: "2026-10-02")
+    return p, calls
+
+
+def test_add_pack_updates_on_a_branch_then_rebaselines_and_records(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, calls = _add_pack_run(tmp_path, monkeypatch)
+    (p / ".scaffold").mkdir(exist_ok=True)
+    (p / ".scaffold/guard.baseline").write_text("")
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "baseline"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 0
+    copier, *steps = calls
+    assert copier[:3] == ["uvx", sc.COPIER, "update"] and 'packs=["dbt"]' in copier
+    assert steps == ["rebaseline dbt", "bouncer"]  # A18 before the framework files
+    assert _git_out(p, "branch", "--show-current") == "scaffold-update-20260930-1200"
+    [record] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    text = record.read_text()
+    for fact in (
+        "Add the dbt pack",
+        "Packs: dbt.",
+        "- dbt-bouncer: 4.0.0",
+        "rebaselined for pack dbt",
+        "- Bouncer baseline `.dbt-bouncer-baseline.json`: 3 baselined failures",
+    ):
+        assert fact in text, fact
+    assert (p / "dbt-bouncer.yml").is_file() and (p / ".sqlfluff").is_file()
+    assert (
+        f"framework wrote   {record.relative_to(p).as_posix()}"
+        in capsys.readouterr().out
+    )
+
+
+def test_add_pack_rolls_back_a_failed_copier_update(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, calls = _add_pack_run(tmp_path, monkeypatch, copier_rc=1)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 2
+    assert "rolled back" in capsys.readouterr().err
+    assert (
+        _git_out(p, "branch", "--show-current") == "main"
+        and _git_out(p, "status", "--porcelain") == ""
+    )
+    assert "scaffold-update-20260930-1200" not in _git_out(p, "branch")
+    assert calls[1:] == []  # no step after copier ran
+
+
+def test_update_cli_routes_add_pack(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(sc, "add_pack", lambda *a, **kw: seen.append((a, kw)) or 0)
+    af = tmp_path / "dbt.json"
+    af.write_text(json.dumps(PACK_ANSWERS))
+    argv = [
+        "update",
+        "--dest",
+        str(tmp_path),
+        "--ref",
+        "HEAD",
+        "--add-pack",
+        "dbt",
+        "--answers",
+        str(af),
+    ]
+    assert sc.main([*argv, "--dry-run"]) == 0
+    assert seen == [
+        ((tmp_path.resolve(), "dbt", PACK_ANSWERS, "HEAD"), {"dry_run": True})
+    ]
+    with pytest.raises(SystemExit):
+        sc.main(
+            ["update", "--dest", str(tmp_path), "--add-pack", "dbt"]
+        )  # the pack answers are required
+
+
+@pytest.mark.matrix
+@pytest.mark.parametrize("baselines", [{".": 2, "transform": 0}, None])
+def test_the_dbt_records_are_prettier_stable(tmp_path, baselines):
+    """The adoption and add-pack records are not owned: a team's prettier hook sees them in the commit (v0.2.2)."""
+    answers = {
+        **BASE_ANSWERS,
+        **DBT_ANSWERS,
+        "base_branch": "main",
+        "dbt_projects": [".", "transform"],
+    }
+    dbt = {
+        "dbt_projects": [".", "transform"],
+        "sources": {"dbt_version": "team uv.lock"},
+        "baselines": baselines,
+    }
+    (tmp_path / "0001-adopt.md").write_text(
+        sc.adoption_record(answers, "0001", 2, "2026-10-02", new=False, dbt=dbt)
+    )
+    (tmp_path / "0002-add.md").write_text(
+        sc.add_pack_record(answers, "dbt", "0002", 2, "2026-10-02", dbt)
+    )
+    subprocess.run(
+        [*PRETTIER, "0001-adopt.md", "0002-add.md"], cwd=tmp_path, check=True
+    )
+
+
+# --- v0.3.0 Tasks 9+10 fix round 1 ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("extra", "named"),
+    [({"packs": ["dbt"]}, "packs"), ({"dbt_adaptor": "duckdb"}, "dbt_adaptor")],
+)
+def test_add_pack_refuses_a_key_that_is_not_a_question_of_the_pack(
+    tmp_path, offline_preview, capsys, extra, named
+):
+    """N1 (I1): a `packs` key would override the merged list in the copier data and drop the python pack."""
+    p = _adopted_core_repo(tmp_path)
+    assert sc.add_pack(p, "dbt", {**PACK_ANSWERS, **extra}, "HEAD", dry_run=True) == 2
+    err = capsys.readouterr().err
+    assert named in err and "not a question of the dbt pack" in err
+    assert _git_out(p, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize(
+    ("team_files", "seeded"),
+    [
+        (
+            {
+                "transform/setup.cfg": "[metadata]\nname = x\n\n[sqlfluff]\ndialect = duckdb\n"
+            },
+            ["."],
+        ),
+        (
+            {".sqlfluff": "[sqlfluff]\ntemplater = dbt\n"},
+            [],
+        ),  # a root config over the subfolder project
+        ({"tox.ini": "[sqlfluff:rules]\ncapitalisation_policy = lower\n"}, []),
+        ({"pyproject.toml": "[tool.sqlfluff.core]\ndialect = duckdb\n"}, []),
+        ({"transform/pep8.ini": "[sqlfluff]\n"}, ["."]),
+        (
+            {"setup.cfg": "[flake8]\nmax-line-length = 120\n"},
+            [".", "transform"],
+        ),  # no [sqlfluff section
+        ({}, [".", "transform"]),  # sibling: no config anywhere
+    ],
+)
+def test_the_seed_sqlfluff_is_written_only_where_no_sqlfluff_config_applies(
+    tmp_path, monkeypatch, team_files, seeded
+):
+    """N2 (I2): sqlfluff reads setup.cfg, tox.ini, pep8.ini, .sqlfluff and pyproject.toml, and nests the configs of
+    the parent folders, so a seed in a project folder would override the team's own config."""
+    repo, answers = _two_projects(tmp_path, team_files=team_files)
+    want = [sc._in(p, ".sqlfluff") for p in seeded]
+    assert [
+        ln.split()[-1]
+        for ln in sc.dbt_framework_plan(repo, answers)
+        if ln.endswith(".sqlfluff")
+    ] == want
+    monkeypatch.setattr(sc, "take_bouncer_baselines", lambda dest: None)
+    assert [
+        r for r in sc.write_dbt_framework(repo, answers) if r.endswith(".sqlfluff")
+    ] == want
+
+
+@pytest.mark.parametrize(
+    "key", ["dbt_projects", "dbt_adapter", "engine", "sql_formatter"]
+)
+def test_validate_refuses_dbt_answers_without_a_key_the_code_reads(key):
+    """N3 (M1): copier always supplies these; a hand-written answers file must too (no KeyError after copier)."""
+    answers = {k: v for k, v in {**BASE_ANSWERS, **DBT_ANSWERS}.items() if k != key}
+    assert f"{key} is required with the dbt pack" in sc.validate(answers)
+
+
+@pytest.mark.parametrize("text", ["not json", '{"no_failures": []}', "[]"])
+def test_a_malformed_bouncer_baseline_exits_3_naming_the_file(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys, text
+):
+    """N4 (M2): reported, not a traceback."""
+
+    def malformed(dest):
+        (dest / ".dbt-bouncer-baseline.json").write_text(text)
+
+    _, rc, _ = _adopt_with_dbt(tmp_path, monkeypatch, baselines=malformed)
+    assert rc == sc.COPIER_FAILED
+    assert (
+        ".dbt-bouncer-baseline.json is not a dbt-bouncer baseline"
+        in capsys.readouterr().err
+    )
+
+
+def _fails(*cmd):
+    def raise_(*a, **kw):
+        raise subprocess.CalledProcessError(2, list(cmd), output="", stderr="boom\n")
+
+    return raise_
+
+
+REBASELINE_CMD = "uv run --script scripts/scaffold/guard.py --rebaseline-pack dbt"
+
+
+def _record_of(p) -> str:
+    [record] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    return record.read_text()
+
+
+def test_add_pack_exit_3_prints_the_remaining_commands_in_order(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """N5 (M3): a failed rebaseline leaves both steps; the record names them, and the seeds are still written."""
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(sc, "rebaseline_guard", _fails("uv", "run"))
+    assert (
+        sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == sc.COPIER_FAILED
+    )
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert text.index(REBASELINE_CMD) < text.index("make scaffold-dbt-bouncer-baseline")
+    assert (
+        "resolve the conflicts first" not in text
+    )  # sibling of the conflicts case below
+    record = _record_of(p)
+    assert f"not rebaselined for pack dbt: run `{REBASELINE_CMD}`" in record
+    assert (
+        "- Bouncer baselines: not taken: run make scaffold-dbt-bouncer-baseline"
+        in record
+    )
+    assert (p / "dbt-bouncer.yml").is_file()  # the bouncer baseline needs it later
+
+
+def test_add_pack_exit_3_with_conflicts_says_resolve_them_first(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sc,
+        "conflict_scan",
+        lambda dest: ["scaffold.mk:3: conflict marker left by a template update"],
+    )
+    monkeypatch.setattr(sc, "take_bouncer_baselines", _fails("make"))
+    assert (
+        sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == sc.COPIER_FAILED
+    )
+    err = capsys.readouterr().err
+    assert (
+        "resolve the conflicts first" in err
+        and "make scaffold-dbt-bouncer-baseline" in err
+    )
+    assert REBASELINE_CMD not in err  # the rebaseline was taken
+    assert (
+        "- Bouncer baselines: not taken: run make scaffold-dbt-bouncer-baseline"
+        in _record_of(p)
+    )
+
+
+def test_add_pack_with_conflicts_left_runs_step_5_and_exits_1(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """N6 (M4)."""
+    p, calls = _add_pack_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sc,
+        "conflict_scan",
+        lambda dest: ["scaffold.mk:3: conflict marker left by a template update"],
+    )
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 1
+    assert calls[1:] == ["rebaseline dbt", "bouncer"]
+    assert "scaffold.mk:3" in capsys.readouterr().out
+    assert "3 baselined failures" in _record_of(p)
+
+
+def test_add_pack_refuses_a_scaffold_dbt_folder_git_would_not_ignore(
+    tmp_path, offline_preview, capsys
+):
+    p = _adopted_core_repo(tmp_path)
+    (p / ".scaffold").mkdir(exist_ok=True)
+    (p / ".scaffold/.gitignore").write_text("!dbt/\n")
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "un-ignore"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 2
+    assert "git would not ignore .scaffold/dbt/" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("change", "fragment"),
+    [
+        ({"base_branch": None}, "has no base_branch"),
+        ({"decisions_dir": None}, "has no decisions_dir"),
+        (
+            {"base_branch": 1.1},
+            "not a branch name",
+        ),  # N7 (M5): an unquoted 1.10 in YAML
+    ],
+)
+def test_add_pack_refuses_a_recorded_answers_file_it_cannot_trust(
+    tmp_path, capsys, change, fragment
+):
+    p = _adopted_core_repo(tmp_path)
+    answers = yaml.safe_load((p / ".copier-answers.scaffold.yml").read_text())
+    for key, value in change.items():
+        if value is None:
+            answers.pop(key)
+        else:
+            answers[key] = value
+    (p / ".copier-answers.scaffold.yml").write_text(yaml.safe_dump(answers))
+    subprocess.run([*G, "commit", "-qam", "edited"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 2
+    assert fragment in capsys.readouterr().err
+
+
+def test_add_pack_refuses_a_pack_that_cannot_be_added(tmp_path, capsys):
+    p = _adopted_core_repo(tmp_path)
+    assert sc.add_pack(p, "python", {}, "HEAD", dry_run=True) == 2
+    assert "only the dbt pack can be added" in capsys.readouterr().err
+
+
+def test_add_pack_reports_a_malformed_bouncer_baseline(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sc,
+        "take_bouncer_baselines",
+        lambda dest: (dest / ".dbt-bouncer-baseline.json").write_text("not json"),
+    )
+    assert (
+        sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == sc.COPIER_FAILED
+    )
+    out = capsys.readouterr()
+    assert ".dbt-bouncer-baseline.json is not a dbt-bouncer baseline" in out.err
+    # fix re-review 9-10 Minor 1: the files on disk are listed, and the record names the step not taken
+    assert "framework wrote   dbt-bouncer.yml" in out.out
+    assert "framework wrote   .dbt-bouncer-baseline.json" in out.out
+    assert (
+        "- Bouncer baselines: not taken: run make scaffold-dbt-bouncer-baseline"
+        in _record_of(p)
+    )
+
+
+def test_add_pack_exit_3_shows_every_failed_step(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """Fix re-review 9-10 Minor 2: a later failure does not hide behind the first one."""
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(sc, "rebaseline_guard", _fails("uv", "run"))
+
+    def no_record(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sc, "add_pack_record", no_record)
+    assert (
+        sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == sc.COPIER_FAILED
+    )
+    err = capsys.readouterr().err
+    assert (
+        "disk full" in err and "boom" in err
+    )  # the record error and the rebaseline error

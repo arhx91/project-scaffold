@@ -18,3 +18,5 @@ select = ["E", "F", "W", "I", "B", "UP", "T20", "BLE", "TRY400", "G004", "LOG015
 "src/*/_scaffold/*" = ["TID251"]
 "tests/**" = ["TID251"]
 "scripts/**" = ["T201"]
+# J1: scaffold scripts are framework tooling with no Settings; a pack gate script merges os.environ into a tool env
+"scripts/scaffold/**" = ["TID251"]

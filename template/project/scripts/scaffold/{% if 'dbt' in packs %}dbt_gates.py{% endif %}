@@ -1,0 +1,574 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml>=6", "pathspec>=0.12"]
+# ///
+"""The dbt pack's gates (spec §3.3), one subcommand per make target: typecheck, audit, test, bouncer-baseline, lint,
+and lint-files (the pre-commit entry). Each reads scripts/scaffold/dbt.yml, runs the pinned tools through uvx, and
+prints every error as `scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import pathspec
+import yaml
+
+HERE = Path(__file__).resolve().parent
+# S21: the sibling imports below must not leave a __pycache__ in scripts/scaffold/ (a dbt project ignores none)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+guard = importlib.import_module("guard")
+inputs = importlib.import_module("inputs")
+
+CONFIG = Path("scripts/scaffold/dbt.yml")
+PROFILES = Path(".scaffold/dbt")
+PLACEHOLDERS = {  # parse offline with dbt-core 1.12.5 (spec §3.3 notes; evidence digest §3)
+    "duckdb": {"type": "duckdb", "path": ":memory:", "threads": 1},
+    "bigquery": {"type": "bigquery", "method": "oauth", "project": "placeholder", "dataset": "s"},
+    "snowflake": {
+        "type": "snowflake",
+        "account": "placeholder",
+        "user": "placeholder",
+        "password": "placeholder",
+        "database": "d",
+        "warehouse": "w",
+        "schema": "s",
+        "role": "r",
+    },
+    "databricks": {
+        "type": "databricks",
+        "host": "placeholder.cloud.databricks.com",
+        "http_path": "/sql/1.0/warehouses/x",
+        "token": "placeholder",
+        "schema": "s",
+        "catalog": "c",
+    },
+    "postgres": {
+        "type": "postgres",
+        "host": "localhost",
+        "user": "u",
+        "password": "p",
+        "port": 5432,
+        "dbname": "d",
+        "schema": "s",
+        "threads": 1,
+    },
+    "fabric": {
+        "type": "fabric",
+        "driver": "ODBC Driver 18 for SQL Server",
+        "server": "placeholder.datawarehouse.fabric.microsoft.com",
+        "port": 1433,
+        "database": "d",
+        "schema": "s",
+        "authentication": "CLI",
+    },
+}
+TARGET = "ci"
+# spec §3.7: every tool call turns telemetry off, so scaffold.mk exports nothing. J2: no colour codes in error tails
+ENV = {
+    "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+    "DBT_USE_COLORS": "false",
+    "CREATE_DBT_BOUNCER_CONFIG_FILE": "false",
+}
+LOOM_CONFIG = "dbt_loom.config.yml"
+PARSE_TAIL = 15
+BASELINE_FILE = ".dbt-bouncer-baseline.json"
+BOUNCER_CONFIG = "dbt-bouncer.yml"
+BOUNCER_CHECK_ERRORS = 1  # dbt-bouncer 4.0.0 ExitCode.CHECK_ERRORS; 2 config, 3 artifact, 4 no checks run
+# S47: the core guard names no pack tool; the dbt pack brings the remedy its ratchet names
+BOUNCER_REMEDY = guard.Remedy(
+    "run make scaffold-dbt-bouncer-baseline", "fix the new dbt-bouncer failure instead of baselining it"
+)
+# decision 0005 P5: sqlfluff has no fabric dialect; fabric speaks T-SQL
+SQLFLUFF_DIALECT = {
+    "bigquery": "bigquery",
+    "snowflake": "snowflake",
+    "databricks": "databricks",
+    "postgres": "postgres",
+    "duckdb": "duckdb",
+    "fabric": "tsql",
+}
+
+
+class GateError(Exception):
+    """A broken configuration (a cycle, a missing dbt_project.yml): main prints it as one error line."""
+
+
+@dataclass
+class Config:
+    projects: list[str]
+    engine: str
+    adapter: str
+    dbt_version: str
+    adapter_version: str
+    bouncer_version: str
+    sql_formatter: str
+    sql_formatter_version: str
+    dbt_loom_version: str
+    base_branch: str
+
+
+def load_config(root: Path) -> Config:
+    f = root / CONFIG
+    if not f.is_file():
+        raise GateError(f"{CONFIG} is missing: run the scaffold update to render it")
+    data = _yaml(f)
+    missing = [x.name for x in fields(Config) if x.name not in data]
+    if missing:
+        raise GateError(f"{CONFIG} lacks {', '.join(missing)}: run the scaffold update to render it")
+    values = {x.name: data[x.name] for x in fields(Config)}
+    return Config(**{k: [str(p) for p in v] if k == "projects" else str(v) for k, v in values.items()})
+
+
+Runner = Callable[[list[str], Path, dict[str, str]], subprocess.CompletedProcess]
+
+
+def RUN(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    # S20: add to the inherited environment; the gate's variables alone would drop PATH, and uvx with it
+    try:
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            env={**os.environ, **env},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as e:  # K3: no uvx on PATH is an error line, not a traceback
+        hint = "install uv: https://docs.astral.sh/uv/getting-started/installation/"
+        return subprocess.CompletedProcess(argv, 127, f"cannot run {argv[0]}: {e.strerror}; {hint}", "")
+
+
+def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
+    if cfg.engine == "v2-oss":
+        return ["uvx", "--from", f"dbt-oss=={cfg.dbt_version}", "dbt"]
+    loom = ["--with", f"dbt-loom=={cfg.dbt_loom_version}"] if mesh else []
+    return [
+        "uvx",
+        "--from",
+        f"dbt-core=={cfg.dbt_version}",
+        "--with",
+        f"dbt-{cfg.adapter}=={cfg.adapter_version}",
+        *loom,
+        "dbt",
+    ]
+
+
+def _rel(f: Path) -> str:
+    try:
+        return f.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return str(f)
+
+
+def _yaml(f: Path) -> dict:
+    """A YAML mapping, or {} for a missing or empty file. Malformed YAML or text that is not UTF-8 is a GateError
+    (K3), never a traceback."""
+    if not f.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(f.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as e:
+        raise GateError(f"{_rel(f)}: not valid UTF-8 (byte {e.start})") from None
+    except yaml.YAMLError as e:
+        raise GateError(f"{_rel(f)}: not valid YAML: {' '.join(str(e).split())}") from None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise GateError(f"{_rel(f)}: expected a YAML mapping at the top level")
+    return data
+
+
+def _dbt_project(root: Path, proj: str) -> dict:
+    f = root / proj / "dbt_project.yml"
+    if not f.is_file():
+        raise GateError(f"{proj}: no dbt_project.yml (scripts/scaffold/dbt.yml lists it as a dbt project)")
+    return _yaml(f)
+
+
+def _packages_declared(d: Path) -> bool:
+    return any(_yaml(d / name).get("packages") for name in ("packages.yml", "dependencies.yml"))
+
+
+def _upstream(d: Path) -> list[str]:
+    f = d / "dependencies.yml"
+    entries = _yaml(f).get("projects") or []
+    if not isinstance(entries, list) or not all(isinstance(p, dict) and p.get("name") for p in entries):
+        raise GateError(f"{_rel(f)}: every projects: entry needs a name")
+    return [str(p["name"]) for p in entries]
+
+
+def project_order(root: Path, projects: list[str]) -> list[str]:
+    """Upstream projects first: each dependencies.yml `projects:` name maps to the dbt_project.yml `name:` of a listed
+    project. An upstream outside the list (another repository) does not order anything."""
+    names = {proj: str(_dbt_project(root, proj).get("name")) for proj in projects}
+    by_name = {name: proj for proj, name in names.items()}
+    order: list[str] = []
+
+    def visit(proj: str, trail: list[str]) -> None:
+        if proj in order:
+            return
+        if proj in trail:
+            cycle = [*trail[trail.index(proj) :], proj]
+            raise GateError(f"dbt projects form a cycle: {' -> '.join(names[p] for p in cycle)}")
+        for up in _upstream(root / proj):
+            if up in by_name:
+                visit(by_name[up], [*trail, proj])
+        order.append(proj)
+
+    for proj in projects:
+        visit(proj, [])
+    return order
+
+
+def write_profiles(root: Path, cfg: Config) -> Path:
+    """The parse profile: one placeholder output per distinct `profile:` name. dbt parse never connects."""
+    if cfg.adapter not in PLACEHOLDERS:
+        raise GateError(
+            f"adapter {cfg.adapter!r} has no placeholder profile (known: {', '.join(sorted(PLACEHOLDERS))})"
+        )
+    profiles = {
+        str(name): {"target": TARGET, "outputs": {TARGET: dict(PLACEHOLDERS[cfg.adapter])}}
+        for proj in cfg.projects
+        if (name := _dbt_project(root, proj).get("profile"))
+    }
+    folder = (root / PROFILES).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "profiles.yml").write_text(yaml.safe_dump(profiles, sort_keys=True))
+    return folder
+
+
+def _output(r: subprocess.CompletedProcess) -> str:
+    return f"{r.stdout or ''}{r.stderr or ''}".strip()
+
+
+def _tail(r: subprocess.CompletedProcess, n: int) -> str:
+    return "\n".join(_output(r).splitlines()[-n:])
+
+
+def _git_rc(root: Path, *args: str) -> int:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, check=False).returncode
+
+
+def _lock_clean(root: Path, lock: Path) -> bool:
+    return _lock_state(root, lock) is None
+
+
+def _lock_state(root: Path, lock: Path) -> str | None:
+    """None for a lock that git holds as committed (R9); else what is wrong with it, and the fix."""
+    rel = lock.relative_to(root).as_posix()
+    if _git_rc(root, "ls-files", "--error-unmatch", rel):
+        return "package-lock.yml is not tracked by git: git add and commit it"
+    if _git_rc(root, "diff", "--quiet", "--", rel):
+        return "package-lock.yml has uncommitted changes: commit the lock first"
+    return None
+
+
+def ensure_deps(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> list[str]:
+    """Spec §3.3 typecheck: the lock is clean before and after dbt deps; deps runs only when the key changed."""
+    d = root / proj
+    if not _packages_declared(d):
+        return []
+    lock = d / "package-lock.yml"
+    if not lock.is_file():
+        return [f"{proj}: packages are declared but package-lock.yml is missing: run dbt deps and commit the lock"]
+    if state := _lock_state(root, lock):
+        return [f"{proj}: {state}"]
+    # K5: the same inputs as the CI cache key: a dbt upgrade reinstalls the packages
+    key = hashlib.sha256(
+        f"{cfg.engine}\0{cfg.dbt_version}\0".encode()
+        + b"".join(
+            (d / n).read_bytes() for n in ("package-lock.yml", "packages.yml", "dependencies.yml") if (d / n).is_file()
+        )
+    ).hexdigest()
+    stamp = d / "dbt_packages/.scaffold-deps-key"
+    if stamp.is_file() and stamp.read_text() == key:
+        return []
+    r = run([*dbt_argv(cfg, False), "deps", "--profiles-dir", str(profiles)], d, ENV)
+    if r.returncode:
+        network = "the first run needs network (hub.getdbt.com)"
+        return [f"{proj}: dbt deps failed (exit {r.returncode}); {network}: {_tail(r, PARSE_TAIL)}"]
+    if not _lock_clean(root, lock):
+        return [f"{proj}: dbt deps rewrote package-lock.yml: the lock is stale; run dbt deps and commit the lock"]
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(key)
+    return []
+
+
+def parse(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> list[str]:
+    """dbt parse in the project folder: every ref and source resolves. A mesh project resolves its upstream projects
+    through dbt-loom, which reads DBT_LOOM_CONFIG; its manifest paths resolve against the project folder (0005 P4)."""
+    d = root / proj
+    env = dict(ENV)
+    upstream = _upstream(d)
+    if upstream and cfg.engine == "v2-oss":
+        names = ", ".join(upstream)
+        return [
+            f"{proj}: engine v2-oss cannot resolve cross-project refs (dbt-loom runs on v1 only): depends on {names}"
+        ]
+    if upstream:
+        resolver = d / LOOM_CONFIG
+        if not resolver.is_file():
+            noun = "project" if len(upstream) == 1 else "projects"
+            return [f"{proj}: depends on {noun} {', '.join(upstream)} but has no {LOOM_CONFIG} (the mesh resolver)"]
+        env["DBT_LOOM_CONFIG"] = str(resolver.resolve())
+    errors = ensure_deps(root, cfg, proj, profiles, run)
+    if errors:
+        return errors
+    r = run([*dbt_argv(cfg, bool(upstream)), "parse", "--profiles-dir", str(profiles)], d, env)
+    if r.returncode:
+        return [f"{proj}: dbt parse failed: {_tail(r, PARSE_TAIL)}"]
+    return []
+
+
+def typecheck(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
+    profiles = write_profiles(root, cfg)
+    return [e for proj in project_order(root, cfg.projects) for e in parse(root, cfg, proj, profiles, run)]
+
+
+def audit(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
+    """package-lock.yml matches the declared packages: dbt deps --lock must leave a clean lock unchanged."""
+    profiles = write_profiles(root, cfg)
+    errors: list[str] = []
+    for proj in project_order(root, cfg.projects):
+        d = root / proj
+        if not _packages_declared(d):
+            print(f"scaffold-dbt-audit: {proj}: no packages declared; lock check skipped")
+            continue
+        lock = d / "package-lock.yml"
+        if not lock.is_file():
+            errors.append(
+                f"{proj}: packages are declared but package-lock.yml is missing: run dbt deps, commit the lock"
+            )
+            continue
+        if state := _lock_state(root, lock):
+            errors.append(f"{proj}: {state}")
+            continue
+        r = run([*dbt_argv(cfg, False), "deps", "--lock", "--profiles-dir", str(profiles)], d, ENV)
+        if r.returncode:
+            errors.append(
+                f"{proj}: dbt deps --lock failed (exit {r.returncode}); it needs network (hub.getdbt.com):"
+                f" {_tail(r, PARSE_TAIL)}"
+            )
+        elif not _lock_clean(root, lock):
+            # S25: the gate's own sentence; the tool tail shows what dbt did
+            errors.append(
+                f"{proj}: dbt deps --lock changed package-lock.yml: the lock is stale; run dbt deps and commit the"
+                f" lock: {_tail(r, PARSE_TAIL)}"
+            )
+        else:
+            print(f"scaffold-dbt-audit: {proj}: package-lock.yml matches the declared packages")
+    return errors
+
+
+def bouncer_argv(cfg: Config) -> list[str]:
+    return ["uvx", "--from", f"dbt-bouncer=={cfg.bouncer_version}", "dbt-bouncer"]
+
+
+def _bouncer_failure(code: int, baselined: bool) -> str:
+    """K4: name what failed. Exit 1 is dbt-bouncer's check-failures exit (4.0.0 ExitCode.CHECK_ERRORS)."""
+    if not baselined:
+        return f"dbt-bouncer failed (exit {code}); no {BASELINE_FILE}: {BOUNCER_REMEDY.missing}"
+    if code == BOUNCER_CHECK_ERRORS:
+        return f"dbt-bouncer found failures beyond {BASELINE_FILE} (exit {code})"
+    return f"dbt-bouncer failed (exit {code})"
+
+
+def test(root: Path, cfg: Config, before: str | None = None, run: Runner = RUN) -> list[str]:
+    """Per project: parse (dbt-bouncer reads the manifest it writes), dbt-bouncer against the project's baseline, and
+    the ratchet on that baseline. The bouncer runs in the project folder, so the team's `dbt_artifacts_dir: target`
+    resolves (S26)."""
+    profiles = write_profiles(root, cfg)
+    errors: list[str] = []
+    for proj in project_order(root, cfg.projects):
+        d = root / proj
+        parsed = parse(root, cfg, proj, profiles, run)
+        errors += parsed
+        if not parsed:
+            # no baseline file: the bouncer reports every failure, and the ratchet below names the remedy
+            baseline = ["--baseline", BASELINE_FILE] if (d / BASELINE_FILE).is_file() else []
+            r = run([*bouncer_argv(cfg), "run", "--config-file", BOUNCER_CONFIG, *baseline], d, ENV)
+            if r.returncode:
+                print(_output(r))
+                errors.append(f"{proj}: {_bouncer_failure(r.returncode, bool(baseline))}")
+            else:
+                print(f"scaffold-dbt-test: {proj}: dbt-bouncer passed")
+        ok, message = guard.ratchet(
+            root,
+            cfg.base_branch,
+            before,
+            path=Path(proj) / BASELINE_FILE,
+            total=guard.bouncer_total,
+            noun="baselined bouncer failures",
+            remedy=BOUNCER_REMEDY,
+        )
+        if ok:
+            print(f"scaffold-dbt-test: {proj}: {message}")
+        else:
+            errors.append(f"{proj}: {message}")
+    return errors
+
+
+def bouncer_baseline(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
+    """Once, at adopt: record each project's current dbt-bouncer failures. An existing baseline is never replaced."""
+    profiles = write_profiles(root, cfg)
+    errors: list[str] = []
+    for proj in project_order(root, cfg.projects):
+        d = root / proj
+        if (d / BASELINE_FILE).exists():
+            errors.append(f"{proj}: {BASELINE_FILE} exists; adopt writes it once (delete it to take a new one)")
+            continue
+        parsed = parse(root, cfg, proj, profiles, run)
+        if parsed:
+            errors += parsed
+            continue
+        argv = [*bouncer_argv(cfg), "baseline", "--config-file", BOUNCER_CONFIG, "--output-file", BASELINE_FILE]
+        r = run(argv, d, ENV)
+        if r.returncode:
+            errors.append(f"{proj}: dbt-bouncer baseline failed (exit {r.returncode}): {_tail(r, PARSE_TAIL)}")
+        else:
+            print(f"scaffold-dbt-bouncer-baseline: {proj}: wrote {(Path(proj) / BASELINE_FILE).as_posix()}")
+    return errors
+
+
+def formatter_tool(cfg: Config) -> list[str]:
+    """The pinned formatter. Adopt checks that it installs with this argv shape (scaffold.py dbt_pin_argvs)."""
+    v = cfg.sql_formatter_version
+    if cfg.sql_formatter == "sqlfmt":
+        return ["uvx", "--from", f"shandy-sqlfmt[jinjafmt]=={v}", "sqlfmt"]
+    return ["uvx", "--from", f"sqlfluff=={v}", "sqlfluff"]
+
+
+def formatter_argv(cfg: Config) -> list[str]:
+    check = ["--check", "--diff"] if cfg.sql_formatter == "sqlfmt" else ["lint"]
+    return [*formatter_tool(cfg), *check]
+
+
+def _owner(rel: str, projects: list[str]) -> str | None:
+    """The project a repo-relative path belongs to: the deepest listed folder that holds it (. holds everything)."""
+    holders = [p for p in projects if p == "." or rel.startswith(f"{p}/")]
+    return max(holders, key=lambda p: (p != ".", len(p)), default=None)
+
+
+def _sql_inputs(root: Path, cfg: Config, proj: str, names: list[str]) -> list[str]:
+    """The project's own .sql files among `names`. For sqlfluff, without the ones the project's .sqlfluffignore
+    matches (paths relative to the project): the filter applies to the input set and to the changed files alike."""
+    own = [n for n in names if n.endswith(".sql") and _owner(n, cfg.projects) == proj]
+    ignore = root / proj / ".sqlfluffignore"
+    if cfg.sql_formatter != "sqlfluff" or not ignore.is_file():
+        return own
+    spec = pathspec.GitIgnoreSpec.from_lines(ignore.read_text().splitlines())
+    prefix = "" if proj == "." else f"{proj}/"
+    return [n for n in own if not spec.match_file(n.removeprefix(prefix))]
+
+
+# R5: one rule with scaffold.py SQLFLUFF_CONFIGS (parity test): each file sqlfluff reads its config from, and the
+# section that makes it a sqlfluff config (None: any content)
+SQLFLUFF_CONFIGS = {
+    "setup.cfg": re.compile(r"^\[sqlfluff", re.MULTILINE),
+    "tox.ini": re.compile(r"^\[sqlfluff", re.MULTILINE),
+    "pep8.ini": re.compile(r"^\[sqlfluff", re.MULTILINE),
+    ".sqlfluff": None,
+    "pyproject.toml": re.compile(r"^\[tool\.sqlfluff", re.MULTILINE),
+}
+
+
+def sqlfluff_config(root: Path, proj: str) -> str | None:
+    """The team's sqlfluff config that applies to the project, or None: the files above in the project folder and
+    each parent up to the repo root. Adopt seeds a .sqlfluff by the same rule (scaffold.py sqlfluff_config)."""
+    folder = Path(proj)
+    for d in [folder, *folder.parents]:
+        for name, section in SQLFLUFF_CONFIGS.items():
+            path = root / d / name
+            if path.is_file() and (section is None or section.search(path.read_text(errors="replace"))):
+                return (d / name).as_posix()
+    return None
+
+
+def _format_check(root: Path, cfg: Config, proj: str, files: list[str], run: Runner) -> list[str]:
+    argv = formatter_argv(cfg)
+    if cfg.sql_formatter == "sqlfluff":
+        # K6: the jinja templater (spec §3.3). R3: it cannot resolve package macros, so the gate drops the
+        # templating errors (TMP) itself; layout and parse rules still run (0005 P8). The team's file stays as is.
+        argv += ["--templater", "jinja", "--ignore", "templating"]
+        if sqlfluff_config(root, proj) is None:  # R5: the team's own dialect wins wherever its config applies
+            argv += ["--dialect", SQLFLUFF_DIALECT[cfg.adapter]]
+    r = run([*argv, *files], root, ENV)
+    if r.returncode:
+        print(_output(r))
+        return [f"{proj}: {cfg.sql_formatter} found issues in {len(files)} checked files (exit {r.returncode})"]
+    return []
+
+
+def lint(root: Path, cfg: Config, before: str | None = None, run: Runner = RUN) -> list[str]:
+    """The formatter on the changed .sql files of each project, from the repo root (spec §3.3 lint)."""
+    base = inputs.resolve_base(root, cfg.base_branch, before)
+    if base is None:
+        b = cfg.base_branch
+        return [f"cannot resolve the base branch '{b}' (fetch it: git fetch origin {b})"]
+    errors: list[str] = []
+    for proj in cfg.projects:
+        spec = [f":(glob){'' if proj == '.' else f'{proj}/'}**/*.sql"]
+        m = _sql_inputs(root, cfg, proj, inputs.files(root, spec))
+        n = _sql_inputs(root, cfg, proj, inputs.changed(root, spec, base))
+        print(f"scaffold-dbt-lint: {proj}: {cfg.sql_formatter}: {len(n)} changed of {len(m)} files")
+        if not m:  # K1: the zero-input rule, counted after the .sqlfluffignore filter
+            after = " (after .sqlfluffignore)" if cfg.sql_formatter == "sqlfluff" else ""
+            errors.append(f"{proj}: no SQL files to check{after}")
+        elif n:
+            errors += _format_check(root, cfg, proj, n, run)
+    return errors
+
+
+def lint_files(root: Path, cfg: Config, files: list[str], run: Runner = RUN) -> list[str]:
+    """The pre-commit entry: the same check on the staged files pre-commit passes, grouped by project."""
+    names = [Path(f).as_posix() for f in files]
+    errors: list[str] = []
+    for proj in cfg.projects:
+        own = _sql_inputs(root, cfg, proj, names)
+        if own:
+            errors += _format_check(root, cfg, proj, own, run)
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dbt_gates.py", description=__doc__)
+    sub = ap.add_subparsers(dest="gate", required=True)
+    for name in ("typecheck", "audit", "bouncer-baseline"):
+        sub.add_parser(name)
+    for name in ("test", "lint"):
+        sub.add_parser(name).add_argument("--before", default="", help="the previous tip of a push; empty means none")
+    sub.add_parser("lint-files").add_argument("files", nargs="*")
+    a = ap.parse_args(argv)
+    root = Path.cwd()
+    before = getattr(a, "before", "") or None
+    gates: dict[str, Callable[[Config], list[str]]] = {
+        "typecheck": lambda cfg: typecheck(root, cfg),
+        "audit": lambda cfg: audit(root, cfg),
+        "test": lambda cfg: test(root, cfg, before),
+        "bouncer-baseline": lambda cfg: bouncer_baseline(root, cfg),
+        "lint": lambda cfg: lint(root, cfg, before),
+        "lint-files": lambda cfg: lint_files(root, cfg, a.files),
+    }
+    try:
+        errors = gates[a.gate](load_config(root))
+    except GateError as e:
+        errors = [str(e)]
+    label = "lint" if a.gate == "lint-files" else a.gate  # the pre-commit hook id is scaffold-dbt-lint
+    for e in errors:
+        print(f"scaffold-dbt-{label}: {e}")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

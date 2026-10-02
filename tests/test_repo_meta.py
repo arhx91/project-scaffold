@@ -67,6 +67,14 @@ def test_release_wires_version_input_into_make_ci():
         assert env.get("SCAFFOLD_RELEASE_VERSION") == "${{ inputs.version }}"
 
 
+def test_release_runs_the_serial_tests_after_make_ci():
+    """Task 2+3 review Minor 5: make ci runs the tests in parallel; the release also runs them in one process."""
+    jobs = yaml.safe_load((REPO / ".github/workflows/release.yml").read_text())["jobs"]
+    runs = [step.get("run") for step in jobs["verify"]["steps"]]
+    assert "make ci" in runs
+    assert runs[runs.index("make ci") + 1] == "make test-serial"
+
+
 MAIN_ONLY = "github.ref == 'refs/heads/main'"
 
 
@@ -153,6 +161,18 @@ def test_make_lint_checks_the_line_length_of_template_scripts():
         "uv run ruff check --line-length 120 --extend-select E501 template/project/scripts"
         in lint
     )
+    # S19: ruff's walk skips a brace-named pack script (no .py suffix), so each lint line names them
+    pack_scripts = re.search(
+        r"^PACK_SCRIPTS := (.*)$", (REPO / "Makefile").read_text(), re.MULTILINE
+    )
+    assert pack_scripts and "bump_tools.py{% endif %}" in pack_scripts[1]
+    assert [
+        ln
+        for ln in lint.splitlines()
+        if "uv run ruff" in ln
+        and "template/project/scripts" in ln
+        and "$(PACK_SCRIPTS)" not in ln
+    ] == []
 
 
 def test_make_ci_still_runs_the_render_matrix():
@@ -163,3 +183,12 @@ def test_make_ci_still_runs_the_render_matrix():
     assert "uv run pytest -m matrix -o addopts=" in mk
     pyproject = (REPO / "pyproject.toml").read_text()
     assert '"matrix: ' in pyproject
+
+
+def test_test_targets_run_in_parallel_and_a_serial_target_exists():
+    mk = (REPO / "Makefile").read_text()
+    targets = dict(re.findall(r"^([a-z-]+):\n\t(.+)$", mk, re.MULTILINE))
+    assert "-n auto --dist loadfile" in targets["test"]
+    assert "-n auto --dist loadfile" in targets["matrix"]
+    assert "-n" not in targets["test-serial"].split()
+    assert "pytest-xdist" in (REPO / "pyproject.toml").read_text()

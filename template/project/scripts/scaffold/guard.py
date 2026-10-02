@@ -12,6 +12,7 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -259,6 +260,9 @@ BASELINE_HEADER = (
 )
 Key = tuple[str, str, str]
 ZERO_SHA = re.compile(r"0+")
+# written by --rebaseline-pack (spec §3.5): the header that lets ratchet case 4b pass the change that adds a pack
+REBASELINED = re.compile(r"^# rebaselined for pack (\S+)$", re.MULTILINE)
+ANSWERS_FILE = Path(".copier-answers.scaffold.yml")
 
 
 def digest(text: str) -> str:
@@ -285,9 +289,11 @@ def parse_baseline(text: str) -> dict[Key, int]:
     return counts
 
 
-def format_baseline(counts: dict[Key, int]) -> str:
+def format_baseline(counts: dict[Key, int], previous: str = "") -> str:
+    """`previous`: the file this replaces. Its `# rebaselined for pack` lines carry over, once each (S8)."""
+    notes = [f"# rebaselined for pack {p}" for p in dict.fromkeys(REBASELINED.findall(previous))]
     rows = [f"{p}\t{r}\t{h}\t{c}" for (p, r, h), c in sorted(counts.items())]
-    return "\n".join([BASELINE_HEADER, *rows]) + "\n"
+    return "\n".join([BASELINE_HEADER, *notes, *rows]) + "\n"
 
 
 def read_baseline(root: Path) -> dict[Key, int] | None:
@@ -334,8 +340,24 @@ def prune_baseline(root: Path) -> int:
         raise SystemExit(f"guard: no {BASELINE}: run make scaffold-guard-baseline")
     current = tally(suppression_violations(root))
     new = {k: min(n, current.get(k, 0)) for k, n in old.items() if min(n, current.get(k, 0)) > 0}
-    (root / BASELINE).write_text(format_baseline(new))
+    (root / BASELINE).write_text(format_baseline(new, (root / BASELINE).read_text()))
     return sum(old.values()) - sum(new.values())
+
+
+def rebaseline_pack(root: Path, pack: str) -> int:
+    """A new pack's rules replace the core rule for its extensions (spec §3.5): the debt in those files moves to the
+    pack rules. Drop their entries, add their current tally, and mark the file for ratchet case 4b."""
+    f = root / BASELINE
+    if not f.is_file():
+        raise SystemExit(f"guard: no {BASELINE}: run make scaffold-guard-baseline")
+    text = f.read_text()
+    exts = tuple(e for r in pack_rules(root) for e in r.extensions)
+    if not exts:
+        raise SystemExit(f"guard: no pack rule in {RULES_FILE} covers an extension: nothing to rebaseline for {pack}")
+    kept = {k: n for k, n in parse_baseline(text).items() if not k[0].endswith(exts)}
+    moved = tally([v for v in suppression_violations(root) if v.path.endswith(exts)])
+    f.write_text(format_baseline({**kept, **moved}, f"{text}\n# rebaselined for pack {pack}\n"))
+    return sum(moved.values())
 
 
 def _commit_of(root: Path, ref: str) -> str | None:
@@ -349,17 +371,78 @@ def _commit_of(root: Path, ref: str) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _baseline_at(root: Path, commit: str) -> str | None:
+def _baseline_at(root: Path, commit: str, path: Path = BASELINE) -> str | None:
     r = subprocess.run(
-        ["git", "show", f"{commit}:{BASELINE.as_posix()}"], cwd=root, capture_output=True, text=True, check=False
+        ["git", "show", f"{commit}:{path.as_posix()}"], cwd=root, capture_output=True, text=True, check=False
     )
     return r.stdout if r.returncode == 0 else None
 
 
-def ratchet(root: Path, base_branch: str, before: str | None = None) -> tuple[bool, str]:
-    """The growth check (spec §2.2 practice 2): seven cases, in order, and the first match wins. The HEAD side is
-    the working-tree baseline, which is HEAD itself in CI (plan R3). The base: a usable push `before`, else
-    origin/<base_branch>, else <base_branch> (plan R4)."""
+def guard_total(text: str) -> int:
+    return sum(parse_baseline(text).values())
+
+
+def bouncer_total(text: str) -> int:
+    return len(json.loads(text)["failures"])
+
+
+@dataclass(frozen=True)
+class Remedy:
+    """The fix a failing ratchet names (S6): `missing` for case 5 (no baseline anywhere), `grown` for case 7. Case 6
+    names its own fix, a checkout of `path` from the base."""
+
+    missing: str
+    grown: str
+
+
+GUARD_REMEDY = Remedy("run make scaffold-guard-baseline", "give the new suppression why: and until: instead")
+
+
+def _text_or_none(f: Path) -> str | None:
+    return f.read_text() if f.is_file() else None
+
+
+def _without_paths(text: str, exts: tuple[str, ...]) -> str:
+    """The baseline text without the entries whose path ends with one of `exts` (comment lines stay)."""
+    if not exts:
+        return text
+    keep = [ln for ln in text.splitlines() if ln.startswith("#") or not ln.split("\t", 1)[0].endswith(exts)]
+    return "\n".join(keep) + "\n"
+
+
+def _answer_packs(text: str | None) -> set[str]:
+    """`packs` from a copier answers file, which copier writes as a block list. Stdlib only: no YAML parser."""
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("packs:"):
+            continue
+        flow = line.removeprefix("packs:").strip()
+        if flow.startswith("["):
+            return {p.strip().strip("'\"") for p in flow.strip("[]").split(",") if p.strip()}
+        items = []
+        for item in lines[i + 1 :]:
+            if not item.lstrip().startswith("- "):
+                break
+            items.append(item.lstrip()[2:].strip().strip("'\""))
+        return set(items)
+    return set()
+
+
+def ratchet(
+    root: Path,
+    base_branch: str,
+    before: str | None = None,
+    *,
+    path: Path = BASELINE,
+    total: Callable[[str], int] = guard_total,
+    noun: str = "baselined suppressions",
+    remedy: Remedy = GUARD_REMEDY,
+) -> tuple[bool, str]:
+    """The growth check (spec §2.2 practice 2) on any baseline file: seven cases in order, and the first match wins.
+    In a change that adds a pack (4b), case 7 sees only the entries that no pack rule covers, and its counts say so.
+    A baseline that `total` cannot read is red ("cannot read", G3). The HEAD side is the working-tree file, which is
+    HEAD itself in CI (plan R3). The base: a usable push `before`, else origin/<base_branch>, else <base_branch>
+    (plan R4)."""
     head = _commit_of(root, "HEAD")
     if head is None:
         return True, "ratchet: skipped, the repository has no commits yet"
@@ -374,20 +457,34 @@ def ratchet(root: Path, base_branch: str, before: str | None = None) -> tuple[bo
         )
     if base == head:
         return True, "ratchet: base and HEAD are the same commit; ratchet enforced on pull requests and pushes only"
-    at_base, here = _baseline_at(root, base), root / BASELINE
+    at_base, here = _baseline_at(root, base, path), root / path
     if at_base is None and here.is_file():
-        return True, f"ratchet: {BASELINE} is added by this change (the adoption)"
+        return True, f"ratchet: {path} is added by this change (the adoption)"
     if at_base is None:
-        return False, "ratchet: no baseline: run make scaffold-guard-baseline"
+        return False, f"ratchet: no baseline: {remedy.missing}"
     if not here.is_file():
-        return False, f"ratchet: {BASELINE} was deleted; restore it: git checkout {base[:12]} -- {BASELINE}"
-    was, now = sum(parse_baseline(at_base).values()), sum(parse_baseline(here.read_text()).values())
+        return False, f"ratchet: {path} was deleted; restore it: git checkout {base[:12]} -- {path}"
+    here_text = here.read_text()
+    # 4b (S5, G1): a re-baseline for a pack that this change adds to the answers file exempts the pack-covered
+    # entries; the rest still goes through case 7. Residual: the pack-adding change still absorbs new debt in
+    # pack-covered files, so add a pack in a change that does nothing else.
+    arrived = _answer_packs(_text_or_none(root / ANSWERS_FILE)) - _answer_packs(_baseline_at(root, base, ANSWERS_FILE))
+    marked = set(REBASELINED.findall(here_text)) - set(REBASELINED.findall(at_base))
+    new_packs = sorted(marked & arrived)
+    exempt = tuple(e for r in pack_rules(root) for e in r.extensions) if new_packs else ()
+    totals: list[int] = []
+    for side, text in ((f"{path} at {base[:12]}", at_base), (str(path), here_text)):
+        try:
+            totals.append(total(_without_paths(text, exempt)))
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            return False, f"ratchet: cannot read {side}: {type(e).__name__}: {e}"
+    was, now = totals
     if now > was:
-        return False, (
-            f"ratchet: {BASELINE} grew from {was} to {now} baselined suppressions; give the new suppression"
-            " why: and until: instead"
-        )
-    return True, f"ratchet: {now} baselined suppressions (base: {was})"
+        part = f" (outside the files of pack {', '.join(new_packs)})" if exempt else ""
+        return False, f"ratchet: {path} grew from {was} to {now} {noun}{part}; {remedy.grown}"
+    if new_packs:
+        return True, f"ratchet: {path} re-baselined for pack {new_packs[0]} by this change"
+    return True, f"ratchet: {now} {noun} (base: {was})"
 
 
 def check_conflicts(root: Path) -> list[str]:
@@ -418,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--write-baseline", action="store_true", help=f"create {BASELINE} once")
     mode.add_argument("--prune", action="store_true", help=f"remove fixed debt from {BASELINE}")
+    mode.add_argument("--rebaseline-pack", metavar="PACK", help=f"move the debt a new pack's rules cover in {BASELINE}")
     ap.add_argument("--base-branch", help="the branch the ratchet compares with")
     ap.add_argument("--before", default="", help="the previous tip of a push (CI passes it); empty means none")
     args = ap.parse_args(argv)
@@ -427,6 +525,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.prune:
         print(f"guard: pruned {prune_baseline(root)} fixed suppression(s) from {BASELINE}")
+        return 0
+    if args.rebaseline_pack:
+        n = rebaseline_pack(root, args.rebaseline_pack)
+        print(
+            f"guard: rebaselined {BASELINE} for pack {args.rebaseline_pack}: {n} baselined suppression(s) in its files"
+        )
         return 0
     errors = check_rules(root) + check_evidence(root) + check_suppressions(root) + check_conflicts(root)
     if args.base_branch:

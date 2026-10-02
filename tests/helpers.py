@@ -34,6 +34,27 @@ BASE_ANSWERS: dict = {
     "observability": "none",
 }
 
+DBT_ANSWERS: dict = {
+    "packs": ["dbt"],
+    "dbt_projects": ["."],
+    "orchestration": "self-hosted",
+    "engine": "v1",
+    "dbt_adapter": "duckdb",
+    "dbt_version": "1.12.5",
+    "dbt_adapter_version": "1.11.0",
+    "dbt_bouncer_version": "4.0.0",
+    "sql_formatter": "sqlfluff",
+    "sql_formatter_version": "4.3.0",
+}
+DBT_TOKENS = [
+    r"dbt_gates",
+    r"dbt-bouncer",
+    r"sqlfluff",
+    r"sqlfmt",
+    r"dbt_project",
+    r"dbt_packages",
+]
+
 
 class _Loader(yaml.SafeLoader):
     """Treat copier's `!include` as an opaque marker so plain YAML parsing works."""

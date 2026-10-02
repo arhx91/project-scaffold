@@ -1,0 +1,5 @@
+- **Every model has a description and follows the project's naming convention.** An undescribed model is one nobody can safely change. Enforced by: gate(make scaffold-dbt-test).
+- **Every `ref` and `source` resolves, and in mesh every upstream has a resolver.** A broken reference fails only when the job runs. Enforced by: gate(make scaffold-dbt-typecheck).
+- **Every SQL suppression is a real sqlfluff noqa with `why:` and `until:`.** A noqa that suppresses nothing, or says nothing, hides debt. Enforced by: gate(make scaffold-guard).
+- **When packages are declared, `package-lock.yml` is committed and consistent with them.** `dbt deps` silently rewrites a stale lock, so the gates would run code nobody reviewed. Enforced by: gate(make scaffold-dbt-audit).
+- **Changes to column names or types of public models go through model versions.** A downstream project breaks without warning otherwise. Enforced by: review.

@@ -1,0 +1,16 @@
+{%- if sql_formatter == 'sqlfluff' %}
+  - repo: local
+    hooks:
+      # the same exact-pinned sqlfluff the lint gate runs (scripts/scaffold/dbt.yml): one pin source, and no
+      # Dependabot-bumped rev inside this managed block (spec C3)
+      - id: scaffold-dbt-lint
+        name: sqlfluff on staged SQL (scaffold pin)
+        language: system
+        entry: uv run --script scripts/scaffold/dbt_gates.py lint-files
+        types: [sql]
+{%- if '.' not in dbt_projects %}
+        files: ^({% for p in dbt_projects %}{{ p | replace('.', '\\.') }}/{{ '|' if not loop.last }}{% endfor %})
+{%- endif %}
+{%- else %}
+  # dbt: sqlfmt formats through the team's own sqlfmt hook; the scaffold adds none
+{%- endif %}
