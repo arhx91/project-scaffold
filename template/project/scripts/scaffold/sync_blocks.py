@@ -6,10 +6,11 @@
 
 Only the text between `>>> scaffold:<part>` markers belongs to the scaffold; everything else in a managed
 file is the team's and is never reordered. Block sources live in scripts/scaffold/blocks/, one per managed
-file, as `@@ <part> @@` sections; the optional `@@ preamble @@` is written once, when the file is created.
-A source that was not rendered (agent layer off) is skipped, so no file is created for it. `.claude/settings.json`
-has no comments, so it gets a structured merge from settings.lines instead (spec §1.3b). A refusal is atomic:
-every target's new content is computed and validated before any file is written."""
+file, named `<name>.blocks`: the suffix goes last, so prettier, check-yaml and editors treat a source as text and
+never parse it as YAML or markdown. A source holds `@@ <part> @@` sections; the optional `@@ preamble @@` is written
+once, when the file is created. A source that was not rendered (agent layer off) is skipped, so no file is created
+for it. `.claude/settings.json` has no comments, so it gets a structured merge from settings.lines instead
+(spec §1.3b). A refusal is atomic: every target's new content is computed and validated before any file is written."""
 
 import json
 import re
@@ -22,6 +23,7 @@ from pathlib import Path
 import yaml
 
 BLOCKS = Path("scripts/scaffold/blocks")
+SUFFIX = ".blocks"  # a source is BLOCKS / (Target.source + SUFFIX)
 PREAMBLE = "preamble"
 SECTION = re.compile(r"^@@ (?P<part>[a-z0-9-]+) @@[ \t]*$", re.MULTILINE)
 LEGACY = ("# >>> scaffold >>>", "# <<< scaffold <<<")  # the v0.1.x .gitignore markers
@@ -34,6 +36,7 @@ class _Style:
     begin: str  # str.format template with {indent} and {part}
     end: str
     pattern: re.Pattern[str]  # matches either marker; groups: indent, dir (>>> or <<<), part
+    pad: bool = False  # a blank line inside each marker: prettier separates an html comment from a heading or list
 
 
 _HASH = _Style(
@@ -48,6 +51,7 @@ _STYLES: dict[str, _Style] = {
         "<!-- >>> scaffold:{part} >>> -->",
         "<!-- <<< scaffold:{part} <<< -->",
         re.compile(r"^(?P<indent>)<!-- (?P<dir>>>>|<<<) scaffold:(?P<part>[a-z0-9-]+) (?P=dir) -->[ \t]*$"),
+        pad=True,
     ),
 }
 
@@ -151,12 +155,18 @@ def _indented(body: str, indent: str) -> list[str]:
     return [indent + ln if ln.strip() else "" for ln in textwrap.dedent(body).splitlines()]
 
 
+def _body(style: str, body: str, indent: str) -> list[str]:
+    """The lines between a block's markers: the one place both writers (_append, the refresh in apply) get them."""
+    lines = _indented(body, indent)
+    return ["", *lines, ""] if _style(style).pad else lines
+
+
 def _append(lines: list[str], style: str, missing: list[str], parts: dict[str, str]) -> list[str]:
     while lines and not lines[-1].strip():
         lines = lines[:-1]
     for part in missing:
         begin, end = markers(style, part)
-        lines = [*lines, *([""] if lines else []), begin, *_indented(parts[part], ""), end]
+        lines = [*lines, *([""] if lines else []), begin, *_body(style, parts[part], ""), end]
     return lines
 
 
@@ -179,7 +189,7 @@ def _insert_yaml(lines: list[str], target: Target, missing: list[str], parts: di
     new: list[str] = []
     for part in missing:
         begin, end = markers("yaml", part, indent)
-        new += [begin, *_indented(parts[part], indent), end]
+        new += [begin, *_body("yaml", parts[part], indent), end]
     return [*lines[:at], *new, *lines[at:]]
 
 
@@ -247,7 +257,7 @@ def apply(text: str, target: Target, parts: dict[str, str]) -> tuple[str, list[s
             lines = _append(lines, target.style, missing, parts)
     for part, (begin, end, indent) in sorted(found.items(), key=lambda kv: -kv[1][0]):
         if part in parts:
-            lines[begin + 1 : end] = _indented(parts[part], indent)
+            lines[begin + 1 : end] = _body(target.style, parts[part], indent)
     new = "\n".join(lines) + "\n" if lines else ""
     if target.style == "yaml":
         try:
@@ -267,6 +277,24 @@ def _setting_entries(path: Path) -> list[tuple[str, str]]:
             raise _fail(f"{path}: expected 'permissions.<list> <entry>', got {ln!r}")
         out.append((key.split(".", 1)[1], entry))
     return out
+
+
+def _json(value: object, depth: int = 0, used: int = 0, tail: int = 0) -> str:
+    """JSON laid out the way prettier lays it out, so a team's prettier hook never rewrites what sync wrote: an object
+    always expands; an array of scalars stays on one line when that line fits 80 columns. `used` counts the columns
+    before the value on its line, `tail` those after it (a comma)."""
+    pad = "  " * (depth + 1)
+    if isinstance(value, dict) and value:
+        rows = [(f"{pad}{json.dumps(k)}: ", v) for k, v in value.items()]
+        lines = [head + _json(v, depth + 1, len(head), i < len(rows) - 1) for i, (head, v) in enumerate(rows)]
+        return "{\n" + ",\n".join(lines) + "\n" + "  " * depth + "}"
+    if isinstance(value, list) and value:
+        flat = json.dumps(value)
+        if not any(isinstance(v, dict | list) and v for v in value) and used + len(flat) + tail <= 80:
+            return flat
+        lines = [pad + _json(v, depth + 1, len(pad), i < len(value) - 1) for i, v in enumerate(value)]
+        return "[\n" + ",\n".join(lines) + "\n" + "  " * depth + "]"
+    return json.dumps(value)
 
 
 def settings_text(root: Path) -> str | None:
@@ -304,7 +332,7 @@ def settings_text(root: Path) -> str | None:
         del data["permissions"]
     if old is not None and json.loads(old) == data:
         return None
-    return json.dumps(data, indent=2) + "\n"
+    return _json(data) + "\n"
 
 
 def _read(path: Path) -> tuple[str | None, bool]:
@@ -325,10 +353,10 @@ def sync(root: Path) -> list[str]:
     warnings: list[str] = []
     writes: list[tuple[Path, str, bool]] = []
     for target in TARGETS:
-        source = root / BLOCKS / target.source
+        source = root / BLOCKS / (target.source + SUFFIX)
         if not source.is_file():
             continue
-        parts = parse_source(source.read_text(), str(BLOCKS / target.source))
+        parts = parse_source(source.read_text(), str(BLOCKS / (target.source + SUFFIX)))
         preamble = parts.pop(PREAMBLE, None)
         path = root / target.path
         old, crlf = _read(path)

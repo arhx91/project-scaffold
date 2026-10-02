@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -9,11 +10,14 @@ import yaml
 from copier import run_copy
 from helpers import (
     BASE_ANSWERS,
+    PRETTIER,
     REPO,
     load_module,
     ownership,
     remote_src_prefixes,
     render,
+    rendered_files,
+    spec_for,
 )
 
 sc = load_module(REPO / "scripts/scaffold.py", "scaffold")
@@ -166,8 +170,11 @@ def test_write_overlay_missing_skill_exits(tmp_path):
 
 
 def test_copier_data_strips_skill_only_keys():
-    data = sc.copier_data({**OK, "personal_overlay": True, "run_ci": True})
+    data = sc.copier_data(
+        {**OK, "personal_overlay": True, "run_ci": True, "exclude_owned": True}
+    )
     assert "personal_overlay" not in data and "run_ci" not in data
+    assert "exclude_owned" not in data
     assert data == OK
 
 
@@ -712,6 +719,8 @@ def test_detect_subcommand_prints_json(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out) == {
         "decisions_dir": "adr",
         "base_branch": None,
+        "formatter_hooks": [],
+        "precommit_exclude": None,
     }
 
 
@@ -1996,6 +2005,30 @@ def test_adopt_writes_the_baseline_and_the_adoption_record(
         assert fact in record, fact
 
 
+@pytest.mark.matrix
+@pytest.mark.parametrize("new", [True, False])
+@pytest.mark.parametrize(
+    "case",
+    ["not needed", "added", "combined", "manual-add", "manual-replace", "manual-merge"],
+)
+def test_the_adoption_record_is_prettier_stable(tmp_path, new, case):
+    """v0.2.2: the record is not owned, so a team's prettier hook sees it in the adopt commit. Each form of the
+    exclude line counts, the three manual instructions too."""
+    answers = {"packs": ["python"], "base_branch": "main"}
+    rx, pc = sc.owned_exclude_regex(), "repos: []\n"
+    teams = {  # the team file each manual instruction is written for
+        "manual-add": pc,
+        "manual-replace": 'exclude: "\\\\.csv$"\n' + pc,
+        "manual-merge": "exclude: |\n  (?x)^a/\n" + pc,
+    }
+    exclude = f"manual: {sc.manual_exclude(teams[case], rx)}" if case in teams else case
+    (tmp_path / "0001-adopt.md").write_text(
+        sc.adoption_record(answers, "0001", 2, "2026-10-01", new=new, exclude=exclude)
+    )
+    # FileNotFoundError without npx: red, never skipped
+    subprocess.run([*PRETTIER, "0001-adopt.md"], cwd=tmp_path, check=True)
+
+
 def test_adopt_new_records_a_new_project(
     tmp_path, offline_preview, copier_data, monkeypatch
 ):
@@ -2107,6 +2140,230 @@ def test_adopt_new_refuses_a_tracked_baseline_git_would_ignore(tmp_path):
     (repo / ".scaffold/guard.baseline").unlink()
     reason = sc.adopt_refusal(repo, ADOPT, new=True)
     assert reason is not None and "git would ignore .scaffold/guard.baseline" in reason
+
+
+# --- v0.2.2: a pre-commit exclude for owned files when the team's hooks reformat them (Task 4) -----------
+
+TEAM_PC = "repos:\n  - repo: https://github.com/psf/black-pre-commit-mirror\n    rev: 24.1.0\n    hooks:\n      - id: black\n"
+
+
+def test_detect_prints_the_team_formatter_hooks_and_exclude(tmp_path, capsys):
+    (tmp_path / ".pre-commit-config.yaml").write_text("exclude: '\\.csv$'\n" + TEAM_PC)
+    assert sc.main(["detect", "--dest", str(tmp_path)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["formatter_hooks"] == ["black"]
+    assert out["precommit_exclude"] == "\\.csv$"
+
+
+def test_team_formatter_hooks_ignores_scaffold_blocks(tmp_path):
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        TEAM_PC
+        + "  # >>> scaffold:core >>>\n  - repo: local\n    hooks:\n      - id: prettier\n  # <<< scaffold:core <<<\n"
+    )
+    assert sc.team_formatter_hooks(tmp_path) == ["black"]
+    assert sc.team_formatter_hooks(tmp_path / "missing") == []
+
+
+def test_owned_exclude_regex_covers_owned_and_spares_team_files(tmp_path):
+    proj = render(tmp_path / "p", sync=True, packs=[])
+    rx = re.compile(sc.owned_exclude_regex())
+    owned = [
+        f for f in rendered_files(proj) if spec_for(ownership()["owned"]).match_file(f)
+    ]
+    others = [f for f in rendered_files(proj) if f not in owned]
+    assert owned and others
+    assert [f for f in owned if not rx.search(f)] == []
+    assert [f for f in others if rx.search(f)] == []
+
+
+def test_owned_exclude_regex_covers_only_the_owned_files_of_this_project(tmp_path):
+    """S17: a core-only adopt must not hide a team's own ruff.toml, pytest.ini or tests/canary/ from its hooks."""
+    team_paths = [
+        "ruff.toml",
+        "ty.toml",
+        "pytest.ini",
+        "tests/canary/x",
+        "src/pkg/_scaffold/x.py",
+    ]
+    core = render(tmp_path / "core", sync=True, packs=[])
+    py = render(tmp_path / "py", sync=True)  # python pack, agent layer on
+    for proj, hidden in ((core, False), (py, True)):
+        files = rendered_files(proj)
+        rx = re.compile(sc.owned_exclude_regex(files))
+        owned = [f for f in files if spec_for(ownership()["owned"]).match_file(f)]
+        assert len(owned) > 5  # it examined the rendered owned files
+        assert [
+            f for f in owned if not rx.search(f)
+        ] == []  # still covers every owned file it rendered
+        assert [f for f in files if f not in owned and rx.search(f)] == []
+        assert rx.search(".copier-answers.scaffold.yml")
+        assert {p: bool(rx.search(p)) for p in team_paths} == dict.fromkeys(
+            team_paths, hidden
+        )
+    with pytest.raises(ValueError):
+        sc.owned_exclude_regex([])  # never `^(?:)`, which matches every path
+
+
+@pytest.mark.parametrize(
+    ("text", "outcome", "expect"),
+    [
+        (TEAM_PC, "added", "exclude: '^(?:"),
+        ("exclude: '\\.csv$'\n" + TEAM_PC, "combined", "exclude: '(?:\\.csv$)|^(?:"),
+        ("exclude: |\n  (?x)^(\n    a/\n  )\n" + TEAM_PC, "manual", None),
+    ],
+    ids=["added", "combined", "manual"],
+)
+def test_add_precommit_exclude(text, outcome, expect):
+    rx = sc.owned_exclude_regex()
+    new, got = sc.add_precommit_exclude(text, rx)
+    assert got == outcome
+    if expect is None:
+        assert new == text
+    else:
+        assert expect in new
+        loaded = yaml.safe_load(new)
+        assert (
+            loaded["repos"] == yaml.safe_load(TEAM_PC)["repos"]
+        )  # team hooks untouched
+        assert re.compile(loaded["exclude"]).search("scripts/scaffold/guard.py")
+        if outcome == "combined":
+            assert re.compile(loaded["exclude"]).search(
+                "seeds/x.csv"
+            )  # the team's pattern survives
+
+
+def _adopt_regex(monkeypatch) -> list[str]:
+    """The regexes adopt built: S17 wants the rendered file list passed, never the whole owned class."""
+    built, real = [], sc.owned_exclude_regex
+
+    def spy(rendered=None):
+        assert rendered, "adopt must pass the rendered file list"
+        built.append(real(rendered))
+        return built[-1]
+
+    monkeypatch.setattr(sc, "owned_exclude_regex", spy)
+    return built
+
+
+@pytest.mark.parametrize(
+    ("exclude_owned", "outcome"), [(False, "declined"), (True, "added")]
+)
+def test_adopt_applies_the_exclude_only_when_approved(
+    tmp_path, offline_preview, copier_data, capsys, monkeypatch, exclude_owned, outcome
+):
+    """The one approved team edit outside a block: the plan names it, the record says what happened."""
+    built = _adopt_regex(monkeypatch)
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", ".pre-commit-config.yaml": TEAM_PC}
+    )
+    answers = {**ADOPT, "exclude_owned": exclude_owned}
+    assert sc.adopt(answers, repo, "HEAD", str(REPO)) == 0
+    assert "exclude_owned" not in copier_data[0]
+    planned = (
+        "edit .pre-commit-config.yaml: top-level exclude for scaffold-owned files (approved)"
+        in capsys.readouterr().out
+    )
+    assert planned == exclude_owned
+    text = (repo / ".pre-commit-config.yaml").read_text()
+    if exclude_owned:
+        assert (
+            len(built) == 1 and "ruff" not in built[0]
+        )  # core only: no python-pack paths
+        assert text == f"exclude: '{built[0]}'\n" + TEAM_PC
+    else:
+        assert (
+            text == TEAM_PC
+        )  # byte-identical: the copier stand-in writes no block either
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert f"- Pre-commit exclude for scaffold-owned files: {outcome}\n" in record
+
+
+def test_adopt_without_team_formatter_hooks_needs_no_exclude(
+    tmp_path, offline_preview, copier_data, capsys
+):
+    repo = _team_repo(tmp_path)
+    assert sc.adopt({**ADOPT, "exclude_owned": True}, repo, "HEAD", str(REPO)) == 0
+    assert "top-level exclude" not in capsys.readouterr().out
+    assert not (repo / ".pre-commit-config.yaml").exists()
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "- Pre-commit exclude for scaffold-owned files: not needed\n" in record
+
+
+def _suggested(instruction: str) -> str:
+    """The pattern of the line a manual instruction suggests, as pre-commit would load it."""
+    return yaml.safe_load(instruction.split("`")[1])["exclude"]
+
+
+@pytest.mark.parametrize(
+    ("team", "team_path"),
+    [
+        ('exclude: "\\\\.csv$"\n', "seeds/x.csv"),  # double quotes
+        ("exclude: \\.csv$  # data files\n", "seeds/x.csv"),  # a trailing comment
+        # a block scalar: the value ends in a newline, which single quotes cannot carry
+        ("exclude: |\n  ^vendor/\n", "vendor/\n"),
+    ],
+    ids=["double-quoted", "comment", "block-scalar"],
+)
+def test_a_manual_exclude_replacement_line_keeps_the_team_pattern(team, team_path):
+    """Ruling S15: the line to apply by hand combines the team's pattern; it never replaces or duplicates it."""
+    rx = sc.owned_exclude_regex()
+    assert sc.add_precommit_exclude(team + TEAM_PC, rx) == (team + TEAM_PC, "manual")
+    instruction = sc.manual_exclude(team + TEAM_PC, rx)
+    assert instruction.startswith("replace the top-level exclude with the line below")
+    team_pattern = yaml.safe_load(team)["exclude"]
+    assert (
+        _suggested(instruction) == f"(?:{team_pattern})|{rx}"
+    )  # loads back as written
+    pattern = re.compile(_suggested(instruction))
+    assert re.search(team_pattern, team_path) and pattern.search(team_path)
+    assert pattern.search("scripts/scaffold/guard.py")
+
+
+@pytest.mark.parametrize(
+    ("team", "fragment"),
+    [
+        # inline flags: a (?:...) wrap would move them off the start of the pattern
+        ("exclude: |\n  (?x)^(\n    a/\n  )\n", '`"(?x)^(\\n  a/\\n)\\n"`'),
+        ("exclude: null\n", "`null`"),  # not a string
+        # duplicate keys: YAML keeps the last, so each one is named
+        (
+            "exclude: '^a/'\nexclude: '^b/'\n",
+            "2 top-level exclude keys (`'^a/'`, `'^b/'`)",
+        ),
+    ],
+    ids=["inline-flags", "null", "duplicate-keys"],
+)
+def test_a_manual_exclude_merge_instruction_names_both_patterns(team, fragment):
+    rx = sc.owned_exclude_regex()
+    assert sc.add_precommit_exclude(team + TEAM_PC, rx)[1] == "manual"
+    instruction = sc.manual_exclude(team + TEAM_PC, rx)
+    assert instruction.startswith("merge by hand")
+    assert f"`{rx}`" in instruction and fragment in instruction
+
+
+def test_a_manual_exclude_with_no_team_exclude_adds_the_line():
+    rx = sc.owned_exclude_regex()
+    instruction = sc.manual_exclude(TEAM_PC, rx)
+    assert instruction.startswith("add the line below by hand")
+    assert _suggested(instruction) == rx
+
+
+def test_adopt_records_and_prints_the_manual_line_with_the_team_pattern(
+    tmp_path, offline_preview, copier_data, capsys, monkeypatch
+):
+    built = _adopt_regex(monkeypatch)
+    team = 'exclude: "\\\\.csv$"\n' + TEAM_PC
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", ".pre-commit-config.yaml": team}
+    )
+    assert sc.adopt({**ADOPT, "exclude_owned": True}, repo, "HEAD", str(REPO)) == 0
+    assert (repo / ".pre-commit-config.yaml").read_text() == team  # manual: untouched
+    assert len(built) == 1
+    line = f"manual: {sc.manual_exclude(team, built[0])}"
+    assert f".pre-commit-config.yaml: {line}" in capsys.readouterr().out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert f"- Pre-commit exclude for scaffold-owned files: {line}\n" in record
+    assert re.compile(_suggested(line)).search("seeds/x.csv")
 
 
 # --- v0.2.1 Task 15: new rolls back, a temporary data file, OSError, the legacy signal (R9, R17, M2, M7, M8) ---

@@ -2,7 +2,9 @@
 repos:
 @@ core @@
 - repo: https://github.com/gitleaks/gitleaks
-  rev: "{{ gitleaks_rev }}"  # frozen: {{ gitleaks_version }}
+{#- prettier wants one space before a trailing comment. `pre-commit autoupdate --freeze` writes two, and
+    test_managed_files_are_prettier_stable fails until the line has one again. #}
+  rev: "{{ gitleaks_rev }}" # frozen: {{ gitleaks_version }}
   hooks:
     - id: gitleaks
 - repo: local
@@ -15,7 +17,6 @@ repos:
       pass_filenames: false
       always_run: true
       stages: [manual]
-{% for p in packs %}
-@@ {{ p }} @@
+{% for p in packs %}@@ {{ p }} @@
 {% include pathjoin('template', 'packs', p, 'precommit.yml.jinja') %}
-{% endfor %}
+{% endfor -%}

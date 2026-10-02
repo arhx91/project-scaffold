@@ -219,3 +219,81 @@ def test_agent_layer_off_leaves_a_malformed_team_settings_file_alone(tmp_path):
     assert (
         "# >>> scaffold:core >>>" in (fx / "Makefile").read_text()
     )  # presence sibling: the adopt ran
+
+
+# The hooks that failed an adopt commit in the field on 2026-10-01 (v0.2.2).
+FIELD_PC = """repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: check-yaml
+      - id: end-of-file-fixer
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 24.1.0
+    hooks:
+      - id: black
+  - repo: https://github.com/pre-commit/mirrors-prettier
+    rev: v3.1.0
+    hooks:
+      - id: prettier
+        types_or: [json, markdown, yaml]
+"""
+FIELD_HOOKS = (
+    "check-yaml",
+    "end-of-file-fixer",
+    "trailing-whitespace",
+    "prettier",
+    "black",
+)
+# prettier-clean versions of the TEAM files that prettier rewrites; the test judges the scaffold, not the team
+PRETTIER_CLEAN_TEAM = {
+    "dbt_project.yml": TEAM["dbt_project.yml"].replace("'1.0.0'", '"1.0.0"'),
+    "profiles.yml": TEAM["profiles.yml"].replace(
+        "{type: duckdb, path: ':memory:'}", '{ type: duckdb, path: ":memory:" }'
+    ),
+    ".github/workflows/ci.yml": TEAM[".github/workflows/ci.yml"].replace(
+        "{contents: read}", "{ contents: read }"
+    ),
+}
+
+
+def test_adopt_commit_passes_team_formatters(tmp_path):
+    """v0.2.2: with exclude_owned, the adopt commit passes the team's own formatter hooks unchanged."""
+    fx = _fixture(
+        tmp_path,
+        "formatters",
+        extra={
+            **PRETTIER_CLEAN_TEAM,
+            ".pre-commit-config.yaml": FIELD_PC,
+            "etl/load.py": "x = 1\n",  # black needs one team file to see
+        },
+    )
+    r = _adopt(
+        tmp_path,
+        fx,
+        {
+            "project_name": "spike fixture",
+            "packs": [],
+            "audience": "personal",
+            "exclude_owned": True,
+        },
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    pc = (fx / ".pre-commit-config.yaml").read_text()
+    assert "exclude:" in pc and "scaffold\\.mk$" in pc
+    assert (
+        "ruff\\.toml" not in pc
+    )  # S17: core only, a team ruff.toml stays visible to its hooks
+    sh(["git", "add", "-A"], fx)
+    for hook in FIELD_HOOKS:
+        r = sh(
+            ["uv", "run", "--project", REPO, "pre-commit", "run", hook, "--all-files"],
+            fx,
+            ok=False,
+        )
+        assert r.returncode == 0, (hook, r.stdout[-3000:], r.stderr[-2000:])
+        # "Skipped" means the hook saw no files, which proves nothing
+        assert re.search(r"\.Passed$", r.stdout, re.MULTILINE), (hook, r.stdout)
+    # no hook rewrote a staged file
+    assert sh(["git", "diff", "--quiet"], fx, ok=False).returncode == 0

@@ -277,7 +277,9 @@ def _keep_gitignore_lines(project: Path, sb: ModuleType) -> list[str]:
     rename was skipped), because dropping it would expose that file to `git add -A`. Without the record every
     line is kept, because a lost ignore rule could expose a secret. A kept line may still be ours from a version the record misses, so the report never
     claims the team edited it."""
-    path, source = project / ".gitignore", project / sb.BLOCKS / "gitignore"
+    path = project / ".gitignore"
+    # a sync_blocks.py rendered before v0.2.2 has no SUFFIX: its sources have none
+    source = project / sb.BLOCKS / ("gitignore" + getattr(sb, "SUFFIX", ""))
     if not path.exists() or not source.is_file():
         return []
     text = path.read_text()

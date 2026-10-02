@@ -3,7 +3,6 @@
 .claude/settings.local.json
 CLAUDE.local.md
 .claude/skills/isolated-review-personal/
-{% for p in packs %}
-@@ {{ p }} @@
+{% for p in packs %}@@ {{ p }} @@
 {% include pathjoin('template', 'packs', p, 'gitignore.lines') %}
-{% endfor %}
+{% endfor -%}

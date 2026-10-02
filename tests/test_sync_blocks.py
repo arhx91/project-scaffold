@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from helpers import REPO
+from helpers import PRETTIER, REPO
 
 SB_PATH = REPO / "template/project/scripts/scaffold/sync_blocks.py"
 
@@ -30,7 +30,7 @@ def project(tmp_path, sources: dict[str, str], files: dict[str, str] | None = No
     root = tmp_path / "p"
     (root / sb.BLOCKS).mkdir(parents=True)
     for name, text in sources.items():
-        (root / sb.BLOCKS / name).write_text(text)
+        (root / sb.BLOCKS / (name + sb.SUFFIX)).write_text(text)
     for rel, text in (files or {}).items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
@@ -158,8 +158,9 @@ def test_markdown_block_uses_html_markers(tmp_path):
         {".github/PULL_REQUEST_TEMPLATE.md": "## Team checklist\n"},
     )
     sb.sync(root)
+    # a blank line inside each marker: prettier separates an html comment from a heading or a list
     assert (root / ".github/PULL_REQUEST_TEMPLATE.md").read_text() == (
-        "## Team checklist\n\n<!-- >>> scaffold:core >>> -->\n- [ ] `make scaffold-ci` green\n<!-- <<< scaffold:core <<< -->\n"
+        "## Team checklist\n\n<!-- >>> scaffold:core >>> -->\n\n- [ ] `make scaffold-ci` green\n\n<!-- <<< scaffold:core <<< -->\n"
     )
 
 
@@ -214,6 +215,24 @@ def test_yaml_block_matches_the_first_item_indent(tmp_path, indent):
         "local",
     ]  # block first, team kept
     assert f"\n{indent}# >>> scaffold:core >>>\n" in text
+
+
+@pytest.mark.matrix
+def test_block_in_prettier_formatted_team_file_stays_stable(tmp_path):
+    """v0.2.2: a 2-space team file (prettier's default) with the block added still passes prettier. A team at
+    4 spaces gets the block at its top-level indent (test_yaml_block_matches_the_first_item_indent)."""
+    team = "repos:\n  - repo: https://github.com/psf/black-pre-commit-mirror\n    rev: 24.1.0\n    hooks:\n      - id: black\n"
+    root = project(
+        tmp_path, {"pre-commit.yaml": PRECOMMIT_SRC}, {".pre-commit-config.yaml": team}
+    )
+    # the team file alone is clean
+    subprocess.run([*PRETTIER, ".pre-commit-config.yaml"], cwd=root, check=True)
+    sb.sync(root)
+    assert (
+        "\n  # >>> scaffold:core >>>\n"
+        in (root / ".pre-commit-config.yaml").read_text()
+    )
+    subprocess.run([*PRETTIER, ".pre-commit-config.yaml"], cwd=root, check=True)
 
 
 def test_flow_style_list_refused(tmp_path):
@@ -328,6 +347,55 @@ def test_settings_unchanged_content_is_not_rewritten(tmp_path):
     ).read_bytes()  # compact json.dumps form, not indent=2
     sb.sync(root)
     assert (root / ".claude/settings.json").read_bytes() == before
+
+
+# prettier's JSON layout (ruling S13): an array is one line when that line fits 80 columns, an object always expands.
+# `    "allow": ["<n>"],` is 18 + n columns wide, its trailing comma included
+FITS, OVERFLOWS = "a" * 62, "a" * 63
+
+
+@pytest.mark.parametrize(
+    "entry, allow",
+    [
+        (FITS, f'    "allow": ["{FITS}"],\n'),
+        (OVERFLOWS, f'    "allow": [\n      "{OVERFLOWS}"\n    ],\n'),
+    ],
+    ids=["80-columns-one-line", "81-columns-expanded"],
+)
+def test_settings_are_written_the_way_prettier_writes_them(tmp_path, entry, allow):
+    root = _settings_project(
+        tmp_path, f"permissions.allow {entry}\npermissions.deny Bash(git commit *)\n"
+    )
+    sb.sync(root)
+    assert (root / ".claude/settings.json").read_text() == (
+        '{\n  "permissions": {\n'
+        + allow
+        + '    "deny": ["Bash(git commit *)"]\n  }\n}\n'
+    )
+
+
+@pytest.mark.matrix
+@pytest.mark.parametrize("entry", [FITS, OVERFLOWS], ids=["80-columns", "81-columns"])
+def test_settings_written_by_sync_pass_prettier(tmp_path, entry):
+    team = {
+        "model": "x",
+        "env": {},
+        "hooks": {
+            "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}
+            ]
+        },
+        "permissions": {"allow": [], "ask": ["Bash(dbt *)", "Bash(uv run *)"]},
+    }
+    root = _settings_project(
+        tmp_path,
+        f"permissions.allow {entry}\npermissions.deny Bash(git commit *)\n",
+        team,
+    )
+    sb.sync(root)
+    settings = (root / ".claude/settings.json").read_text()
+    assert '"deny": ["Bash(git commit *)"]' in settings  # sync wrote it
+    subprocess.run([*PRETTIER, ".claude/settings.json"], cwd=root, check=True)
 
 
 def test_no_settings_lines_no_settings_file(tmp_path):

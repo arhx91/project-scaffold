@@ -32,3 +32,10 @@
 - {version: v0.2.0, path: .github/dependabot.yml, action: restore}
 - {version: v0.2.0, path: .github/PULL_REQUEST_TEMPLATE.md, action: restore}
 - {version: v0.2.0, path: project.mk, action: fold, to: Makefile}
+# v0.2.2: the block sources gained the `.blocks` suffix (prettier and check-yaml parsed the old names)
+- {version: v0.2.2, path: scripts/scaffold/blocks/Makefile, action: delete}
+- {version: v0.2.2, path: scripts/scaffold/blocks/gitignore, action: delete}
+- {version: v0.2.2, path: scripts/scaffold/blocks/pre-commit.yaml, action: delete}
+- {version: v0.2.2, path: scripts/scaffold/blocks/dependabot.yml, action: delete}
+- {version: v0.2.2, path: scripts/scaffold/blocks/PULL_REQUEST_TEMPLATE.md, action: delete}
+- {version: v0.2.2, path: scripts/scaffold/blocks/CLAUDE.md, action: delete}

@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -11,7 +12,9 @@ from helpers import (
     ALLOWLIST,
     BASE_ANSWERS,
     MANAGED,
+    MANAGED_PRETTIER,
     PERSONAL_MARKERS,
+    PRETTIER,
     REPO,
     ownership,
     pack_questions,
@@ -707,3 +710,72 @@ def test_the_python_doctrine_says_where_python_tests_go(py_proj):
         "Each pack below names where its guard and canary files live."
         in (py_proj / "docs/scaffold/testing.md").read_text()
     )  # M1 presence sibling
+
+
+OLD_SOURCES = {
+    "Makefile",
+    "gitignore",
+    "pre-commit.yaml",
+    "dependabot.yml",
+    "PULL_REQUEST_TEMPLATE.md",
+    "CLAUDE.md",
+}
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj"])
+def test_block_sources_have_no_tool_extension(which, request):
+    """v0.2.2: prettier, check-yaml and editors read the last extension; `.blocks` makes them treat a source as text."""
+    blocks = request.getfixturevalue(which) / "scripts/scaffold/blocks"
+    names = {p.name for p in blocks.iterdir()}
+    assert names, "no block sources rendered"
+    assert all(n.endswith(".blocks") for n in names), names
+    assert not names & OLD_SOURCES
+
+
+def _bad_endings(project: Path) -> tuple[int, list[str]]:
+    """v0.2.2: end-of-file-fixer rewrites a text file that ends in no newline or in a blank line."""
+    seen, bad = 0, []
+    for rel in rendered_files(project):
+        data = (project / rel).read_bytes()
+        if b"\0" in data:
+            continue  # binary
+        seen += 1
+        # end-of-file-fixer also empties a file that holds only a newline
+        if data and (
+            not data.endswith(b"\n") or data.endswith(b"\n\n") or data == b"\n"
+        ):
+            bad.append(rel)
+    return seen, bad
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj"])
+def test_text_files_end_with_one_newline(which, request):
+    seen, bad = _bad_endings(request.getfixturevalue(which))
+    assert seen >= 5, seen  # zero-input rule: the check must see files
+    assert bad == []
+
+
+@pytest.mark.parametrize("commits", ["never", "ask", "allowed"])
+def test_settings_lines_end_with_one_newline(tmp_path, commits):
+    """An empty settings.lines (`allowed`) passes: end-of-file-fixer accepts an empty file."""
+    p = render(tmp_path / "p", packs=[], agent_layer=True, claude_commits=commits)
+    # presence: the file this test is about
+    assert (p / "scripts/scaffold/settings.lines").is_file()
+    seen, bad = _bad_endings(p)
+    assert seen > 0
+    assert bad == []
+
+
+# the seeds are not owned, so a team's prettier hook sees them too (v0.2.2)
+SEEDS = ["docs/decisions/_template.md", "docs/handovers/_template.md"]
+
+
+@pytest.mark.matrix
+@pytest.mark.parametrize("which", ["proj", "core_proj"])
+def test_managed_files_are_prettier_stable(which, request):
+    """v0.2.2: a sync and a team's prettier run never undo each other."""
+    project = request.getfixturevalue(which)
+    files = [f for f in [*MANAGED_PRETTIER, *SEEDS] if (project / f).exists()]
+    assert len(files) >= 5, files
+    # FileNotFoundError without npx: red, never skipped
+    subprocess.run([*PRETTIER, *files], cwd=project, check=True)

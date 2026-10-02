@@ -57,6 +57,10 @@ MANAGED = [
     "CLAUDE.md",
     ".claude/settings.json",
 ]
+# the version seen in the field (mirrors-prettier v3.1.0)
+PRETTIER = ["npx", "--yes", "prettier@3.1.0", "--check"]
+# the managed files prettier formats by default: it has no parser for a Makefile or a .gitignore
+MANAGED_PRETTIER = [f for f in MANAGED if f not in ("Makefile", ".gitignore")]
 
 
 def load_module(path: Path, name: str) -> ModuleType:
@@ -130,7 +134,7 @@ def ownership(decisions_dir: str | None = "docs/decisions") -> dict[str, list[st
 
 def spec_for(patterns: list[str]) -> pathspec.PathSpec:
     """ownership.yml lists root-relative paths: anchor each one, or a slash-less `Makefile` or `CLAUDE.md`
-    would also match the block sources in scripts/scaffold/blocks/ (gitignore semantics float it)."""
+    would also match a file of that name deeper down (gitignore semantics float it)."""
     return pathspec.PathSpec.from_lines(
         "gitignore", [p if p.startswith("/") else f"/{p}" for p in patterns]
     )

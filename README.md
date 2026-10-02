@@ -257,11 +257,16 @@ This example shows the normal loop for a small change:
 `/scaffold:adopt` adds the core to a repository that already exists. The steps follow `skills/adopt/SKILL.md`:
 
 1. Preconditions. Start in the top folder of the repository. The repository needs at least one commit, and `git status --porcelain` must show nothing. The script refuses a repository that is already adopted (it has `.copier-answers.scaffold.yml`) and a v0.1.x scaffold project (use `/scaffold:update-project` for that).
-2. Detect. `scaffold.py detect --dest .` proposes a decisions folder. It takes the first of `docs/decisions`, `docs/adr`, `doc/adr`, `adr` and `docs/architecture/decisions` that holds a Markdown record. If there is none, it proposes `docs/decisions`. It also reads the base branch from `origin/HEAD`. If git does not know it, the skill asks.
-3. Questions. The skill asks `project_name`, `audience`, `agent_layer`, `claude_commits`, `personal_overlay`, `decisions_dir` and `base_branch`. It also asks for optional rules, and whether to run `make scaffold-ci` afterwards. It asks them in the same way as `/scaffold:new-project`. Packs are not asked: `packs` is `[]` in this release.
+2. Detect. `scaffold.py detect --dest .` proposes a decisions folder. It takes the first of `docs/decisions`, `docs/adr`, `doc/adr`, `adr` and `docs/architecture/decisions` that holds a Markdown record. If there is none, it proposes `docs/decisions`. It also reads the base branch from `origin/HEAD`. If git does not know it, the skill asks. It also lists the team's formatter hooks in `.pre-commit-config.yaml` (`formatter_hooks`), for example `black`, `prettier` or `end-of-file-fixer`, and the team's top-level `exclude` (`precommit_exclude`).
+3. Questions. The skill asks `project_name`, `audience`, `agent_layer`, `claude_commits`, `personal_overlay`, `decisions_dir` and `base_branch`. It also asks for optional rules, and whether to run `make scaffold-ci` afterwards. It asks them in the same way as `/scaffold:new-project`. Packs are not asked: `packs` is `[]` in this release. If `detect` found a formatter hook, the skill also asks `exclude_owned`: may adopt add one top-level `exclude` line to `.pre-commit-config.yaml` for the scaffold-owned files of this project? The default is yes.
 4. Plan. `scaffold.py adopt --answers <file> --dest . --dry-run` renders into a temporary directory and prints the plan. The repository does not change. The plan lists the owned files that it adds and the seeds that it creates or keeps. It also lists the blocks that it inserts, per file and part. It also lists the two framework files: `.scaffold/guard.baseline` and the adoption record. The skill shows you the plan and waits for your approval.
 5. The real run. After your approval, `scaffold.py adopt --answers <file> --dest .` creates the branch `scaffold-adopt-<YYYYMMDD-HHMM>` and runs copier on it. Your own branch does not change.
 6. The framework files. After copier, the script writes `.scaffold/guard.baseline` and the adoption record. Commit both.
+   With `exclude_owned`, the script first adds the `exclude` line. A team hook that reformats an owned file creates a conflict at the next update, so the line keeps the team's hooks away from those files. If the team already has a top-level `exclude`, the script combines the two patterns. It never drops the team's pattern. If the script cannot edit the line safely, it changes nothing and prints the line or the merge to do by hand. The adoption record names the result: `added`, `combined`, `declined`, `manual` or `not needed`. The line covers only the scaffold-owned files of this project. A core-only adopt does not cover `ruff.toml` or `pytest.ini`, for example.
+
+   The line also applies to the scaffold's own `gitleaks` commit hook. That hook still scans the whole staged diff when it runs. But pre-commit skips it on a commit that changes only owned files, for example an update commit. `make scaffold-audit` still scans the full tree.
+
+   Managed blocks need no exclude: they are already in the form that prettier writes at default settings. Decision 0004 of this repository (`docs/decisions/0004-v0.2.2-formatter-coexistence.md`) gives the reasons.
 7. The pre-check refusal. If a scaffold-owned path already exists, for example `scaffold.mk`, the script stops with exit code 2 before the branch and before any write. It lists the paths. Move or rename them, and run the skill again. The script also refuses an existing `.scaffold/guard.baseline` and a `.scaffold/` folder that git ignores. The pre-check also tries the block merge of each shared file, without a write. If a file cannot take its block, the script stops in the same way and names the file. Examples: invalid YAML, a `.pre-commit-config.yaml` without a block-style `repos:` line, a `.github/dependabot.yml` without `updates:`, or a broken `scaffold:` marker. With the agent layer on, another example is a `.claude/settings.json` that is not valid JSON or not an object with list-valued permissions.
 8. Core only. Without a pack, the lint, typecheck and test gates are the deliberate omissions `scaffold-core-lint-na`, `scaffold-core-typecheck-na` and `scaffold-core-test-na`. Each one prints why it does not apply, and passes.
 9. After the run, the skill runs `make scaffold-hooks`. If you said yes, it runs `make scaffold-ci` and fixes until green.
@@ -311,6 +316,30 @@ The output also has the line "sync_blocks: deferred to the v0.2.0 migration". Th
 ### Updating a v0.2.0 project
 
 The update to v0.2.1 adds two files. If `.scaffold/guard.baseline` is missing, `make scaffold-guard-baseline` writes it. If the project has no adoption record, the update writes `<decisions_dir>/NNNN-scaffold-migration-record.md`. The record names the base branch and the open decision about a required check. If the v0.2.0 migration ran on this machine, the record also lists its leftovers. Commit both files. If git does not know the base branch, the skill asks for it once: see `--base-branch` above. If you update without the plugin, pass `-d base_branch=<branch>` with the branch that pull requests merge into.
+
+### Updating a v0.2.1 project
+
+The update to v0.2.2 renames the block sources in `scripts/scaffold/blocks/`. Each source now ends in `.blocks`, for example `gitignore.blocks`. Copier deletes the old names, also a file that you edited.
+
+The update adds no pre-commit `exclude` line. Only adopt adds that line. Without it, a team hook such as `black` or `prettier` reformats scaffold-owned files. Each reformat becomes a conflict at the next update. If your team's pre-commit hooks reformat files, add the line by hand after the update:
+
+1. Find `agent_layer` in `.copier-answers.scaffold.yml`.
+2. If `.pre-commit-config.yaml` has no top-level `exclude`, add one line above `repos:`. For `agent_layer: true`, add this line:
+
+   ```yaml
+   exclude: '^(?:\.copier-answers\.scaffold\.yml$|scaffold\.mk$|\.github/workflows/scaffold-ci\.yml$|\.claude/agents/scaffold-reviewer\.md$|\.claude/skills/isolated-review/|docs/scaffold/constitution\.md$|docs/scaffold/testing\.md$|docs/scaffold/about\.md$|scripts/scaffold/)'
+   ```
+
+   For `agent_layer: false`, add this line:
+
+   ```yaml
+   exclude: '^(?:\.copier-answers\.scaffold\.yml$|scaffold\.mk$|\.github/workflows/scaffold-ci\.yml$|docs/scaffold/constitution\.md$|docs/scaffold/testing\.md$|docs/scaffold/about\.md$|scripts/scaffold/)'
+   ```
+
+3. If the file already has a top-level `exclude`, keep your pattern. YAML keeps only the last `exclude` key, so a second line drops your pattern. Put both patterns in one line instead: `exclude: '(?:<your pattern>)|<scaffold pattern>'`. Write the scaffold pattern without its outer quotes.
+4. Commit the line.
+
+These two lines are for an adopted project. Adopt adds no pack, so the project is core-only. The line covers only the owned files of a core-only project. It does not hide your own `ruff.toml` or `pytest.ini` from your hooks.
 
 ## Ownership and extension points
 

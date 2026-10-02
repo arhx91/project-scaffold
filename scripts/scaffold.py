@@ -47,7 +47,7 @@ LOCAL_SRC_REFUSAL = (
     " — it would record your local path in .copier-answers.scaffold.yml"
 )
 # answers the skill consumes itself; never passed to copier
-SKILL_ONLY = frozenset({"personal_overlay", "run_ci"})
+SKILL_ONLY = frozenset({"personal_overlay", "run_ci", "exclude_owned"})
 DEFAULT_DECISIONS_DIR = "docs/decisions"
 # where existing repos keep ADRs, in order of preference; the skill proposes the first that holds a record
 DECISIONS_CANDIDATES = (
@@ -171,7 +171,13 @@ def open_decisions(answers: dict) -> list[str]:
 
 
 def adoption_record(
-    answers: dict, number: str, entries: int, date: str, *, new: bool
+    answers: dict,
+    number: str,
+    entries: int,
+    date: str,
+    *,
+    new: bool,
+    exclude: str = "not needed",
 ) -> str:
     packs = ", ".join(answers.get("packs") or []) or "none (core only)"
     how = (
@@ -182,17 +188,20 @@ def adoption_record(
     return "\n".join(
         [
             f"# {number} — Adopt project-scaffold ({date}, scaffold.py)",
+            "",
             "**Status:** proposed — the team confirms the open decisions below",
             "**Supersedes:** —",
             "**Spec:** project-scaffold, `docs/scaffold/about.md`",
             "",
             "## Context",
+            "",
             (
                 f"{how} From now on the scaffold judges only what changes after adoption: the guard baseline records"
                 " the suppressions that exist today, and the ratchet stops that debt from growing."
             ),
             "",
             "## Choice",
+            "",
             f"- Packs: {packs}.",
             (
                 f"- Base branch: `{answers['base_branch']}`. The reviewer, the guard ratchet and `scaffold-ci.yml`"
@@ -202,11 +211,15 @@ def adoption_record(
                 f"- Guard baseline: `{BASELINE}`, {entries} baselined suppression(s). It never grows;"
                 " `make scaffold-guard-prune` removes fixed debt."
             ),
+            # manual: the instruction rides along, so the team can still apply it after the adopt run is gone
+            f"- Pre-commit exclude for scaffold-owned files: {exclude}",
             "",
             "## Open team decisions",
+            "",
             *(f"- {d}" for d in open_decisions(answers)),
             "",
             "## Consequences accepted",
+            "",
             "- The team's own CI and `make ci` stay as they are; `scaffold-ci.yml` runs next to them.",
             "- Existing tests are not retrofitted with mutation evidence; new and changed tests carry it.",
             "",
@@ -243,7 +256,9 @@ def framework_plan(
     ]
 
 
-def write_framework(dest: Path, answers: dict, *, new: bool) -> list[str]:
+def write_framework(
+    dest: Path, answers: dict, *, new: bool, exclude: str = "not needed"
+) -> list[str]:
     """The two framework files of adopt (spec §2 amendment to §1.2): created once, never touched again."""
     entries = write_guard_baseline(dest)
     rel = _record_path(
@@ -251,7 +266,9 @@ def write_framework(dest: Path, answers: dict, *, new: bool) -> list[str]:
     )  # numbered after copier ran: a rendered record (logfire ADR) counts
     number = Path(rel).name.split("-", 1)[0]
     (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-    (dest / rel).write_text(adoption_record(answers, number, entries, today(), new=new))
+    (dest / rel).write_text(
+        adoption_record(answers, number, entries, today(), new=new, exclude=exclude)
+    )
     return [BASELINE, rel]
 
 
@@ -486,7 +503,8 @@ def adopt_plan(rendered: Path, dest: Path, patterns: list[str]) -> list[str]:
         return lines
     sb = _load(sync_blocks, "preview_sync_blocks")
     for t in sb.TARGETS:
-        source = rendered / sb.BLOCKS / t.source
+        # an older ref's sync_blocks.py (v0.2.0, v0.2.1: `adopt --ref`) has no SUFFIX: its sources have no suffix
+        source = rendered / sb.BLOCKS / (t.source + getattr(sb, "SUFFIX", ""))
         if not source.is_file():
             continue
         target = dest / t.path
@@ -532,6 +550,161 @@ def adopt_plan(rendered: Path, dest: Path, patterns: list[str]) -> list[str]:
             f"block  {action:<13}  .claude/settings.json (scripts/scaffold/settings.lines)"
         )
     return lines
+
+
+PRECOMMIT = ".pre-commit-config.yaml"
+# the team hooks that rewrite files: each rewrite of an owned file is a conflict at the next template update
+FORMATTER_HOOKS = frozenset(
+    {
+        "black",
+        "ruff-format",
+        "ruff",
+        "autopep8",
+        "yapf",
+        "isort",
+        "prettier",
+        "end-of-file-fixer",
+        "trailing-whitespace",
+        "mixed-line-ending",
+        "pretty-format-json",
+        "sqlfmt",
+        "sqlfluff-fix",
+    }
+)
+EXCLUDE_PLAN = (
+    f"edit {PRECOMMIT}: top-level exclude for scaffold-owned files (approved)"
+)
+TOP_REPOS = re.compile(r"^repos:", re.MULTILINE)
+TOP_EXCLUDE = re.compile(r"^exclude:(?P<value>[^\r\n]*)", re.MULTILINE)
+GLOBAL_FLAGS = re.compile(
+    r"\(\?[aiLmsux]+\)"
+)  # (?x) and the like: only valid at the start of a pattern
+
+
+def team_precommit(dest: Path) -> dict:
+    """The team's .pre-commit-config.yaml without the scaffold: blocks; {} when there is none."""
+    path = dest / PRECOMMIT
+    if not path.is_file():
+        return {}
+    text = path.read_bytes().decode().replace("\r\n", "\n")
+    sb = _load(ROOT / "template/project/scripts/scaffold/sync_blocks.py", "sync_blocks")
+    lines = text.splitlines()
+    for begin, end, _ in sorted(
+        sb.blocks_in(text, "yaml", PRECOMMIT).values(), reverse=True
+    ):
+        del lines[begin : end + 1]
+    loaded = yaml.safe_load("\n".join(lines))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def team_formatter_hooks(dest: Path) -> list[str]:
+    repos = team_precommit(dest).get("repos") or []
+    return sorted(
+        {
+            h["id"]
+            for r in repos
+            if isinstance(r, dict)
+            for h in r.get("hooks") or []
+            if isinstance(h, dict) and h.get("id") in FORMATTER_HOOKS
+        }
+    )
+
+
+def owned_exclude_regex(rendered: list[str] | None = None) -> str:
+    """One anchored regex for the owned class of ownership.yml: `dir/**` is a prefix, `*` stays in one folder.
+    No owned pattern is templated (decisions_dir lives in seed and framework), so nothing is filled in.
+    With `rendered` (the project's file list), only the patterns that match a rendered path count: a core-only
+    adopt must not hide a team's own `ruff.toml` or `pytest.ini` from its hooks."""
+    owned = yaml.safe_load((ROOT / "template/ownership.yml").read_text())["owned"]
+    if rendered is not None:
+        owned = [p for p in owned if any(_seed_spec([p]).match_files(rendered))]
+    if not owned:  # `^(?:)` would match every path and hide the whole repository from the team's hooks
+        raise ValueError("no owned path to exclude")
+    parts = [
+        p[:-2].replace(".", r"\.").replace("*", "[^/]*")
+        if p.endswith("/**")
+        else p.replace(".", r"\.").replace("*", "[^/]*") + "$"
+        for p in owned
+    ]
+    return "^(?:" + "|".join(parts) + ")"
+
+
+def add_precommit_exclude(text: str, regex: str) -> tuple[str, str]:
+    """The one approved team edit outside a block: pre-commit has one top-level exclude, and a block inside
+    repos: cannot set it. Edits the text, not a YAML dump, so the team's formatting and comments stay."""
+    if m := TOP_EXCLUDE.search(text):
+        old = m["value"].strip()
+        if len(old) > 1 and old[0] == old[-1] == "'":
+            old = old[1:-1].replace("''", "'")
+        # a block scalar, double quotes, a tag or a comment: the team's own form, not ours to rewrite
+        elif not old or old[0] in "|>\"'&*!{[%@`" or " #" in old:
+            return text, "manual"
+        # inline flags apply to the whole pattern: combining would change what they mean
+        if old.startswith("(?"):
+            return text, "manual"
+        team, value, outcome = old, f"(?:{old})|{regex}", "combined"
+        new = (
+            text[: m.start("value")]
+            + f" {_single_quoted(value)}"
+            + text[m.end("value") :]
+        )
+    elif r := TOP_REPOS.search(text):
+        team, value, outcome = None, regex, "added"
+        nl = "\r\n" if "\r\n" in text else "\n"
+        new = (
+            text[: r.start()]
+            + f"exclude: {_single_quoted(value)}{nl}"
+            + text[r.start() :]
+        )
+    else:
+        return text, "manual"
+    # the safety net: the team's pattern read as YAML reads it, its hooks load the same, the exclude as meant
+    try:
+        before, after = yaml.safe_load(text), yaml.safe_load(new)
+    except yaml.YAMLError:
+        return text, "manual"
+    if (
+        not isinstance(before, dict)
+        or not isinstance(after, dict)
+        or before.get("exclude") != team
+        or after.get("repos") != before.get("repos")
+        or after.get("exclude") != value
+    ):
+        return text, "manual"
+    return new, outcome
+
+
+def _single_quoted(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def manual_exclude(text: str, regex: str) -> str:
+    """What the team does by hand after a `manual` outcome. It never drops the team's pattern (ruling S15): a
+    line that only replaced or duplicated their exclude would lose it, as YAML keeps only the last key."""
+    keys = len(TOP_EXCLUDE.findall(text))
+    if keys == 0:
+        return f"add the line below by hand\n  `exclude: {_single_quoted(regex)}`"
+    try:
+        team = (yaml.safe_load(text) or {}).get("exclude")
+    except (yaml.YAMLError, AttributeError):
+        team = None
+    if keys > 1:
+        values = ", ".join(f"`{v.strip()}`" for v in TOP_EXCLUDE.findall(text))
+        return (
+            f"merge by hand: the file has {keys} top-level exclude keys ({values}) and YAML keeps only the last;"
+            f" keep one key whose pattern has each team pattern and `{regex}` as alternatives"
+        )
+    if not isinstance(team, str) or GLOBAL_FLAGS.match(team):
+        return (
+            f"merge by hand: add `{regex}` as one more alternative to the team's top-level exclude"
+            f" `{json.dumps(team)}`"
+        )
+    value = f"(?:{team})|{regex}"
+    # single quotes fold a newline (a block-scalar value): fall back to a double-quoted, escaped form
+    quoted = _single_quoted(value)
+    if yaml.safe_load(f"exclude: {quoted}") != {"exclude": value}:
+        quoted = json.dumps(value)
+    return f"replace the top-level exclude with the line below by hand\n  `exclude: {quoted}`"
 
 
 def overlay_model(answers: dict) -> str | None:
@@ -594,6 +767,8 @@ def adopt(
                 )
                 return 2
             patterns = skip_patterns(answers)
+            # the exclude covers the owned files of this project only, read while the preview exists
+            exclude_regex = owned_exclude_regex(_files(rendered))
             if hits := owned_collisions(rendered, dest, patterns):
                 print(
                     "adopt refused before any change — these scaffold-owned paths already exist:",
@@ -605,9 +780,16 @@ def adopt(
             # a sync_blocks refusal, found here instead of inside copier's task
             try:
                 plan = adopt_plan(rendered, dest, patterns)
+                # read before copier adds its blocks: only the team's own hooks count
+                hooks = team_formatter_hooks(dest)
             except SystemExit as e:
                 print(f"adopt refused before any change — {e}", file=sys.stderr)
                 return 2
+            add_exclude = bool(hooks) and bool(answers.get("exclude_owned"))
+            # with add_exclude, the edit's own outcome replaces this after copier ran
+            exclude = "declined" if hooks else "not needed"
+            if add_exclude:
+                plan.append(EXCLUDE_PLAN)
             plan += framework_plan(dest, answers, rendered)
             print("\n".join(plan))
         if dry_run:
@@ -641,8 +823,18 @@ def adopt(
                 file=sys.stderr,
             )
             return COPIER_FAILED
+        if add_exclude:  # after copier: its sync_blocks task wrote the blocks first
+            path = dest / PRECOMMIT
+            regex = exclude_regex
+            old = path.read_bytes().decode()
+            text, exclude = add_precommit_exclude(old, regex)
+            if exclude == "manual":
+                exclude = f"manual: {manual_exclude(old, regex)}"
+                print(f"{PRECOMMIT}: {exclude}")
+            else:
+                path.write_bytes(text.encode())
         try:
-            written = write_framework(dest, answers, new=new)
+            written = write_framework(dest, answers, new=new, exclude=exclude)
         except (subprocess.CalledProcessError, OSError) as e:
             detail = (getattr(e, "stderr", None) or str(e)).strip()
             print(
@@ -1254,6 +1446,8 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "decisions_dir": detect_decisions_dir(args.dest),
                     "base_branch": detect_base_branch(args.dest),
+                    "formatter_hooks": team_formatter_hooks(args.dest),
+                    "precommit_exclude": team_precommit(args.dest).get("exclude"),
                 }
             )
         )

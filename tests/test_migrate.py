@@ -689,3 +689,33 @@ def test_a_missing_make_stops_the_migration_with_a_clean_message(at_v020, monkey
         match=r"^migrate v0\.2\.1: make scaffold-guard-baseline failed: make was not found",
     ):
         mig.practices(at_v020, V021, "docs/decisions", "main")
+
+
+# --- v0.2.2: block sources renamed to <name>.blocks (template/migrations.yml delete entries) ---------------------
+V022 = "v0.2.2"
+
+
+def test_the_v022_migration_removes_old_block_sources_even_when_edited(
+    tmp_path, _v021_render
+):
+    """copier removes an old-render-only path itself (_remove_old_files); these delete entries are D17's record and
+    the fallback. An old source a team hook edited goes too: it is scaffold-owned, and git history keeps it."""
+    p = tmp_path / "proj"
+    shutil.copytree(_v021_render, p)
+    blocks = p / "scripts/scaffold/blocks"
+    new = {f.name: f.read_bytes() for f in blocks.iterdir()}
+    assert new and all(n.endswith(".blocks") for n in new), sorted(new)
+    for name, data in new.items():
+        (blocks / name.removesuffix(".blocks")).write_bytes(data)
+    old = blocks / "gitignore"
+    # what end-of-file-fixer did in the field
+    old.write_text(old.read_text().rstrip("\n") + "\n")
+    subprocess.run([*G, "init", "-q", "-b", "main"], cwd=p, check=True)
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "v0.2.1 sources"], cwd=p, check=True)
+    log = mig.after(p, V022)
+    for name in new:
+        assert (
+            f"deleted scripts/scaffold/blocks/{name.removesuffix('.blocks')}" in log
+        ), log
+    assert {f.name: f.read_bytes() for f in blocks.iterdir()} == new

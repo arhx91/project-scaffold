@@ -55,6 +55,16 @@ _migrations:
     command: >-
       uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" practices --version v0.2.1
       --decisions-dir "{{ decisions_dir }}" --base-branch "{{ base_branch }}"
+  # v0.2.2 (field evidence 2026-10-01): block sources renamed to <name>.blocks. copier removes old-render-only paths
+  # itself, edited or not (_remove_old_files); the template/migrations.yml delete entries are D17's record and a
+  # fallback. tests/e2e/test_migrate_v022.py shows the real behaviour on an old source a team hook already edited.
+  - version: v0.2.2
+    when: "{{ _stage == 'before' }}"
+    command: >-
+      uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" before --version v0.2.2
+  - version: v0.2.2
+    command: >-
+      uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" after --version v0.2.2
 
 project_name:
   type: str

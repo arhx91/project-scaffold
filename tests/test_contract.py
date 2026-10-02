@@ -544,7 +544,7 @@ def test_reviewer_stop_keys_on_the_review_diff_output():
 
 def _block_entries(p, source: str) -> list[dict]:
     sb = load_module(p / "scripts/scaffold/sync_blocks.py", "sb_contract")
-    parts = sb.parse_source((p / sb.BLOCKS / source).read_text(), source)
+    parts = sb.parse_source((p / sb.BLOCKS / (source + sb.SUFFIX)).read_text(), source)
     parts.pop(sb.PREAMBLE, None)
     return [
         e
