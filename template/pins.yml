@@ -15,3 +15,11 @@ setup_uv_sha: {type: str, default: "c18668ad3cf93ea998bef934396af7bb5c839dc7", w
 structlog_min: {type: str, default: "25.1", when: false}
 pydantic_settings_min: {type: str, default: "2.10", when: false}
 runner_image: {type: str, default: "ubuntu-24.04", when: false}
+dbt_core_pin: {type: str, default: "1.12.5", when: false}
+dbt_oss_pin: {type: str, default: "2.0.5", when: false}
+dbt_bouncer_pin: {type: str, default: "4.0.0", when: false}
+sqlfluff_pin: {type: str, default: "4.3.0", when: false}
+sqlfmt_pin: {type: str, default: "0.28.2", when: false}
+dbt_loom_pin: {type: str, default: "0.9.6", when: false}
+cache_version: {type: str, default: "v6.1.0", when: false}
+cache_sha: {type: str, default: "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", when: false}

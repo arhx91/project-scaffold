@@ -1,0 +1,200 @@
+"""The dbt pack's gates on a real dbt fixture, through the pinned uvx tools (network on the first run). Each test
+adopts the spike fixture with the dbt pack, merges the adopt into main, and works on a feature branch: a clean run
+passes, a planted defect fails with the gate's sentence and the tool text of decision 0005 P7."""
+
+import json
+import re
+
+import pytest
+from dbt_fixture import (
+    LT01_ONLY,
+    OFFLINE,
+    P7_SQLFLUFF,
+    P7_SQLFMT,
+    P7_STALE_LOCK,
+    P7_UNRESOLVED_REF,
+    SQLFMT_ANSWERS,
+    V2_OSS_ANSWERS,
+    adopted_dbt_repo,
+)
+from support import sh
+
+pytestmark = pytest.mark.e2e
+ENGINES = {"v1": {}, "v2-oss": V2_OSS_ANSWERS}
+BASELINE = ".dbt-bouncer-baseline.json"
+
+
+@pytest.mark.parametrize("engine", ["v1", "v2-oss"])
+def test_typecheck_passes_clean_and_fails_on_an_unresolvable_ref(tmp_path, engine):
+    fx = adopted_dbt_repo(tmp_path, **ENGINES[engine])
+    assert sh(["make", "scaffold-dbt-typecheck"], fx).returncode == 0
+    (fx / "models/marts/bad.sql").write_text(
+        "select * from {{ ref('no_such_model') }}\n"
+    )
+    r = sh(["make", "scaffold-dbt-typecheck"], fx, ok=False)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0 and "scaffold-dbt-typecheck: .: dbt parse failed" in out
+    assert P7_UNRESOLVED_REF[engine] in out
+
+
+def test_lint_flags_a_changed_file_and_ignores_unchanged_debt(tmp_path):
+    fx = adopted_dbt_repo(tmp_path, sql_formatter="sqlfluff")
+    clean = sh(
+        ["make", "scaffold-dbt-lint"], fx
+    )  # OrdersReport's old debt is not changed
+    # presence sibling: the gate counted its inputs, OrdersReport's debt among them (T11 review M1)
+    assert re.search(r"sqlfluff: 0 changed of [1-9]\d* files", clean.stdout), (
+        clean.stdout
+    )
+    (fx / "models/marts/lt01.sql").write_text(LT01_ONLY)
+    r = sh(["make", "scaffold-dbt-lint"], fx, ok=False)
+    assert r.returncode != 0 and "sqlfluff: 1 changed of" in r.stdout
+    assert (
+        "sqlfluff found issues in 1 checked files" in r.stdout
+        and P7_SQLFLUFF in r.stdout
+    )
+
+
+def test_lint_with_a_team_dbt_templater_config_accepts_a_package_macro(tmp_path):
+    """R3 (A20): a team .sqlfluff on the dbt templater, without ignore = templating. The gate lints with jinja and
+    drops the templating errors itself, so a package macro passes; an LT01 defect in the same file still fails."""
+    fx = adopted_dbt_repo(tmp_path, packages=True, sql_formatter="sqlfluff")
+    (fx / ".sqlfluff").write_text("[sqlfluff]\ntemplater = dbt\ndialect = duckdb\n")
+    keyed = "select\n    {{ dbt_utils.generate_surrogate_key(['order_id']) }} as order_key\nfrom {{ ref('fct_orders') }}\n"
+    (fx / "models/marts/keyed.sql").write_text(keyed)
+    ok = sh(["make", "scaffold-dbt-lint"], fx)
+    assert (
+        "sqlfluff: 1 changed of" in ok.stdout
+    )  # presence sibling: the macro file was checked
+    (fx / "models/marts/keyed.sql").write_text(keyed.replace("from {{", "from  {{"))
+    r = sh(["make", "scaffold-dbt-lint"], fx, ok=False)
+    assert r.returncode != 0 and P7_SQLFLUFF in r.stdout and "TMP" not in r.stdout
+
+
+def test_lint_with_sqlfmt_accepts_a_package_macro(tmp_path):
+    fx = adopted_dbt_repo(tmp_path, packages=True, **SQLFMT_ANSWERS)
+    (fx / "models/marts/keyed.sql").write_text(
+        "select {{ dbt_utils.generate_surrogate_key(['order_id']) }} as k from {{ ref('fct_orders') }}\n"
+    )
+    # decision 0005 P2: sqlfmt formats inside Jinja tags too, so the fixture is formatted first
+    sh(
+        [
+            "uvx",
+            "--from",
+            f"shandy-sqlfmt[jinjafmt]=={SQLFMT_ANSWERS['sql_formatter_version']}",
+            "sqlfmt",
+            "models/marts/keyed.sql",
+        ],
+        fx,
+    )
+    assert "sqlfmt: 1 changed of" in sh(["make", "scaffold-dbt-lint"], fx).stdout
+    (fx / "models/marts/lt01.sql").write_text(LT01_ONLY)
+    r = sh(["make", "scaffold-dbt-lint"], fx, ok=False)
+    assert r.returncode != 0 and "sqlfmt found issues in 2 checked files" in r.stdout
+    assert f"models/marts/lt01.sql {P7_SQLFMT}" in r.stdout
+
+
+def test_test_gate_fails_on_a_new_model_without_description_and_on_baseline_growth(
+    tmp_path,
+):
+    fx = adopted_dbt_repo(tmp_path)
+    clean = sh(
+        ["make", "scaffold-dbt-test"], fx
+    )  # the adopt-day failures are baselined
+    assert "scaffold-dbt-test: .: dbt-bouncer passed" in clean.stdout
+    assert (
+        len(json.loads((fx / BASELINE).read_text())["failures"]) == 1
+    )  # OrdersReport has no description
+    (fx / "models/marts/fct_new.sql").write_text("select 1 as id\n")
+    r = sh(["make", "scaffold-dbt-test"], fx, ok=False)
+    assert r.returncode != 0 and "check_model_description_populated" in r.stdout
+    assert (
+        f"scaffold-dbt-test: .: dbt-bouncer found failures beyond {BASELINE}"
+        in r.stdout
+    )
+    # baselining the new failure instead of fixing it: the bouncer passes, the ratchet does not
+    (fx / BASELINE).unlink()
+    sh(["make", "scaffold-dbt-bouncer-baseline"], fx)
+    sh(["git", "add", "-A"], fx)
+    sh(["git", "commit", "-qm", "baseline the new model"], fx)
+    r = sh(["make", "scaffold-dbt-test"], fx, ok=False)
+    assert r.returncode != 0 and "scaffold-dbt-test: .: dbt-bouncer passed" in r.stdout
+    assert (
+        f"ratchet: {BASELINE} grew from 1 to 2 baselined bouncer failures" in r.stdout
+    )
+
+
+def test_audit_fails_on_a_stale_lock(tmp_path):
+    fx = adopted_dbt_repo(tmp_path, packages=True)
+    clean = sh(["make", "scaffold-dbt-audit"], fx)
+    assert (
+        "scaffold-dbt-audit: .: package-lock.yml matches the declared packages"
+        in clean.stdout
+    )
+    (fx / "packages.yml").write_text(
+        "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n"
+    )
+    sh(["git", "commit", "-qam", "bump without lock"], fx)
+    r = sh(["make", "scaffold-dbt-audit"], fx, ok=False)
+    out = r.stdout + r.stderr
+    assert (
+        r.returncode != 0
+        and "dbt deps --lock changed package-lock.yml: the lock is stale" in out
+    )
+    assert P7_STALE_LOCK in out
+
+
+def test_a_mesh_downstream_needs_its_resolver(tmp_path):
+    fx = adopted_dbt_repo(tmp_path, mesh=True)
+    assert (
+        sh(["make", "scaffold-dbt-typecheck"], fx).returncode == 0
+    )  # core parses first, then mkt through loom
+    assert (
+        fx / "projects/core/target/manifest.json"
+    ).is_file()  # presence sibling: core parsed
+    (fx / "projects/mkt/dbt_loom.config.yml").unlink()
+    r = sh(["make", "scaffold-dbt-typecheck"], fx, ok=False)
+    assert r.returncode != 0
+    assert (
+        "scaffold-dbt-typecheck: projects/mkt: depends on project core but has no dbt_loom.config.yml"
+        in r.stdout
+    )
+
+
+def test_the_gates_leave_no_telemetry_file(tmp_path):
+    fx = adopted_dbt_repo(tmp_path)
+    sh(["make", "scaffold-dbt-typecheck"], fx)
+    assert not (fx / ".scaffold/dbt/.user.yml").exists()
+    assert (
+        fx / "target/manifest.json"
+    ).is_file()  # presence sibling: dbt parse ran (T11 review M2)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "version"),
+    [
+        ("bigquery", "1.12.1"),
+        ("snowflake", "1.12.0"),
+        ("databricks", "1.12.6"),
+        ("postgres", "1.11.0"),
+    ],
+)
+def test_each_adapter_placeholder_parses_without_network(tmp_path, adapter, version):
+    """Spec §3.9 "Parse profile". Fabric needs unixODBC on Linux: it is a Task 13 release check (spec §5.5)."""
+    fx = adopted_dbt_repo(tmp_path, dbt_adapter=adapter, dbt_adapter_version=version)
+    sh(["make", "scaffold-dbt-typecheck"], fx)  # warms the uvx cache
+    assert sh(["make", "scaffold-dbt-typecheck"], fx, env=OFFLINE).returncode == 0
+    assert (
+        f"type: {adapter}" in (fx / ".scaffold/dbt/profiles.yml").read_text()
+    )  # the placeholder parsed
+
+
+def test_parse_runs_offline_after_a_warm_cache(tmp_path):
+    fx = adopted_dbt_repo(tmp_path)
+    sh(["make", "scaffold-dbt-typecheck"], fx)  # warms the uvx cache
+    (fx / "target/manifest.json").unlink()
+    r = sh(["make", "scaffold-dbt-typecheck"], fx, env=OFFLINE)  # the 0005 P9 mechanism
+    assert r.returncode == 0
+    assert (
+        fx / "target/manifest.json"
+    ).is_file()  # dbt parsed again, offline (T11 review M2)

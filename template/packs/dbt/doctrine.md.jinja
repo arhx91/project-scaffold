@@ -1,0 +1,6 @@
+
+## dbt
+- Lint runs sqlfmt or sqlfluff, the team's choice; `scripts/scaffold/dbt.yml` records which, and its exact version.
+- `unique` and `not_null` also pass on an empty table: pair them with a row-count-above-zero test (presence sibling) in the warehouse tier.
+- Logic gets a dbt unit test: a model with a CASE, a window or a status derivation has one case per branch.
+- Guard tests live outside dbt's `test-paths`, so `dbt build` never runs them as data tests.

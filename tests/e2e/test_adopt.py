@@ -1,34 +1,15 @@
 """Spec §1.7: adopt the core into a repo shaped like the spike fixture — a team Makefile with its own `ci`,
-block-style pre-commit, .gitignore, a CI workflow, docs/, CLAUDE.md and .claude/settings.json. Built here."""
+block-style pre-commit, .gitignore, a CI workflow, docs/, CLAUDE.md and .claude/settings.json (support.TEAM)."""
 
 import json
 import re
 
 import pytest
-from helpers import MANAGED, REPO
-from support import sh
+from dbt_fixture import ADOPT_BASE
+from helpers import DBT_ANSWERS, MANAGED, REPO
+from support import SCAFFOLD, TEAM, _adopt, _fixture, commit_working_tree, sh
 
 pytestmark = pytest.mark.e2e
-SCAFFOLD = ["uv", "run", "--script", str(REPO / "scripts/scaffold.py")]
-TEAM = {
-    "dbt_project.yml": "name: fixture\nversion: '1.0.0'\nprofile: fixture\nmodel-paths: [models]\n",
-    "models/staging/stg_orders.sql": "select 1 as order_id\n",
-    "profiles.yml": "fixture:\n  target: dev\n  outputs:\n    dev: {type: duckdb, path: ':memory:'}\n",
-    "Makefile": ".DEFAULT_GOAL := build\n.PHONY: build test ci\nbuild:\n\t@echo team-build\ntest:\n\t@echo team-test\n"
-    "ci: build test\n\t@echo team-ci-done\n",
-    ".pre-commit-config.yaml": "repos:\n  - repo: local\n    hooks:\n      - id: team-check\n        name: team check\n"
-    "        entry: 'true'\n        language: system\n        pass_filenames: false\n",
-    ".gitignore": "target/\ndbt_packages/\nlogs/\n# team additions\nnotes/\n",
-    ".github/workflows/ci.yml": "name: team-ci\non: [pull_request]\npermissions: {}\njobs:\n  build:\n"
-    "    runs-on: ubuntu-24.04\n    permissions: {contents: read}\n    steps:\n      - run: echo team\n",
-    "docs/architecture.md": "# Architecture\n",
-    "README.md": "# Team repo\n",
-    "CLAUDE.md": "# Team notes\n\nUse the team runbook.\n",
-    ".claude/settings.json": json.dumps(
-        {"permissions": {"allow": ["Bash(dbt *)"]}}, indent=2
-    )
-    + "\n",
-}
 UNTOUCHED = [
     "dbt_project.yml",
     "models/staging/stg_orders.sql",
@@ -39,42 +20,6 @@ UNTOUCHED = [
 ]
 BARE = "x = 1  # no" + "qa\n"
 MARKER = re.compile(r"^\s*(# |<!-- )(>>>|<<<) scaffold:[a-z0-9-]+ (>>>|<<<)( -->)?\s*$")
-
-
-def _fixture(base, name="fixture", drop=(), extra=None):
-    fx = base / name
-    for rel, text in {
-        **{k: v for k, v in TEAM.items() if k not in drop},
-        **(extra or {}),
-    }.items():
-        (fx / rel).parent.mkdir(parents=True, exist_ok=True)
-        (fx / rel).write_text(text)
-    sh(["git", "init", "-q", "-b", "main"], fx)
-    sh(["git", "add", "-A"], fx)
-    sh(["git", "commit", "-qm", "existing team repo"], fx)
-    return fx
-
-
-def _adopt(base, fx, answers, *extra):
-    af = base / f"{fx.name}.json"
-    af.write_text(json.dumps({"base_branch": "main", **answers}))
-    return sh(
-        [
-            *SCAFFOLD,
-            "adopt",
-            "--answers",
-            af,
-            "--dest",
-            fx,
-            "--ref",
-            "HEAD",
-            "--src",
-            REPO,
-            *extra,
-        ],
-        base,
-        ok=False,
-    )
 
 
 def _outside_blocks(text):
@@ -297,3 +242,100 @@ def test_adopt_commit_passes_team_formatters(tmp_path):
         assert re.search(r"\.Passed$", r.stdout, re.MULTILINE), (hook, r.stdout)
     # no hook rewrote a staged file
     assert sh(["git", "diff", "--quiet"], fx, ok=False).returncode == 0
+
+
+def test_adopt_with_the_dbt_pack_writes_the_framework_files_and_scaffold_ci_passes(
+    tmp_path,
+):
+    fx = _fixture(tmp_path)  # TEAM is already a dbt repo
+    r = _adopt(tmp_path, fx, {**ADOPT_BASE, **DBT_ANSWERS, "dbt_adapter": "duckdb"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (fx / ".dbt-bouncer-baseline.json").is_file()
+    assert (
+        fx / "dbt-bouncer.yml"
+    ).is_file()  # TEAM has none, so adopt wrote the minimal one
+    record = next(
+        (fx / "docs/decisions").glob("*-adopt-project-scaffold.md")
+    ).read_text()
+    assert "- dbt-bouncer: 4.0.0 (scaffold pin)" in record
+    sh(["git", "add", "-A"], fx)
+    sh(["git", "commit", "-qm", "adopt"], fx)
+    ci = sh(["make", "scaffold-ci"], fx)
+    assert (
+        "scaffold-dbt-test: .: dbt-bouncer passed" in ci.stdout
+    )  # presence sibling: the dbt gates ran
+    for rel in UNTOUCHED:
+        assert (fx / rel).read_text() == TEAM[rel], rel
+
+
+def test_adopt_refuses_dbt_pins_that_do_not_install_before_any_change(tmp_path):
+    """R1 (spec §3.1 trial resolve): dbt-databricks 1.12.0 caps dbt-core below 1.11.9, so uv cannot resolve it with
+    dbt-core 1.12.5. Adopt refuses with the resolver's text before the branch or any file exists."""
+    fx = _fixture(tmp_path)
+    answers = {
+        **ADOPT_BASE,
+        **DBT_ANSWERS,
+        "dbt_adapter": "databricks",
+        "dbt_adapter_version": "1.12.0",
+    }
+    r = _adopt(tmp_path, fx, answers)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert (
+        "the dbt pins do not install: uvx --from dbt-core==1.12.5 --with dbt-databricks==1.12.0"
+        in r.stderr
+    )
+    assert (
+        "dbt-core" in r.stderr.split("failed (exit", 1)[1]
+    )  # the resolver's own explanation follows
+    assert r.stderr.rstrip().endswith(
+        "Pick versions that install together, then run the command again"
+    )
+    assert sh(["git", "status", "--porcelain"], fx).stdout == ""
+    assert sh(["git", "branch", "--format=%(refname:short)"], fx).stdout.split() == [
+        "main"
+    ]
+
+
+def test_add_pack_to_a_core_adopt_keeps_old_sql_debt_baselined(tmp_path):
+    """Review Focus 5: the .sql noqa debt moves to the dbt rule, and the add-pack commit passes the ratchet."""
+    template = tmp_path / "template"
+    sh(["git", "clone", "-q", REPO, template], tmp_path)
+    commit_working_tree(
+        template
+    )  # copier update replays the recorded commit: it must exist in the source
+    fx = _fixture(tmp_path, extra={"models/legacy.sql": "select 1 -- noqa\n"})
+    r = _adopt(tmp_path, fx, {**ADOPT_BASE, "packs": []}, src=template)
+    assert r.returncode == 0, r.stdout + r.stderr
+    sh(["git", "add", "-A"], fx)
+    sh(["git", "commit", "-qm", "core adopt"], fx)
+    sh(
+        ["git", "branch", "-f", "main", "HEAD"], fx
+    )  # the core adopt merged: the ratchet's base has the baseline
+    answers = tmp_path / "dbt.json"
+    answers.write_text(
+        json.dumps({k: v for k, v in DBT_ANSWERS.items() if k != "packs"})
+    )
+    r = sh(
+        [
+            *SCAFFOLD,
+            "update",
+            "--dest",
+            ".",
+            "--ref",
+            "HEAD",
+            "--add-pack",
+            "dbt",
+            "--answers",
+            answers,
+        ],
+        fx,
+        ok=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    sh(["git", "add", "-A"], fx)
+    sh(["git", "commit", "-qm", "add dbt pack"], fx)
+    guard = sh(["make", "scaffold-guard"], fx)
+    assert "re-baselined for pack dbt by this change" in guard.stdout  # ratchet case 4b
+    (fx / "models/new.sql").write_text("select 2 -- noqa\n")
+    r = sh(["make", "scaffold-guard"], fx, ok=False)
+    assert r.returncode != 0 and "models/new.sql:1: a SQL suppression needs" in r.stdout

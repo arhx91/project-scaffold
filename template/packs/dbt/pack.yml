@@ -1,0 +1,14 @@
+name: dbt
+mode: in_place
+bootstrap: []  # new dbt projects come later (spec C8); scaffold.py refuses `new` with dbt
+marker: dbt_project.yml
+# the framework class of template/ownership.yml that this pack owns (S11): adopt writes them only when missing
+framework_owned:
+  - .dbt-bouncer-baseline.json
+  - "*/**/.dbt-bouncer-baseline.json"
+  - dbt-bouncer.yml
+  - "*/**/dbt-bouncer.yml"
+  - .sqlfluff
+  - "*/**/.sqlfluff"
+requires: [uv]
+gates_na: {}  # all four gates are real (spec §3.3)

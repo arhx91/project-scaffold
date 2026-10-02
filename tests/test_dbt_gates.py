@@ -1,0 +1,686 @@
+"""dbt_gates.py without network: a fake runner stands in for uvx. The real tools run in tests/e2e/test_dbt_gates.py."""
+
+import subprocess
+
+import pytest
+import yaml
+from helpers import DBT_ANSWERS, REPO, load_module, render
+
+SRC = (
+    REPO
+    / "template/project/scripts/scaffold/{% if 'dbt' in packs %}dbt_gates.py{% endif %}"
+)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    (tmp_path / "scripts/scaffold").mkdir(parents=True)
+    for name in ("inputs.py", "guard.py"):
+        src = REPO / "template/project/scripts/scaffold" / name
+        (tmp_path / "scripts/scaffold" / name).write_text(src.read_text())
+    (tmp_path / "scripts/scaffold/dbt_gates.py").write_text(SRC.read_text())
+    return tmp_path
+
+
+def gates(repo):
+    return load_module(repo / "scripts/scaffold/dbt_gates.py", "dbt_gates_under_test")
+
+
+def project(repo, path, name, upstream=(), packages=False):
+    d = repo / path
+    (d / "models").mkdir(parents=True, exist_ok=True)
+    (d / "dbt_project.yml").write_text(yaml.safe_dump({"name": name, "profile": name}))
+    if upstream:
+        (d / "dependencies.yml").write_text(
+            yaml.safe_dump({"projects": [{"name": u} for u in upstream]})
+        )
+    if packages:
+        (d / "packages.yml").write_text(
+            "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.4.1\n"
+        )
+
+
+class Fake:
+    def __init__(self, fail=None):
+        self.calls, self.fail = [], fail or {}
+
+    def __call__(self, argv, cwd, env):
+        self.calls.append((argv, cwd, env))
+        code, out = next(
+            ((c, o) for key, (c, o) in self.fail.items() if key in argv), (0, "")
+        )
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+
+def test_project_order_puts_upstream_first(repo):
+    project(repo, "projects/mkt", "mkt", upstream=["core"])
+    project(repo, "projects/core", "core")
+    assert gates(repo).project_order(repo, ["projects/mkt", "projects/core"]) == [
+        "projects/core",
+        "projects/mkt",
+    ]
+
+
+def test_project_order_refuses_a_cycle(repo):
+    project(repo, "a", "a", upstream=["b"])
+    project(repo, "b", "b", upstream=["a"])
+    g = gates(repo)  # one load: each load defines its own GateError class
+    with pytest.raises(g.GateError, match="dbt projects form a cycle: a -> b -> a"):
+        g.project_order(repo, ["a", "b"])
+
+
+def test_write_profiles_has_one_output_per_profile_name(repo):
+    project(repo, "a", "alpha")
+    project(repo, "b", "beta")
+    g = gates(repo)
+    cfg = g.Config(
+        projects=["a", "b"],
+        engine="v1",
+        adapter="bigquery",
+        dbt_version="1.12.5",
+        adapter_version="1.12.1",
+        bouncer_version="4.0.0",
+        sql_formatter="sqlfluff",
+        sql_formatter_version="4.3.0",
+        dbt_loom_version="0.9.6",
+        base_branch="main",
+    )
+    profiles = yaml.safe_load(
+        (g.write_profiles(repo, cfg) / "profiles.yml").read_text()
+    )
+    assert sorted(profiles) == ["alpha", "beta"]
+    assert profiles["alpha"]["outputs"]["ci"]["type"] == "bigquery"
+
+
+def test_typecheck_refuses_a_mesh_project_without_its_resolver(repo):
+    project(repo, "mkt", "mkt", upstream=["core_platform"])
+    errors = gates(repo).typecheck(repo, _cfg(gates(repo), ["mkt"]), run=Fake())
+    assert errors == [
+        "mkt: depends on project core_platform but has no dbt_loom.config.yml (the mesh resolver)"
+    ]
+
+
+def test_typecheck_names_the_network_when_deps_fails(repo):
+    project(repo, ".", "jaffle", packages=True)
+    (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    errors = gates(repo).typecheck(
+        repo, _cfg(gates(repo), ["."]), run=Fake(fail={"deps": (2, "boom")})
+    )
+    assert (
+        len(errors) == 1 and "dbt deps failed" in errors[0] and "network" in errors[0]
+    )
+
+
+def test_typecheck_fails_on_a_lock_that_deps_rewrote(repo):
+    project(repo, ".", "jaffle", packages=True)
+    lock = repo / "package-lock.yml"
+    lock.write_text("packages: []\nsha1_hash: old\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+    def rewriting(argv, cwd, env):
+        if "deps" in argv:
+            lock.write_text("packages: []\nsha1_hash: new\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    errors = gates(repo).typecheck(repo, _cfg(gates(repo), ["."]), run=rewriting)
+    assert errors == [
+        ".: dbt deps rewrote package-lock.yml: the lock is stale; run dbt deps and commit the lock"
+    ]
+
+
+def test_audit_skips_a_project_without_packages(repo, capsys):
+    project(repo, ".", "jaffle")
+    assert gates(repo).audit(repo, _cfg(gates(repo), ["."]), run=Fake()) == []
+    assert "no packages declared" in capsys.readouterr().out
+
+
+def test_every_tool_call_turns_telemetry_off(repo):
+    project(repo, ".", "jaffle", packages=True)  # packages: deps runs as well as parse
+    (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    fake = Fake()
+    gates(repo).typecheck(repo, _cfg(gates(repo), ["."]), run=fake)
+    assert [a[a.index("dbt") + 1] for a, _, _ in fake.calls] == ["deps", "parse"]
+    assert all(
+        env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
+        and env["DBT_USE_COLORS"] == "false"
+        for _, _, env in fake.calls
+    )
+
+
+def _cfg(g, projects, **kw):
+    base = {
+        "projects": projects,
+        "engine": "v1",
+        "adapter": "duckdb",
+        "dbt_version": "1.12.5",
+        "adapter_version": "1.11.0",
+        "bouncer_version": "4.0.0",
+        "sql_formatter": "sqlfluff",
+        "sql_formatter_version": "4.3.0",
+        "dbt_loom_version": "0.9.6",
+        "base_branch": "main",
+    }
+    return g.Config(**{**base, **kw})
+
+
+def _on_feature(repo):
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "base",
+            "--allow-empty",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(["git", "checkout", "-qb", "feature"], cwd=repo, check=True)
+
+
+def test_lint_runs_the_formatter_on_changed_sql_only(repo, capsys):
+    project(repo, ".", "jaffle")
+    (repo / "models/old.sql").write_text("select 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    (repo / "models/new.sql").write_text("select 2\n")
+    fake = Fake()
+    assert (
+        gates(repo).lint(
+            repo,
+            _cfg(
+                gates(repo),
+                ["."],
+                sql_formatter="sqlfmt",
+                sql_formatter_version="0.28.2",
+            ),
+            run=fake,
+        )
+        == []
+    )
+    ((argv, _, _),) = fake.calls
+    assert argv[-1] == "models/new.sql" and "sqlfmt" in argv and "--check" in argv
+    assert "sqlfmt: 1 changed of 2 files" in capsys.readouterr().out
+
+
+def test_lint_skips_files_in_sqlfluffignore_and_passes_with_none_changed(repo, capsys):
+    project(repo, ".", "jaffle")
+    (repo / ".sqlfluffignore").write_text("snapshots/\n")
+    (repo / "models/a.sql").write_text("select 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    (repo / "snapshots").mkdir()
+    (repo / "snapshots/s.sql").write_text("{% snapshot s %}select 1{% endsnapshot %}\n")
+    fake = Fake()
+    assert gates(repo).lint(repo, _cfg(gates(repo), ["."]), run=fake) == []
+    assert fake.calls == []
+    assert "sqlfluff: 0 changed of 1 files" in capsys.readouterr().out
+
+
+def test_bouncer_baseline_refuses_an_existing_file(repo):
+    project(repo, ".", "jaffle")
+    (repo / ".dbt-bouncer-baseline.json").write_text('{"version": 1, "failures": []}')
+    errors = gates(repo).bouncer_baseline(repo, _cfg(gates(repo), ["."]), run=Fake())
+    assert errors == [
+        ".: .dbt-bouncer-baseline.json exists; adopt writes it once (delete it to take a new one)"
+    ]
+
+
+def test_test_runs_parse_before_bouncer(repo):
+    project(repo, ".", "jaffle")
+    (repo / "dbt-bouncer.yml").write_text("manifest_checks: []\n")
+    (repo / ".dbt-bouncer-baseline.json").write_text('{"version": 1, "failures": []}')
+    fake = Fake()
+    gates(repo).test(repo, _cfg(gates(repo), ["."]), run=fake)
+    tools = [
+        "parse" if "parse" in a else "bouncer" if "dbt-bouncer" in a else "?"
+        for a, _, _ in fake.calls
+    ]
+    assert tools[:2] == ["parse", "bouncer"]
+
+
+def test_test_ratchet_names_the_bouncer_remedy(repo):
+    """S28/S47: the ratchet on a project's bouncer baseline names the dbt pack's remedy, not the guard's."""
+    project(repo, "projects/core", "core")
+    (repo / "projects/core/dbt-bouncer.yml").write_text("manifest_checks: []\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    commit = [
+        "git",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-qm",
+        "work",
+        "--allow-empty",
+    ]
+    subprocess.run(
+        commit, cwd=repo, check=True
+    )  # HEAD moves past the base: the ratchet compares
+    errors = gates(repo).test(repo, _cfg(gates(repo), ["projects/core"]), run=Fake())
+    assert errors == [
+        "projects/core: ratchet: no baseline: run make scaffold-dbt-bouncer-baseline"
+    ]
+
+
+def test_lint_fails_when_sqlfluffignore_leaves_no_sql(repo, capsys):
+    """K1: the zero-input rule applies after the .sqlfluffignore filter."""
+    project(repo, ".", "jaffle")
+    (repo / ".sqlfluffignore").write_text("models/\n")
+    (repo / "models/a.sql").write_text("select 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    fake = Fake()
+    errors = gates(repo).lint(repo, _cfg(gates(repo), ["."]), run=fake)
+    assert errors == [".: no SQL files to check (after .sqlfluffignore)"]
+    assert fake.calls == []
+
+
+def test_lint_fails_for_the_project_without_sql(repo):
+    """K1: in a two-project repo, the project with no SQL is named; the other passes."""
+    project(repo, "core", "core")
+    project(repo, "mkt", "mkt")
+    (repo / "core/models/a.sql").write_text("select 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    errors = gates(repo).lint(repo, _cfg(gates(repo), ["core", "mkt"]), run=Fake())
+    assert errors == ["mkt: no SQL files to check (after .sqlfluffignore)"]
+
+
+def test_v2_oss_mesh_project_names_the_engine_not_the_resolver(repo):
+    """K2: dbt-loom runs on v1 only, so a loom config cannot help on v2-oss."""
+    project(repo, "mkt", "mkt", upstream=["core_platform"])
+    (repo / "mkt/dbt_loom.config.yml").write_text("manifests: []\n")
+    fake = Fake()
+    errors = gates(repo).typecheck(
+        repo, _cfg(gates(repo), ["mkt"], engine="v2-oss"), run=fake
+    )
+    assert errors == [
+        "mkt: engine v2-oss cannot resolve cross-project refs (dbt-loom runs on v1 only): depends on core_platform"
+    ]
+    assert fake.calls == []
+
+
+def _dbt_yml(repo, **kw):
+    cfg = {
+        "projects": ["."],
+        "engine": "v1",
+        "adapter": "duckdb",
+        "dbt_version": "1.12.5",
+        "adapter_version": "1.11.0",
+        "bouncer_version": "4.0.0",
+        "sql_formatter": "sqlfluff",
+        "sql_formatter_version": "4.3.0",
+        "dbt_loom_version": "0.9.6",
+        "base_branch": "main",
+        **kw,
+    }
+    (repo / "scripts/scaffold/dbt.yml").write_text(yaml.safe_dump(cfg))
+
+
+@pytest.mark.parametrize(
+    ("rel", "text", "expected"),
+    [
+        (
+            "scripts/scaffold/dbt.yml",
+            "projects: [\n",
+            "scripts/scaffold/dbt.yml: not valid YAML",
+        ),
+        ("dbt_project.yml", "name: [jaffle\n", "dbt_project.yml: not valid YAML"),
+        ("dependencies.yml", "projects: {\n", "dependencies.yml: not valid YAML"),
+        ("packages.yml", "packages: [\n", "packages.yml: not valid YAML"),
+        (
+            "dependencies.yml",
+            "projects:\n  - nm: core\n",
+            "dependencies.yml: every projects: entry needs a name",
+        ),
+    ],
+)
+def test_broken_yaml_is_one_error_line_not_a_traceback(
+    repo, monkeypatch, capsys, rel, text, expected
+):
+    """K3: a broken configuration exits 1 with one prefixed line; no tool runs."""
+    project(repo, ".", "jaffle")
+    _dbt_yml(repo)
+    (repo / rel).write_text(text)
+    monkeypatch.chdir(repo)
+    assert gates(repo).main(["typecheck"]) == 1
+    out = capsys.readouterr().out
+    assert f"scaffold-dbt-typecheck: {expected}" in out and "Traceback" not in out
+
+
+def test_a_missing_uvx_is_an_error_line(repo, monkeypatch, capsys):
+    """K3: FileNotFoundError from the default runner becomes exit 127 and the gate's error line."""
+    project(repo, ".", "jaffle")
+    _dbt_yml(repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PATH", str(repo / "no-such-bin"))
+    assert gates(repo).main(["typecheck"]) == 1
+    out = capsys.readouterr().out
+    assert (
+        "scaffold-dbt-typecheck: .: dbt parse failed: cannot run uvx" in out
+        and "install uv" in out
+    )
+
+
+def _bouncer_run(repo, code, baselined):
+    project(repo, ".", "jaffle")
+    (repo / "dbt-bouncer.yml").write_text("manifest_checks: []\n")
+    if baselined:
+        (repo / ".dbt-bouncer-baseline.json").write_text(
+            '{"version": 1, "failures": []}'
+        )
+    fake = Fake(fail={"dbt-bouncer": (code, "bouncer says no")})
+    errors = gates(repo).test(repo, _cfg(gates(repo), ["."]), run=fake)
+    (bouncer,) = [a for a, _, _ in fake.calls if "dbt-bouncer" in a]
+    return errors, bouncer
+
+
+def test_test_without_a_baseline_names_the_baseline_remedy(repo, capsys):
+    """K4: no baseline file: the failure says so and names the remedy; the tool output is printed."""
+    errors, bouncer = _bouncer_run(repo, 1, baselined=False)
+    assert errors == [
+        ".: dbt-bouncer failed (exit 1); no .dbt-bouncer-baseline.json: run make scaffold-dbt-bouncer-baseline"
+    ]
+    assert "--baseline" not in bouncer
+    assert "bouncer says no" in capsys.readouterr().out
+
+
+def test_test_with_a_baseline_says_beyond_only_for_check_failures(repo):
+    """K4: exit 1 is dbt-bouncer's check-failures exit; a baseline file is passed with --baseline."""
+    errors, bouncer = _bouncer_run(repo, 1, baselined=True)
+    assert errors == [
+        ".: dbt-bouncer found failures beyond .dbt-bouncer-baseline.json (exit 1)"
+    ]
+    assert bouncer[-2:] == ["--baseline", ".dbt-bouncer-baseline.json"]
+
+
+def test_test_names_any_other_bouncer_exit_plainly(repo):
+    """K4: a config error (exit 2) is not a failure beyond the baseline."""
+    errors, _ = _bouncer_run(repo, 2, baselined=True)
+    assert errors == [".: dbt-bouncer failed (exit 2)"]
+
+
+def test_the_deps_stamp_key_carries_the_dbt_version(repo):
+    """K5: same inputs as the CI cache key: a dbt upgrade runs deps again."""
+    project(repo, ".", "jaffle", packages=True)
+    (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    g, fake = gates(repo), Fake()
+    for version in ("1.12.5", "1.12.5", "1.12.6"):
+        g.typecheck(repo, _cfg(g, ["."], dbt_version=version), run=fake)
+    assert sum("deps" in a for a, _, _ in fake.calls) == 2
+
+
+def test_audit_names_a_stale_lock_in_its_own_sentence(repo):
+    """K7/S25: the gate's sentence, then the tool tail."""
+    project(repo, ".", "jaffle", packages=True)
+    lock = repo / "package-lock.yml"
+    lock.write_text("packages: []\nsha1_hash: old\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+    def relocking(argv, cwd, env):
+        if "--lock" in argv:
+            lock.write_text("packages: []\nsha1_hash: new\n")
+        return subprocess.CompletedProcess(
+            argv, 0, "Updating lock file in file path", ""
+        )
+
+    (error,) = gates(repo).audit(repo, _cfg(gates(repo), ["."]), run=relocking)
+    assert error.startswith(
+        ".: dbt deps --lock changed package-lock.yml: the lock is stale"
+    )
+    assert error.endswith("Updating lock file in file path")
+
+
+def test_lint_files_runs_sqlfluff_with_jinja_and_the_adapter_dialect(repo):
+    """K6/K7: jinja templater always; fabric maps to tsql when the project has no .sqlfluff."""
+    project(repo, ".", "jaffle")
+    fake = Fake()
+    cfg = _cfg(gates(repo), ["."], adapter="fabric")
+    assert gates(repo).lint_files(repo, cfg, ["models/a.sql"], run=fake) == []
+    ((argv, cwd, _),) = fake.calls
+    assert argv[argv.index("--templater") + 1] == "jinja"
+    # R3 (A20): a team .sqlfluff on the dbt templater keeps its file; the gate drops the TMP family itself
+    assert argv[argv.index("--ignore") + 1] == "templating"
+    assert argv[argv.index("--dialect") + 1] == "tsql"
+    assert argv[-1] == "models/a.sql" and cwd == repo
+
+
+def test_lint_files_runs_sqlfmt_as_a_check(repo):
+    project(repo, ".", "jaffle")
+    fake = Fake(fail={"sqlfmt": (1, "models/a.sql failed formatting check.")})
+    cfg = _cfg(
+        gates(repo), ["."], sql_formatter="sqlfmt", sql_formatter_version="0.28.2"
+    )
+    errors = gates(repo).lint_files(repo, cfg, ["models/a.sql"], run=fake)
+    ((argv, _, _),) = fake.calls
+    assert (
+        argv[-3:] == ["--check", "--diff", "models/a.sql"] and "--templater" not in argv
+    )
+    assert errors == [".: sqlfmt found issues in 1 checked files (exit 1)"]
+
+
+def test_lint_files_gives_each_file_to_its_deepest_project(repo):
+    """K7: a nested project's files go to it, with its own .sqlfluffignore relative to its folder."""
+    project(repo, ".", "root")
+    project(repo, "sub", "sub")
+    (repo / "sub/.sqlfluffignore").write_text("models/skip.sql\n")
+    fake = Fake()
+    files = ["models/a.sql", "sub/models/b.sql", "sub/models/skip.sql"]
+    assert (
+        gates(repo).lint_files(repo, _cfg(gates(repo), [".", "sub"]), files, run=fake)
+        == []
+    )
+    assert [a[-1] for a, _, _ in fake.calls] == ["models/a.sql", "sub/models/b.sql"]
+
+
+def test_dbt_argv_v2_oss_uses_dbt_oss_alone(repo):
+    g = gates(repo)
+    assert g.dbt_argv(
+        _cfg(g, ["."], engine="v2-oss", dbt_version="2.0.5"), mesh=True
+    ) == [
+        "uvx",
+        "--from",
+        "dbt-oss==2.0.5",
+        "dbt",
+    ]
+
+
+def test_main_exit_codes(repo, monkeypatch, capsys):
+    """K7: 0 green, 1 on an error line, 2 on a usage error."""
+    project(repo, ".", "jaffle")
+    _dbt_yml(repo)
+    monkeypatch.chdir(repo)
+    g = gates(repo)
+    assert g.main(["audit"]) == 0  # no packages: nothing to run
+    assert "scaffold-dbt-audit: .: no packages declared" in capsys.readouterr().out
+    _dbt_yml(repo, adapter="oracle")
+    assert g.main(["audit"]) == 1
+    assert capsys.readouterr().out.startswith(
+        "scaffold-dbt-audit: adapter 'oracle' has no placeholder profile"
+    )
+    with pytest.raises(SystemExit) as usage:
+        g.main(["no-such-gate"])
+    assert usage.value.code == 2
+
+
+SCAFFOLD = load_module(REPO / "scripts/scaffold.py", "scaffold_for_dbt_gates_parity")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"engine": "v2-oss", "dbt_version": "2.0.5", "dbt_adapter_version": ""},
+        {"sql_formatter": "sqlfmt", "sql_formatter_version": "0.28.2"},
+    ],
+)
+def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change):
+    """R1: scaffold.py resolves the pins with the argv shape of the gates, plus --version (one rule, parity test)."""
+    answers = {
+        "dbt_projects": ["."],
+        "engine": "v1",
+        "dbt_adapter": "duckdb",
+        "dbt_version": "1.12.5",
+        "dbt_adapter_version": "1.11.0",
+        "dbt_bouncer_version": "4.0.0",
+        "sql_formatter": "sqlfluff",
+        "sql_formatter_version": "4.3.0",
+        **change,
+    }
+    g = gates(repo)
+    cfg = _cfg(
+        g,
+        ["."],
+        engine=answers["engine"],
+        dbt_version=answers["dbt_version"],
+        adapter_version=answers["dbt_adapter_version"],
+        sql_formatter=answers["sql_formatter"],
+        sql_formatter_version=answers["sql_formatter_version"],
+    )
+    tools = [g.dbt_argv(cfg, mesh=False), g.bouncer_argv(cfg), g.formatter_tool(cfg)]
+    assert SCAFFOLD.dbt_pin_argvs(answers) == [[*t, "--version"] for t in tools]
+    assert (
+        g.formatter_argv(cfg)[: len(tools[2])] == tools[2]
+    )  # the gate runs the same tool
+
+
+@pytest.mark.parametrize(
+    ("files", "proj", "team_config"),
+    [
+        ({}, ".", None),
+        (
+            {".sqlfluff": "[sqlfluff]\n"},
+            "sub",
+            ".sqlfluff",
+        ),  # a root config over a subfolder project
+        (
+            {"sub/pyproject.toml": "[tool.sqlfluff.core]\ndialect = ansi\n"},
+            "sub",
+            "sub/pyproject.toml",
+        ),
+        (
+            {"setup.cfg": "[metadata]\nname = x\n"},
+            ".",
+            None,
+        ),  # no [sqlfluff section: not a sqlfluff config
+        ({"sub/tox.ini": "[sqlfluff]\ndialect = ansi\n"}, "sub", "sub/tox.ini"),
+        ({"pep8.ini": "[sqlfluff:rules]\n"}, "sub", "pep8.ini"),
+    ],
+)
+def test_the_dialect_rule_is_the_seed_rule(repo, files, proj, team_config):
+    """R5: lint adds --dialect only where adopt seeds a .sqlfluff: no team sqlfluff config in the project folder or
+    a parent up to the repo root. One rule in dbt_gates.py and scaffold.py (parity test)."""
+    project(repo, proj, "p")
+    for rel, text in files.items():
+        (repo / rel).write_text(text)
+    g = gates(repo)
+    assert (
+        g.sqlfluff_config(repo, proj)
+        == SCAFFOLD.sqlfluff_config(repo, proj)
+        == team_config
+    )
+    fake = Fake()
+    g.lint_files(
+        repo,
+        _cfg(g, [proj]),
+        [f"{'' if proj == '.' else proj + '/'}models/a.sql"],
+        run=fake,
+    )
+    ((argv, _, _),) = fake.calls
+    assert ("--dialect" in argv) is (team_config is None)
+
+
+def test_the_sqlfluff_config_files_are_one_rule_with_scaffold(repo):
+    def patterns(table):
+        return {name: rx.pattern if rx else None for name, rx in table.items()}
+
+    g = gates(repo)
+    assert patterns(g.SQLFLUFF_CONFIGS) == patterns(SCAFFOLD.SQLFLUFF_CONFIGS)
+    assert set(g.SQLFLUFF_CONFIGS) == {
+        ".sqlfluff",
+        "setup.cfg",
+        "tox.ini",
+        "pep8.ini",
+        "pyproject.toml",
+    }
+
+
+@pytest.mark.parametrize("branch", ["on", "yes", "1.10"])
+def test_dbt_yml_keeps_a_yaml_keyword_base_branch_a_string(tmp_path, branch):
+    """R4 (final review M1): YAML 1.1 reads an unquoted on or yes as a boolean; the gates must see the name."""
+    out = render(tmp_path / "p", **{**DBT_ANSWERS, "base_branch": branch})
+    data = yaml.safe_load((out / "scripts/scaffold/dbt.yml").read_text())
+    assert data["base_branch"] == branch
+
+
+@pytest.mark.parametrize("gate", ["typecheck", "audit"])
+@pytest.mark.parametrize(
+    ("tracked", "expected"),
+    [
+        (False, ".: package-lock.yml is not tracked by git: git add and commit it"),
+        (True, ".: package-lock.yml has uncommitted changes: commit the lock first"),
+    ],
+)
+def test_a_lock_outside_git_names_its_state(repo, gate, tracked, expected):
+    """R9 (final review M6): an untracked lock and an edited lock get the sentence for their own state."""
+    project(repo, ".", "jaffle", packages=True)
+    lock = repo / "package-lock.yml"
+    lock.write_text("packages: []\nsha1_hash: x\n")
+    if tracked:
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        lock.write_text("packages: []\nsha1_hash: edited\n")
+    fake = Fake()
+    assert getattr(gates(repo), gate)(repo, _cfg(gates(repo), ["."]), run=fake) == [
+        expected
+    ]
+    assert fake.calls == []  # no dbt deps on a lock git does not hold
+
+
+def test_a_failed_deps_keeps_the_same_tail_as_every_other_error(repo):
+    """R9: ensure_deps trims the tool output to the last PARSE_TAIL lines, like parse and audit."""
+    project(repo, ".", "jaffle", packages=True)
+    (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    g = gates(repo)
+    out = "\n".join(f"deps line {i}" for i in range(40))
+    (error,) = g.typecheck(repo, _cfg(g, ["."]), run=Fake(fail={"deps": (2, out)}))
+    tail = "\n".join(f"deps line {i}" for i in range(40 - g.PARSE_TAIL, 40))
+    assert error.endswith(f"(hub.getdbt.com): {tail}")
+    assert f"deps line {39 - g.PARSE_TAIL}\n" not in error
+
+
+def test_lint_with_sqlfmt_fails_at_zero_sql_without_the_ignore_note(repo):
+    """K1, sqlfmt variant (Task 8 review Part B): sqlfmt reads no .sqlfluffignore, so the message names none."""
+    project(repo, ".", "jaffle")
+    (repo / "README.md").write_text("no sql here\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    g, fake = gates(repo), Fake()
+    cfg = _cfg(g, ["."], sql_formatter="sqlfmt", sql_formatter_version="0.28.2")
+    assert g.lint(repo, cfg, run=fake) == [".: no SQL files to check"]
+    assert fake.calls == []
+
+
+def test_a_yaml_file_that_is_not_utf8_is_one_error_line(repo, monkeypatch, capsys):
+    """K3 (Task 8 review Part B): a binary or Latin-1 file is a GateError, never a traceback."""
+    project(repo, ".", "jaffle")
+    _dbt_yml(repo)
+    (repo / "dependencies.yml").write_bytes(b"projects:\n  - name: caf\xe9\n")
+    monkeypatch.chdir(repo)
+    assert gates(repo).main(["typecheck"]) == 1
+    out = capsys.readouterr().out
+    assert (
+        "scaffold-dbt-typecheck: dependencies.yml: not valid UTF-8" in out
+        and "Traceback" not in out
+    )

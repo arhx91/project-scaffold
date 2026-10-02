@@ -1,0 +1,4 @@
+# dbt: replaces the core rule for .sql (spec §3.5). sqlfluff honours only a bare noqa, codes, names, globs, comma lists and disable=/enable=.
+sql-noqa-trailing	.sql	--\s*noqa(?::\s*[\w*.=-]+(?:\s*,\s*[\w*.=-]+)*)?\s+\S	-	this noqa suppresses nothing: sqlfluff ignores a noqa followed by other text; put why: and until: in a block comment before it
+sql-noqa	.sql	--\s*noqa(?!:\s*enable=)(?!(?::\s*[\w*.=-]+(?:\s*,\s*[\w*.=-]+)*)?\s+\S)	/\*\s*why:.*until:.*\*/\s*--\s*noqa	a SQL suppression needs /* why: ... until: ... */ before the -- noqa
+sql-jinja-noqa	.sql	\{\#-?\s*noqa	-	Jinja comments do not suppress: use /* why: ... until: ... */ -- noqa: <code>

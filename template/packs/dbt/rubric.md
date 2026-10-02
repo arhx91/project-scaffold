@@ -1,0 +1,1 @@
+- A model change keeps its description and its tests in the same change.

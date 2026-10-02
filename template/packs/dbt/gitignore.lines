@@ -1,0 +1,10 @@
+/.scaffold/dbt/
+{%- for p in dbt_projects %}
+{%- set r = '/' if p == '.' else '/' ~ p ~ '/' %}
+{{ r }}target/
+{{ r }}dbt_packages/
+{{ r }}logs/
+{%- if engine == 'v2-oss' %}
+{{ r }}dbt_internal_packages/
+{%- endif %}
+{%- endfor %}

@@ -1,0 +1,55 @@
+# Owned by project-scaffold (spec §3.6). Dependabot and Renovate have no dbt ecosystem, so this workflow runs the
+# team's exact dbt with `deps --upgrade` once a week and opens one pull request when a package-lock.yml changed.
+# It needs the repo setting "Allow GitHub Actions to create and approve pull requests".
+# Each run force-pushes the branch scaffold/dbt-deps from the base branch: a commit pushed to it by hand is lost.
+name: scaffold-dbt-deps
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: {% raw %}${{ github.workflow }}{% endraw %}
+  cancel-in-progress: false
+jobs:
+  scaffold-dbt-deps:
+    runs-on: {{ runner_image }}
+    # C10: the one named exception to `contents: read`
+    permissions:
+      contents: write  # push the branch scaffold/dbt-deps with the upgraded package-lock.yml files
+      pull-requests: write  # open the pull request for that branch
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          # a scheduled run checks out the default branch; the locks must come from the branch the PR targets
+          ref: '{{ base_branch }}'
+          # the push below authenticates through gh (GH_TOKEN), so no token is left in .git/config
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+      - name: dbt deps --upgrade in every project (the exact pins of scripts/scaffold/dbt.yml)
+        env:
+          DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+        run: |
+          set -eu
+{%- for p in dbt_projects %}
+          (cd '{{ p }}' && uvx --from 'dbt-{{ 'core' if engine == 'v1' else 'oss' }}=={{ dbt_version }}'
+{%- if engine == 'v1' %} --with 'dbt-{{ dbt_adapter }}=={{ dbt_adapter_version }}'{% endif %} dbt deps --upgrade)
+{%- endfor %}
+      - name: Open or refresh the pull request when a lock changed
+        env:
+          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+        run: |
+          set -eu
+{%- for p in dbt_projects %}
+          if [ -f '{{ '' if p == '.' else p ~ '/' }}package-lock.yml' ]; then git add -- '{{ '' if p == '.' else p ~ '/' }}package-lock.yml'; fi
+{%- endfor %}
+          if git diff --cached --quiet; then echo "scaffold-dbt-deps: no package-lock.yml changed"; exit 0; fi
+          git switch -c scaffold/dbt-deps
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "chore(dbt): dbt deps --upgrade"
+          gh auth setup-git
+          git push --force origin scaffold/dbt-deps
+          if [ -z "$(gh pr list --head scaffold/dbt-deps --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base '{{ base_branch }}' --head scaffold/dbt-deps --title "chore(dbt): dbt deps --upgrade" \
+              --body "Weekly \`dbt deps --upgrade\` by scaffold-dbt-deps.yml. Review each package's changelog before merging. This workflow rewrites the branch scaffold/dbt-deps every week, so do not push to it."
+          fi

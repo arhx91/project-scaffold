@@ -1,0 +1,65 @@
+# The dbt_projects and dbt_adapter validators mirror scripts/scaffold.py dbt_errors (parity tests): a plain
+# `copier update -d <answer>=<value>` never runs scaffold.py, so copier refuses these answers itself (H1).
+dbt_projects:
+  type: yaml
+  default: ["."]
+  help: "The dbt projects, as folders relative to the repo root (. is the root); list a mesh upstream before its downstream"
+  when: "{{ 'dbt' in packs }}"
+  validator: >-
+    {% set ns = namespace(bad=false, dash=false, seen=[], twice='') %}{% if dbt_projects is string or dbt_projects is mapping or dbt_projects is not iterable or not dbt_projects %}dbt_projects needs at least one folder{% else %}{% for p in dbt_projects %}{% set segments = (p ~ '').split('/') %}{% if p is not string or not (p | regex_search('^[A-Za-z0-9_./-]+\\Z')) or p.startswith('/') or '..' in segments or (p != '.' and ('.' in segments or '' in segments)) %}{% set ns.bad = true %}{% elif p.startswith('-') %}{% set ns.dash = true %}{% elif p in ns.seen and not ns.twice %}{% set ns.twice = p %}{% endif %}{% set ns.seen = ns.seen + [p] %}{% endfor %}{% if ns.bad %}dbt_projects entries are relative folders inside the repo{% elif ns.dash %}dbt_projects entries cannot start with - (a command would read the folder as an option){% elif ns.twice %}dbt_projects lists '{{ ns.twice }}' twice{% endif %}{% endif %}
+orchestration:
+  type: str
+  choices: [self-hosted]
+  default: self-hosted
+  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler (dbt platform jobs ship in v0.4.0)"
+  when: "{{ 'dbt' in packs }}"
+engine:
+  type: str
+  choices: [v1, v2-oss]
+  default: v1
+  help: "v1: dbt-core with an adapter package | v2-oss: dbt-oss, which ships bigquery, snowflake, duckdb and databricks itself"
+  when: "{{ 'dbt' in packs }}"
+dbt_adapter:
+  type: str
+  choices: [bigquery, snowflake, databricks, postgres, fabric, duckdb]
+  help: "The warehouse adapter (mirrored by scripts/scaffold.py DBT_ADAPTERS); v2-oss has no postgres or fabric"
+  when: "{{ 'dbt' in packs }}"
+  # the list is scripts/scaffold.py V2_OSS_ADAPTERS (decision 0005 P6; parity test)
+  validator: >-
+    {% if engine == 'v2-oss' and dbt_adapter not in ['bigquery', 'snowflake', 'duckdb', 'databricks'] %}engine v2-oss has no {{ dbt_adapter }} adapter{% endif %}
+# The version validators are mirrored by scripts/scaffold.py validate (parity tests). `\\Z` anchors at the true end,
+# as in base_branch: regex_search is re.search, whose `$` also matches before a trailing newline.
+dbt_version:
+  type: str
+  default: "{{ dbt_core_pin if engine == 'v1' else dbt_oss_pin }}"
+  help: "The team's exact dbt version (dbt-core on v1, dbt-oss on v2-oss); the gates parse with it"
+  when: "{{ 'dbt' in packs }}"
+  validator: >-
+    {% if not (dbt_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) %}dbt_version must be an exact version X.Y.Z{% elif engine == 'v2-oss' and not dbt_version.startswith('2.') %}engine v2-oss needs a 2.x dbt_version, not {{ dbt_version }}{% elif engine == 'v1' and not dbt_version.startswith('1.') %}engine v1 needs a 1.x dbt_version, not {{ dbt_version }}{% endif %}
+dbt_adapter_version:
+  type: str
+  default: ""
+  help: "The team's exact adapter version (dbt-<adapter>); leave it empty on v2-oss"
+  when: "{{ 'dbt' in packs }}"
+  validator: >-
+    {% if not (engine == 'v2-oss' and dbt_adapter_version == '') and not (dbt_adapter_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) %}dbt_adapter_version must be an exact version X.Y.Z{% endif %}
+dbt_bouncer_version:
+  type: str
+  default: "{{ dbt_bouncer_pin }}"
+  help: "The exact dbt-bouncer version; 4.0.0 or later (baselines)"
+  when: "{{ 'dbt' in packs }}"
+  # the floor is scripts/scaffold.py BOUNCER_BASELINE_MIN (decision 0005 P3; parity test): numbers, so 10.0.0 passes
+  validator: >-
+    {% if not (dbt_bouncer_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) %}dbt_bouncer_version must be an exact version X.Y.Z{% elif (dbt_bouncer_version.split('.') | map('int') | list) < [4, 0, 0] %}dbt-bouncer {{ dbt_bouncer_version }} has no baseline support; the dbt pack needs 4.0.0 or later. Upgrade the team's pin, then run the command again{% endif %}
+sql_formatter:
+  type: str
+  choices: [sqlfmt, sqlfluff]
+  help: "The SQL lint the team uses: sqlfmt (format check) or sqlfluff (jinja templater)"
+  when: "{{ 'dbt' in packs }}"
+sql_formatter_version:
+  type: str
+  default: "{{ sqlfluff_pin if sql_formatter == 'sqlfluff' else sqlfmt_pin }}"
+  help: "The exact version of the SQL formatter"
+  when: "{{ 'dbt' in packs }}"
+  validator: >-
+    {% if not (sql_formatter_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) %}sql_formatter_version must be an exact version X.Y.Z{% endif %}

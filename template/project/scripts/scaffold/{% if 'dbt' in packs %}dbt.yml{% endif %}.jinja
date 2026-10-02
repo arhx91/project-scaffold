@@ -1,0 +1,11 @@
+# Rendered by the dbt pack from the copier answers; change it with copier update -d <answer>=<value>.
+projects: {{ dbt_projects | tojson }}
+engine: {{ engine }}
+adapter: {{ dbt_adapter }}
+dbt_version: "{{ dbt_version }}"
+adapter_version: "{{ dbt_adapter_version }}"
+bouncer_version: "{{ dbt_bouncer_version }}"
+sql_formatter: {{ sql_formatter }}
+sql_formatter_version: "{{ sql_formatter_version }}"
+dbt_loom_version: "{{ dbt_loom_pin }}"
+base_branch: "{{ base_branch }}"

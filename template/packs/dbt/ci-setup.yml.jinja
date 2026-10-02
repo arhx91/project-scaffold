@@ -1,0 +1,9 @@
+      - uses: actions/cache@{{ cache_sha }}  # {{ cache_version }}
+        with:
+          # the typecheck gate runs dbt deps only when dbt_packages/ is missing or its key differs (spec §3.3)
+          path: |
+{%- for p in dbt_projects %}
+            {{ '' if p == '.' else p ~ '/' }}dbt_packages
+{%- endfor %}
+          # the dbt version is in the key: a dbt upgrade re-installs the packages under the new version
+          key: dbt-{{ dbt_version }}-${{ '{{' }} hashFiles('**/package-lock.yml', '**/packages.yml', '**/dependencies.yml') {{ '}}' }}

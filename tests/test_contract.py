@@ -13,6 +13,7 @@ from copier._main import Worker
 from helpers import (
     ALLOWLIST,
     BASE_ANSWERS,
+    DBT_ANSWERS,
     PERSONAL_MARKERS,
     REPO,
     gate_contract_errors,
@@ -31,9 +32,11 @@ from helpers import (
 PACKS_DIR = REPO / "template/packs"
 AGENT_DIR = REPO / "template/project/{% if agent_layer %}.claude{% endif %}"
 SKILL_CMD = re.compile(r"!`([^`]+)`")
-PY_FRAMEWORK = set(
-    yaml.safe_load((PACKS_DIR / "python/pack.yml").read_text())["framework_owned"]
-)
+# framework pattern -> the packs whose pack.yml lists it; a pattern no pack lists is the core's
+PACK_FRAMEWORK: dict[str, set[str]] = {}
+for _pack_yml in PACKS_DIR.glob("*/pack.yml"):
+    for _pat in yaml.safe_load(_pack_yml.read_text())["framework_owned"]:
+        PACK_FRAMEWORK.setdefault(_pat, set()).add(_pack_yml.parent.name)
 
 
 def _skip_if_exists_union() -> set[str]:
@@ -184,7 +187,9 @@ def test_replay_guard_expression(dst, real):
     assert jinja2.Template(default).render(_copier_conf={"dst_path": dst}) == real
 
 
-@pytest.mark.parametrize("answers", [{}, {"audience": "client", "agent_layer": False}])
+@pytest.mark.parametrize(
+    "answers", [{}, {"audience": "client", "agent_layer": False}, DBT_ANSWERS]
+)
 def test_about_names_every_path_class(tmp_path, answers):
     """v0.1.4 drift item: docs/scaffold/about.md lists every class path that applies to the render."""
     p = render(tmp_path / "p", sync=True, **answers)
@@ -198,7 +203,8 @@ def test_about_names_every_path_class(tmp_path, answers):
             if (
                 cls == "framework"
             ):  # never rendered: the pack's own files with the pack, the core's always
-                applies = "python" in full["packs"] if pat in PY_FRAMEWORK else True
+                owners = PACK_FRAMEWORK.get(pat)
+                applies = bool(owners & set(full["packs"])) if owners else True
             elif (
                 cls == "local"
             ):  # never rendered: the plugin writes it only with the agent layer
@@ -736,7 +742,8 @@ def _mk(*gates: str) -> str:
 def test_every_pack_meets_the_gate_contract():
     packs = sorted(p for p in PACKS_DIR.iterdir() if (p / "pack.yml").is_file())
     assert [p.name for p in packs] == [
-        "python"
+        "dbt",
+        "python",
     ]  # presence sibling; extend it with each new pack
     for pack in packs:
         assert gate_contract_errors(pack) == [], pack.name
@@ -823,6 +830,7 @@ def test_the_decision_records_are_framework_inside_the_seed_folder():
     for rel in (
         "docs/decisions/0002-adopt-project-scaffold.md",
         "docs/decisions/0003-scaffold-migration-record.md",
+        "docs/decisions/0005-scaffold-add-pack-dbt.md",  # v0.3.0 Task 10
     ):
         assert [k for k, s in classes.items() if s.match_file(rel)] == [
             "seed",
@@ -884,3 +892,14 @@ def test_about_explains_the_baseline(tmp_path):
             "update --trust --defaults" in updating
         )  # presence sibling: the plugin-less command
         assert "`-d base_branch=<branch>`" in updating, agent_layer
+
+
+def test_the_adopt_skill_describes_the_dbt_pack():
+    text = (SKILLS_DIR / "adopt/SKILL.md").read_text()
+    for fact in (
+        "dbt_projects",
+        "team pin",
+        "scaffold-dbt-bouncer-baseline",
+        "sql_formatter",
+    ):
+        assert fact in text, fact
