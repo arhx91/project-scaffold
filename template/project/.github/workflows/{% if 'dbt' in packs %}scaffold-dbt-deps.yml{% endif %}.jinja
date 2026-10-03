@@ -59,7 +59,7 @@ jobs:
         run: |
           set -eu
           number="$(gh issue list --state open --search "in:title $TITLE" --json number,title \
-            --jq 'map(select(.title == $ENV.TITLE)) | .[0].number // empty')"
+            --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
           if [ -s "$RUNNER_TEMP/dbt-updates.md" ]; then
             if [ -n "$number" ]; then gh issue edit "$number" --body-file "$RUNNER_TEMP/dbt-updates.md"
             else gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/dbt-updates.md"; fi
