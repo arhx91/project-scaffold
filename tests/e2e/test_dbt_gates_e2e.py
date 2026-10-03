@@ -144,6 +144,36 @@ def test_audit_fails_on_a_stale_lock(tmp_path):
     assert P7_STALE_LOCK in out
 
 
+@pytest.mark.parametrize("engine", ["v1", "v2-oss"])
+def test_deps_upgrade_reports_a_release_that_an_exact_pin_blocks(tmp_path, engine):
+    """Review Focus 1 (plan F1 to F3): dbt_utils 1.3.0 is pinned exactly and is not the latest release."""
+    # the packages come after adopt: the fixture's lock is dbt-core's, and adopt on v2-oss fails on it (dbt-oss
+    # rewrites it). deps-upgrade reads no lock, so the project needs packages.yml alone.
+    fx = adopted_dbt_repo(tmp_path, **ENGINES[engine])
+    (fx / "packages.yml").write_text(
+        "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\n"
+    )
+    report = tmp_path / "updates.md"
+    r = sh(
+        [
+            "uv",
+            "run",
+            "--script",
+            "scripts/scaffold/dbt_gates.py",
+            "deps-upgrade",
+            "--report",
+            str(report),
+        ],
+        fx,
+    )
+    assert (
+        "scaffold-dbt-deps: .: 1 package(s) have a newer release than packages.yml allows"
+        in r.stdout
+    )
+    row = [ln for ln in report.read_text().splitlines() if "dbt_utils" in ln]
+    assert len(row) == 1 and "| 1.3.0 |" in row[0]
+
+
 def test_a_mesh_downstream_needs_its_resolver(tmp_path):
     fx = adopted_dbt_repo(tmp_path, mesh=True)
     assert (

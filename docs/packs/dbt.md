@@ -50,6 +50,8 @@ A Mesh project on v1 resolves its upstream projects through dbt-loom. The gate r
 
 A `ref` that does not resolve gives `which was not found` on v1 and `DependencyNotFound` on v2-oss.
 
+On success, the gate prints one line per project with the tools it parsed with, for example `scaffold-dbt-typecheck: .: dbt parse passed (dbt-core 1.12.5, dbt-duckdb 1.11.0)`.
+
 ### scaffold-dbt-lint
 
 The gate checks only the `.sql` files that changed against the base branch. A file that the change deletes is not checked. The gate prints `scaffold-dbt-lint: <project>: <formatter>: N changed of M files`. At zero files (M), it fails. At zero changed files (N), it passes, so a change without SQL passes.
@@ -63,6 +65,8 @@ Two facts apply to a sqlfluff team:
 - If no sqlfluff configuration applies to the project, the gate passes `--dialect` from the adapter. Adopt writes the seed `.sqlfluff` by the same rule. sqlfluff reads its configuration from these files: `.sqlfluff`, `pyproject.toml` with a `[tool.sqlfluff` section, and `setup.cfg`, `tox.ini` or `pep8.ini` with a `[sqlfluff` section. It looks in the project folder and in each parent folder up to the repository root. If one of these files exists there, the team's own dialect applies.
 
 The adapter gives these dialects: bigquery, snowflake, databricks, postgres and duckdb keep their names, and fabric becomes `tsql`.
+
+Adopt and add-pack write the seed `.sqlfluff` once. After that day, the file is your team's file. If you change `dbt_adapter` later with an update, the gate keeps the dialect of that file. Change the `dialect` line in `.sqlfluff` yourself, in the same commit.
 
 - Proves: the style and the syntax of the SQL that you changed. This includes singular tests and `analyses/`, because they are `.sql` files too.
 - Does not prove: unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
@@ -149,9 +153,15 @@ The last check needs network. Before any write, adopt runs `uvx` with `--version
 
 A repository that you adopted without the dbt pack can get it later. If `detect` finds dbt projects and the answers have no `dbt`, `/scaffold:update-project` offers the pack. It asks the same questions as adopt. The script is `scaffold.py update --dest . --add-pack dbt --answers <file>`, and `--dry-run` prints the plan.
 
-The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier updates the template with `dbt` added to `packs`. Then the script moves the `.sql` suppressions in `.scaffold/guard.baseline` to the pack's rules, and does steps 3 and 4 of adopt. Last, it writes the record `<decisions_dir>/NNNN-scaffold-add-pack-dbt.md`. add-pack also refuses what adopt refuses for dbt, including the pin check. It also refuses a dirty tree and a repository that is not adopted. It refuses a repository that already has the pack, and a project on a newer template than the plugin.
+The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. (If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on.) Copier updates the template with `dbt` added to `packs`. Then the script moves the `.sql` suppressions in `.scaffold/guard.baseline` to the pack's rules, and does steps 3 and 4 of adopt. Last, it writes the record `<decisions_dir>/NNNN-scaffold-add-pack-dbt.md`. add-pack also refuses what adopt refuses for dbt, including the pin check. It also refuses a dirty tree and a repository that is not adopted. It refuses a repository that already has the pack, and a project on a newer template than the plugin.
 
 Add the pack in a change that does nothing else. The guard ratchet accepts the move of the `.sql` suppressions in the change that adds the pack. So in that one change, new `-- noqa` debt in `.sql` files can also pass.
+
+If adopt wrote the scaffold's pre-commit `exclude`, add-pack adds the pack's owned paths to it, for example `.github/workflows/scaffold-dbt-deps.yml`. Your own alternatives in that line stay. The record names the outcome.
+
+If the repository has no scaffold `exclude`, add-pack makes no edit. Two causes are possible. The team declined the line at adopt. Or the team changed the line, and add-pack does not find the adopt-day pattern in it. Then the record says `not refreshed` and lists the paths. Add these paths to your own `exclude` by hand.
+
+If you added the pack with v0.3.0, your `exclude` does not hold `.github/workflows/scaffold-dbt-deps.yml`. A plain update does not add it (decision 0007-3). Add this path to the `exclude` by hand.
 
 If a step after copier fails, the script exits with code 3. It prints the commands that are left, in order. The record names the same steps as not taken.
 
@@ -183,9 +193,12 @@ The source `answer` means that the value came from you, not from a detected sour
 
 ## Packages and the weekly upgrade
 
-Dependabot and Renovate have no dbt ecosystem. So the pack adds the workflow `.github/workflows/scaffold-dbt-deps.yml`. Once a week, it runs `dbt deps --upgrade` in each project with your exact dbt version. When a `package-lock.yml` changed, it opens a pull request from the branch `scaffold/dbt-deps`. Each run rewrites that branch, so do not push your own commits to it.
+Dependabot and Renovate have no dbt ecosystem. So the pack adds the workflow `.github/workflows/scaffold-dbt-deps.yml`. Once a week, it runs `dbt deps --upgrade` in each project that declares packages, with your exact dbt version. The workflow has two outputs:
 
-The workflow needs the repository setting "Allow GitHub Actions to create and approve pull requests". It opens the pull request with `GITHUB_TOKEN`. GitHub then starts the CI checks of that pull request only after a maintainer approves the run.
+- A pull request from the branch `scaffold/dbt-deps`, when a `package-lock.yml` changed. dbt changes the lock only inside the versions that `packages.yml` allows. Each run rewrites that branch, so do not push your own commits to it.
+- One issue with the title "scaffold-dbt-deps: newer dbt package releases need a packages.yml change". It lists each package whose newer release your `packages.yml` blocks: an exact pin, or a range with a cap below the latest release. `dbt deps --upgrade` cannot take these releases. Change the version in `packages.yml` by hand, then run `dbt deps` and commit the lock. The workflow rewrites the list every week and closes the issue when the list is empty.
+
+The workflow needs two repository settings: "Allow GitHub Actions to create and approve pull requests", and Issues turned on. If Issues are off, the issue step fails after the pull request step, so the lock pull request still opens. The workflow opens the pull request with `GITHUB_TOKEN`. GitHub then starts the CI checks of that pull request only after a maintainer approves the run.
 
 In CI, `scaffold-ci.yml` caches each project's `dbt_packages/`. The cache key holds the dbt version and a hash of `package-lock.yml`, `packages.yml` and `dependencies.yml`.
 

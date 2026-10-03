@@ -271,6 +271,8 @@ def team_pin(
         (PRECOMMIT, str(repo.get("rev", "")))
         for repo in precommit.get("repos") or []
         if isinstance(repo, dict)
+        # a `repo: local` or `meta` hook has no rev: it names no version, so it is not a source (plan F7)
+        and repo.get("repo") not in ("local", "meta")
         and {h.get("id") for h in repo.get("hooks") or [] if isinstance(h, dict)}
         & set(hook_ids)
     ]
@@ -294,6 +296,13 @@ def dbt_projects_in(dest: Path) -> list[str]:
         if Path(f).name == DBT_PROJECT and "dbt_packages" not in Path(f).parts
     }
     return sorted(folders)
+
+
+def dbt_mesh(dest: Path, projects: list[str]) -> bool:
+    """A project lists upstream projects in its dependencies.yml: the gates then parse with dbt-loom."""
+    return any(
+        _yaml_file(dest / p / "dependencies.yml").get("projects") for p in projects
+    )
 
 
 def _yaml_file(path: Path) -> dict:
@@ -429,7 +438,7 @@ def detect_dbt(dest: Path) -> dict | None:
             formatter_pin,
             "sqlfmt_pin" if sqlfmt else "sqlfluff_pin",
         ),
-        "mesh": any(d.get("projects") for d in deps),
+        "mesh": dbt_mesh(dest, projects),
         "packages": any(d.get("packages") for d in deps)
         or any((dest / p / "packages.yml").is_file() for p in projects),
         "sources": sources,
@@ -644,18 +653,23 @@ def dbt_refusal(dest: Path, answers: dict) -> str | None:
     return None
 
 
-def dbt_pin_argvs(answers: dict) -> list[list[str]]:
+def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
     """R1 (spec §3.1 trial resolve): each pinned tool the gates run, in the argv shape of dbt_gates.dbt_argv,
-    bouncer_argv and formatter_tool (parity test), with --version: uvx resolves and installs it, and runs nothing."""
+    bouncer_argv and formatter_tool (parity test), with --version: uvx resolves and installs it, and runs nothing.
+    `mesh`: the gates add dbt-loom on v1 (plan F6)."""
     if answers.get("engine") == "v2-oss":
         dbt = ["uvx", "--from", f"dbt-oss=={answers['dbt_version']}", "dbt"]
     else:
+        loom = (
+            ["--with", f"dbt-loom=={PINS['dbt_loom_pin']['default']}"] if mesh else []
+        )
         dbt = [
             "uvx",
             "--from",
             f"dbt-core=={answers['dbt_version']}",
             "--with",
             f"dbt-{answers['dbt_adapter']}=={answers['dbt_adapter_version']}",
+            *loom,
             "dbt",
         ]
     bouncer = [
@@ -690,13 +704,13 @@ def _run_pin(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
 PIN_RUN = _run_pin  # the unit tests replace it: they never reach the network
 
 
-def dbt_pin_refusal(answers: dict, run=None) -> str | None:
+def dbt_pin_refusal(answers: dict, run=None, mesh: bool = False) -> str | None:
     """R1: every answered pin installs, before any write. Network, like the uvx copier render. The check runs in a
     scratch folder, so no tool reads the team's files. None means go."""
     run = run or PIN_RUN
     failures = []
     with tempfile.TemporaryDirectory(prefix="scaffold-pins-") as tmp:
-        for argv in dbt_pin_argvs(answers):
+        for argv in dbt_pin_argvs(answers, mesh):
             r = run(argv, Path(tmp))
             if r.returncode:
                 out = f"{r.stdout or ''}{r.stderr or ''}".strip().splitlines()[
@@ -1039,6 +1053,21 @@ def timestamp() -> str:
     return datetime.now().astimezone().strftime("%Y%m%d-%H%M")
 
 
+def free_branch(dest: Path, prefix: str) -> str:
+    """`<prefix>-<YYYYMMDD-HHMM>`, with `-2`, `-3` and so on when an earlier run in the same minute kept that name."""
+    base = name = f"{prefix}-{timestamp()}"
+    n = 1
+    while (
+        git(
+            dest, "show-ref", "--verify", "-q", f"refs/heads/{name}", check=False
+        ).returncode
+        == 0
+    ):
+        n += 1
+        name = f"{base}-{n}"
+    return name
+
+
 def git(dest: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args], cwd=dest, capture_output=True, text=True, check=check
@@ -1326,6 +1355,12 @@ FORMATTER_HOOKS = frozenset(
 EXCLUDE_PLAN = (
     f"edit {PRECOMMIT}: top-level exclude for scaffold-owned files (approved)"
 )
+EXCLUDE_OUTCOMES = {  # add-pack record lines (plan Task 4)
+    "refreshed": "refreshed with the owned paths of the {pack} pack",
+    "unchanged": "unchanged",
+    "not found": "not refreshed: the top-level exclude does not hold the adopt-day pattern (declined at adopt, or"
+    " changed by the team). Add `{paths}` to it by hand if the team's hooks rewrite those files",
+}
 TOP_REPOS = re.compile(r"^repos:", re.MULTILINE)
 TOP_EXCLUDE = re.compile(r"^exclude:(?P<value>[^\r\n]*)", re.MULTILINE)
 GLOBAL_FLAGS = re.compile(
@@ -1459,6 +1494,40 @@ def manual_exclude(text: str, regex: str) -> str:
     return f"replace the top-level exclude with the line below by hand\n  `exclude: {quoted}`"
 
 
+def refresh_precommit_exclude(text: str, old: str, new: str) -> tuple[str, str]:
+    """Add-pack (plan F4): the adopt-day exclude holds the owned patterns of that day's render. A pack can add an
+    owned path no core pattern covers (the deps workflow), so the scaffold part of the top-level exclude becomes the
+    new render's. The team's own alternatives stay. "not found": the team declined the exclude or changed our part."""
+    if old == new:
+        return text, "unchanged"
+    if len(TOP_EXCLUDE.findall(text)) != 1:
+        return text, "not found"
+    m = TOP_EXCLUDE.search(text)
+    if new in m["value"]:
+        return text, "unchanged"
+    if old not in m["value"]:
+        return text, "not found"
+    refreshed = (
+        text[: m.start("value")]
+        + m["value"].replace(old, new, 1)
+        + text[m.end("value") :]
+    )
+    # the safety net of add_precommit_exclude: the hooks load the same, and the exclude changed only in our part
+    try:
+        before, after = yaml.safe_load(text), yaml.safe_load(refreshed)
+    except yaml.YAMLError:
+        return text, "not found"
+    if (
+        not isinstance(before, dict)
+        or not isinstance(after, dict)
+        or not isinstance(before.get("exclude"), str)
+        or after.get("repos") != before.get("repos")
+        or after.get("exclude") != before["exclude"].replace(old, new, 1)
+    ):
+        return text, "not found"
+    return refreshed, "refreshed"
+
+
 def overlay_model(answers: dict) -> str | None:
     wants = answers.get("audience") == "personal" or answers.get("personal_overlay")
     if not wants:
@@ -1541,7 +1610,7 @@ def adopt(
             if "dbt" in answers.get("packs", []):
                 # R1: the answered pins install together (network), checked before any write
                 if err := dbt_ignore_refusal(rendered, dest) or dbt_pin_refusal(
-                    answers
+                    answers, mesh=dbt_mesh(dest, answers["dbt_projects"])
                 ):
                     print(f"adopt refused before any change — {err}", file=sys.stderr)
                     return 2
@@ -1564,10 +1633,10 @@ def adopt(
         if (
             not new
         ):  # R2 of v0.2.0: the adopt lands on its own branch, never on the team's
-            branch = f"scaffold-adopt-{timestamp()}"
+            branch = free_branch(dest, "scaffold-adopt")
             if git(dest, "switch", "-c", branch, check=False).returncode:
                 print(
-                    f"could not create branch {branch} (it may already exist)",
+                    f"could not create branch {branch} (git refused the name)",
                     file=sys.stderr,
                 )
                 return 2
@@ -2112,11 +2181,11 @@ def update(
             file=sys.stderr,
         )
         return 2
-    branch = f"scaffold-update-{timestamp()}"
+    branch = free_branch(dest, "scaffold-update")
     if git(dest, "switch", "-c", branch, check=False).returncode:
         _drop_pristine(dest)
         print(
-            f"could not create branch {branch} (it may already exist)", file=sys.stderr
+            f"could not create branch {branch} (git refused the name)", file=sys.stderr
         )
         return 2
     print(f"created branch {branch}")
@@ -2195,6 +2264,7 @@ def add_pack_record(
     dbt: dict,
     *,
     rebaselined: bool = True,
+    exclude: str = "unchanged",
 ) -> str:
     """The framework record of `update --add-pack` (Task 10), next to the adoption record. N5: a step that was not
     taken (`rebaselined` False, `baselines` None) is named with its command."""
@@ -2227,6 +2297,7 @@ def add_pack_record(
             "",
             f"- Packs: {packs}.",
             guard,
+            f"- Pre-commit exclude: {exclude}.",
             *dbt_record_lines(answers, dbt),
             "",
             "## Consequences accepted",
@@ -2323,7 +2394,8 @@ def add_pack(
     if err := dbt_refusal(dest, merged):
         print(err, file=sys.stderr)
         return 2
-    if err := dbt_pin_refusal(merged):  # R1: before the renders and any write
+    # R1: before the renders and any write
+    if err := dbt_pin_refusal(merged, mesh=dbt_mesh(dest, merged["dbt_projects"])):
         print(f"add-pack refused before any change — {err}", file=sys.stderr)
         return 2
     patterns = skip_patterns(merged)
@@ -2348,6 +2420,18 @@ def add_pack(
         seeds = _seed_spec(patterns)
         added = sorted(set(_files(rendered)) - set(_files(before)) - {ANSWERS_FILE})
         owned = [r for r in added if not seeds.match_file(r)]
+        # plan F4: the adopt-day exclude names the owned patterns of the old render; the pack can add more
+        exclude_old = owned_exclude_regex(_files(before))
+        exclude_new = owned_exclude_regex(_files(rendered))
+        precommit_text = (
+            (dest / PRECOMMIT).read_bytes().decode()
+            if (dest / PRECOMMIT).is_file()
+            else ""
+        )
+        exclude_preview = refresh_precommit_exclude(
+            precommit_text, exclude_old, exclude_new
+        )[1]
+        new_owned = [r for r in owned if not re.search(exclude_old, r)]
         if hits := [r for r in owned if (dest / r).exists()]:
             print(
                 f"add-pack refused before any change — these scaffold-owned paths of the {pack} pack already exist:",
@@ -2376,6 +2460,13 @@ def add_pack(
                 if seeds.match_file(r) and not (dest / r).exists()
             ),
             *blocks,
+            *(
+                [
+                    f"edit   {PRECOMMIT}: the scaffold exclude gains the {pack} pack's owned paths"
+                ]
+                if exclude_preview == "refreshed"
+                else []
+            ),
             *dbt_framework_plan(dest, merged),
             f"framework create  {_record_path(dest, merged, rendered, f'{ADD_PACK_RECORD}-{pack}')}",
         ]
@@ -2408,10 +2499,10 @@ def add_pack(
             file=sys.stderr,
         )
         return 2
-    branch = f"scaffold-update-{timestamp()}"
+    branch = free_branch(dest, "scaffold-update")
     if git(dest, "switch", "-c", branch, check=False).returncode:
         print(
-            f"could not create branch {branch} (it may already exist)", file=sys.stderr
+            f"could not create branch {branch} (git refused the name)", file=sys.stderr
         )
         return 2
     print(f"created branch {branch}")
@@ -2437,6 +2528,22 @@ def add_pack(
             *hits,
             sep="\n  ",
         )
+    # plan F4: after copier, whose sync_blocks task rewrote the blocks of the same file
+    exclude = "unchanged"
+    if (dest / PRECOMMIT).is_file():
+        text, exclude = refresh_precommit_exclude(
+            (dest / PRECOMMIT).read_bytes().decode(), exclude_old, exclude_new
+        )
+        if exclude == "refreshed":
+            (dest / PRECOMMIT).write_bytes(text.encode())
+            print(
+                f"edit   {PRECOMMIT}: the scaffold exclude gains the {pack} pack's owned paths"
+            )
+    elif exclude_old != exclude_new:
+        exclude = "not found"
+    exclude_line = EXCLUDE_OUTCOMES[exclude].format(
+        pack=pack, paths="`, `".join(new_owned)
+    )
     leave = (
         f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
     )
@@ -2479,6 +2586,7 @@ def add_pack(
             today(),
             dbt,
             rebaselined=rebaselined,
+            exclude=exclude_line,
         )
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         (dest / rel).write_text(text)

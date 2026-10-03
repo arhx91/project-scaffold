@@ -19,6 +19,20 @@ jobs:
           # the ratchet and the reviewer compare with origin/<base_branch>; a depth-1 clone has no merge base
           fetch-depth: 0
       - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+        with:
+          # the cache holds the scaffold's own uvx and script tools, so the scaffold scripts key it. The python pack
+          # adds the action's Python defaults (decision 0007)
+          cache-dependency-glob: |
+{%- if 'python' in packs %}
+            **/*requirements*.txt
+            **/*requirements*.in
+            **/*constraints*.txt
+            **/*constraints*.in
+            **/pyproject.toml
+            **/uv.lock
+            **/*.py.lock
+{%- endif %}
+            scripts/scaffold/**
 {%- for p in packs %}
 {% include pathjoin('template', 'packs', p, 'ci-setup.yml.jinja') %}
 {%- endfor %}
