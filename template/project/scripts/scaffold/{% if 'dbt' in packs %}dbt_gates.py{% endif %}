@@ -3,14 +3,16 @@
 # dependencies = ["pyyaml>=6", "pathspec>=0.12"]
 # ///
 """The dbt pack's gates (spec §3.3), one subcommand per make target: typecheck, audit, test, bouncer-baseline, lint,
-and lint-files (the pre-commit entry). Each reads scripts/scaffold/dbt.yml, runs the pinned tools through uvx, and
-prints every error as `scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error."""
+and lint-files (the pre-commit entry). deps-upgrade is the weekly deps workflow's step (spec §3.6, decision 0007).
+Each reads scripts/scaffold/dbt.yml, runs the pinned tools through uvx, and prints every error as
+`scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import importlib
+import json
 import os
 import re
 import subprocess
@@ -81,6 +83,14 @@ ENV = {
 }
 LOOM_CONFIG = "dbt_loom.config.yml"
 PARSE_TAIL = 15
+# decision 0007: dbt-oss 2.x sends this line as a Generic event; dbt-core 1.x sends DepsUpdateAvailable instead
+UPDATE_LINE = re.compile(r"^Updated version available for (?P<package>\S+)@(?P<installed>\S+): (?P<latest>\S+)$")
+REPORT_HEAD = (
+    "dbt reports newer releases than `packages.yml` allows. `dbt deps --upgrade` cannot take them. Change the version"
+    " in `packages.yml` by hand, then run `dbt deps` and commit the lock. Read the changelog of each package first.\n\n"
+    "| Project | Package | Installed | Latest |\n|---|---|---|---|\n"
+)
+REPORT_TAIL = "\n\nscaffold-dbt-deps.yml rewrites this list every week and closes this issue when the list is empty.\n"
 BASELINE_FILE = ".dbt-bouncer-baseline.json"
 BOUNCER_CONFIG = "dbt-bouncer.yml"
 BOUNCER_CHECK_ERRORS = 1  # dbt-bouncer 4.0.0 ExitCode.CHECK_ERRORS; 2 config, 3 artifact, 4 no checks run
@@ -328,7 +338,16 @@ def parse(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> li
     r = run([*dbt_argv(cfg, bool(upstream)), "parse", "--profiles-dir", str(profiles)], d, env)
     if r.returncode:
         return [f"{proj}: dbt parse failed: {_tail(r, PARSE_TAIL)}"]
+    print(f"scaffold-dbt-typecheck: {proj}: dbt parse passed ({_tools(cfg, bool(upstream))})")
     return []
+
+
+def _tools(cfg: Config, mesh: bool) -> str:
+    """The tools a dbt run used, for a green gate's line: the CI log shows what it parsed with (v0.3.1)."""
+    if cfg.engine == "v2-oss":
+        return f"dbt-oss {cfg.dbt_version}"
+    loom = f", dbt-loom {cfg.dbt_loom_version}" if mesh else ""
+    return f"dbt-core {cfg.dbt_version}, dbt-{cfg.adapter} {cfg.adapter_version}{loom}"
 
 
 def typecheck(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
@@ -541,6 +560,66 @@ def lint_files(root: Path, cfg: Config, files: list[str], run: Runner = RUN) -> 
     return errors
 
 
+def _events(text: str) -> list[tuple[dict, dict]]:
+    """(info, data) of each JSON log line. A line that is not a JSON object (uv's own output) gives
+    ({"msg": line}, {})."""
+    events = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            event = None
+        if isinstance(event, dict) and isinstance(event.get("info"), dict):
+            events.append((event["info"], event.get("data") if isinstance(event.get("data"), dict) else {}))
+        else:
+            events.append(({"msg": line}, {}))
+    return events
+
+
+def available_updates(log: str) -> list[tuple[str, str, str]]:
+    """(package, installed, latest) for each release that packages.yml blocks, from `dbt --log-format json deps
+    --upgrade`. dbt-core sends DepsUpdateAvailable after the package's install events; dbt-oss a Generic line."""
+    found: list[tuple[str, str, str]] = []
+    package = installed = ""
+    for info, data in _events(log):
+        name = info.get("name")
+        if name == "DepsStartPackageInstall":
+            package, installed = str(data.get("package_name", "")), ""
+        elif name == "DepsInstallInfo":
+            installed = str(data.get("version_name", "")).removeprefix("version ")
+        elif name == "DepsUpdateAvailable" and package:
+            found.append((package, installed, str(data.get("version_latest", ""))))
+        elif m := UPDATE_LINE.match(str(info.get("msg", "")).strip()):
+            found.append((m["package"], m["installed"], m["latest"]))
+    return found
+
+
+def deps_upgrade(root: Path, cfg: Config, report: Path, run: Runner = RUN) -> list[str]:
+    """The weekly deps workflow (spec §3.6): dbt deps --upgrade in each project with packages. The lock takes every
+    release that packages.yml allows. `report` lists the releases that packages.yml blocks, or is empty (0007)."""
+    report.write_text("")  # first: the report is written even when a GateError stops the run below
+    profiles = write_profiles(root, cfg)
+    errors: list[str] = []
+    rows: list[str] = []
+    for proj in project_order(root, cfg.projects):
+        d = root / proj
+        if not _packages_declared(d):
+            print(f"scaffold-dbt-deps: {proj}: no packages declared; skipped")
+            continue
+        argv = [*dbt_argv(cfg, False), "--log-format", "json", "deps", "--upgrade", "--profiles-dir", str(profiles)]
+        r = run(argv, d, ENV)
+        if r.returncode:
+            messages = [str(info.get("msg", "")) for info, _ in _events(_output(r))]
+            tail = "\n".join([m for m in messages if m.strip()][-PARSE_TAIL:])
+            errors.append(f"{proj}: dbt deps --upgrade failed (exit {r.returncode}): {tail}")
+            continue
+        updates = available_updates(_output(r))
+        rows += [f"| `{proj}` | `{p}` | {i} | {latest} |" for p, i, latest in updates]
+        print(f"scaffold-dbt-deps: {proj}: {len(updates)} package(s) have a newer release than packages.yml allows")
+    report.write_text(REPORT_HEAD + "\n".join(rows) + REPORT_TAIL if rows else "")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dbt_gates.py", description=__doc__)
     sub = ap.add_subparsers(dest="gate", required=True)
@@ -549,6 +628,9 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("test", "lint"):
         sub.add_parser(name).add_argument("--before", default="", help="the previous tip of a push; empty means none")
     sub.add_parser("lint-files").add_argument("files", nargs="*")
+    sub.add_parser("deps-upgrade").add_argument(
+        "--report", required=True, help="the markdown file for the releases that packages.yml blocks"
+    )
     a = ap.parse_args(argv)
     root = Path.cwd()
     before = getattr(a, "before", "") or None
@@ -559,12 +641,14 @@ def main(argv: list[str] | None = None) -> int:
         "bouncer-baseline": lambda cfg: bouncer_baseline(root, cfg),
         "lint": lambda cfg: lint(root, cfg, before),
         "lint-files": lambda cfg: lint_files(root, cfg, a.files),
+        "deps-upgrade": lambda cfg: deps_upgrade(root, cfg, Path(a.report)),
     }
     try:
         errors = gates[a.gate](load_config(root))
     except GateError as e:
         errors = [str(e)]
-    label = "lint" if a.gate == "lint-files" else a.gate  # the pre-commit hook id is scaffold-dbt-lint
+    # the pre-commit hook id is scaffold-dbt-lint; the workflow is scaffold-dbt-deps
+    label = {"lint-files": "lint", "deps-upgrade": "deps"}.get(a.gate, a.gate)
     for e in errors:
         print(f"scaffold-dbt-{label}: {e}")
     return 1 if errors else 0

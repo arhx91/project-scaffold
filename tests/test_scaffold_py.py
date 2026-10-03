@@ -1623,6 +1623,32 @@ def test_update_runs_copier_in_the_project_on_a_new_branch(
     assert copier_spy == [sc.update_argv(f"v{PLUGIN_V}", {})]
 
 
+def test_free_branch_adds_a_number_when_the_minute_is_taken(tmp_path, monkeypatch):
+    """Review Focus 4 (v0.2.0 item): a second run in the same minute took exit 2 on `git switch -c`."""
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    repo = _team_repo(tmp_path)
+    assert sc.free_branch(repo, "scaffold-update") == "scaffold-update-20260930-1200"
+    _git("branch", "scaffold-update-20260930-1200", cwd=repo)
+    assert sc.free_branch(repo, "scaffold-update") == "scaffold-update-20260930-1200-2"
+    _git("branch", "scaffold-update-20260930-1200-2", cwd=repo)
+    assert sc.free_branch(repo, "scaffold-update") == "scaffold-update-20260930-1200-3"
+
+
+def test_update_takes_a_free_branch_after_an_abandoned_run(
+    tmp_path, monkeypatch, copier_spy, stub_render
+):
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    proj = _committed(_project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone")))
+    _git(
+        "branch", "scaffold-update-20260930-1200", cwd=proj
+    )  # the first run's branch, kept by the user
+    monkeypatch.chdir(proj)
+    assert sc.main(["update", "--dest", "."]) == 0
+    assert (
+        _git_out(proj, "branch", "--show-current") == "scaffold-update-20260930-1200-2"
+    )
+
+
 def test_legacy_update_records_pristine_and_commits_the_rename_on_the_branch(
     tmp_path, monkeypatch, copier_spy, capsys
 ):
@@ -3298,6 +3324,22 @@ def test_detect_dbt_notes_a_skipped_team_pin(tmp_path):  # L2
     ]
 
 
+@pytest.mark.parametrize(
+    ("hook", "dist", "key"),
+    [
+        ("dbt-bouncer", "dbt-bouncer", "dbt_bouncer_version"),
+        ("sqlfluff-lint", "sqlfluff", "sql_formatter_version"),
+    ],
+)
+def test_detect_dbt_skips_a_local_hook_without_a_note(tmp_path, hook, dist, key):
+    """Review Focus 5 (plan F7): a `repo: local` hook has no rev, so it names no version and no note."""
+    precommit = f"repos:\n  - repo: local\n    hooks:\n      - id: {hook}\n        name: x\n        entry: x\n        language: system\n"
+    lock = f'[[package]]\nname = "{dist}"\nversion = "4.1.0"\n'
+    d = sc.detect_dbt(_dbt_repo(tmp_path, lock=lock, precommit=precommit))
+    assert d[key] == "4.1.0" and d["sources"][key] == "team uv.lock"
+    assert d["notes"] == []
+
+
 # --- v0.3.0 final fix batch: the parked Task 8 Minors (M1, M3, M4, M6) ----------------------------------------
 
 
@@ -3582,6 +3624,50 @@ def test_dbt_pin_refusal_resolves_dbt_oss_and_sqlfmt_alone():
     assert run.calls[0] == ["uvx", "--from", "dbt-oss==2.0.5", "dbt", "--version"]
     assert "shandy-sqlfmt[jinjafmt]==9.9.9 sqlfmt --version failed (exit 1)" in err
     assert "no version 9.9.9" in err
+
+
+def test_dbt_pin_refusal_resolves_dbt_loom_for_a_mesh():
+    """Plan F6: the gates run dbt-loom for a mesh project, so the pre-check installs it with the same pins."""
+    run = PinRunner()
+    assert sc.dbt_pin_refusal(DBT_ANSWERS, run=run, mesh=True) is None
+    loom = f"dbt-loom=={sc.PINS['dbt_loom_pin']['default']}"
+    assert run.calls[0] == [
+        "uvx",
+        "--from",
+        "dbt-core==1.12.5",
+        "--with",
+        "dbt-duckdb==1.11.0",
+        "--with",
+        loom,
+        "dbt",
+        "--version",
+    ]
+    run = PinRunner()
+    sc.dbt_pin_refusal(DBT_ANSWERS, run=run)
+    assert not any(
+        "dbt-loom" in " ".join(c) for c in run.calls
+    )  # presence sibling: no mesh, no dbt-loom
+
+
+def test_dbt_mesh_reads_the_projects_of_dependencies_yml(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    assert sc.dbt_mesh(repo, ["."]) is False
+    (repo / "dependencies.yml").write_text("projects:\n  - name: core\n")
+    assert sc.dbt_mesh(repo, ["."]) is True
+
+
+def test_adopt_resolves_dbt_loom_for_a_mesh_repo(
+    tmp_path, offline_preview, copier_spy, monkeypatch
+):
+    run = PinRunner()
+    monkeypatch.setattr(sc, "PIN_RUN", run)
+    repo = _team_repo(
+        tmp_path, {**DBT_FILES, "dependencies.yml": "projects:\n  - name: core\n"}
+    )
+    assert sc.adopt(DBT_ADOPT, repo, "HEAD", str(REPO), dry_run=True) == 0
+    assert any(
+        "--with" in c and any(a.startswith("dbt-loom==") for a in c) for c in run.calls
+    )
 
 
 def test_adopt_refuses_pins_that_do_not_install_before_any_change(
@@ -4114,6 +4200,15 @@ def test_add_pack_updates_on_a_branch_then_rebaselines_and_records(
     )
 
 
+def test_add_pack_takes_a_free_branch_after_an_abandoned_run(
+    tmp_path, offline_preview, monkeypatch
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    subprocess.run([*G, "branch", "scaffold-update-20260930-1200"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 0
+    assert _git_out(p, "branch", "--show-current") == "scaffold-update-20260930-1200-2"
+
+
 def test_add_pack_rolls_back_a_failed_copier_update(
     tmp_path, offline_preview, monkeypatch, capsys
 ):
@@ -4431,3 +4526,104 @@ def test_add_pack_exit_3_shows_every_failed_step(
     assert (
         "disk full" in err and "boom" in err
     )  # the record error and the rebaseline error
+
+
+CORE = r"^(?:scaffold\.mk$|scripts/scaffold/)"
+WITH_DBT = (
+    r"^(?:scaffold\.mk$|\.github/workflows/scaffold-dbt-deps\.yml$|scripts/scaffold/)"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (f"exclude: '{CORE}'\nrepos: []\n", f"exclude: '{WITH_DBT}'\nrepos: []\n"),
+        # Review Focus 3: the team's own pattern stays, only the scaffold part changes
+        (
+            f"exclude: '(?:^legacy/)|{CORE}'\nrepos: []\n",
+            f"exclude: '(?:^legacy/)|{WITH_DBT}'\nrepos: []\n",
+        ),
+        (
+            f"exclude: '{CORE}'\r\nrepos: []\r\n",
+            f"exclude: '{WITH_DBT}'\r\nrepos: []\r\n",
+        ),  # CRLF stays
+    ],
+)
+def test_refresh_precommit_exclude_replaces_only_the_scaffold_pattern(before, after):
+    assert sc.refresh_precommit_exclude(before, CORE, WITH_DBT) == (after, "refreshed")
+
+
+@pytest.mark.parametrize(
+    ("text", "outcome"),
+    [
+        ("repos: []\n", "not found"),  # the team declined the exclude at adopt
+        (
+            "exclude: '^legacy/'\nrepos: []\n",
+            "not found",
+        ),  # the team replaced the scaffold pattern
+        (f"exclude: '{WITH_DBT}'\nrepos: []\n", "unchanged"),  # a second run
+        (
+            f"exclude: '{CORE}'\nexclude: '^x/'\nrepos: []\n",
+            "not found",
+        ),  # two keys: YAML keeps the last
+    ],
+)
+def test_refresh_precommit_exclude_leaves_other_files_alone(text, outcome):
+    assert sc.refresh_precommit_exclude(text, CORE, WITH_DBT) == (text, outcome)
+
+
+def test_refresh_precommit_exclude_is_a_no_op_when_the_pack_adds_no_owned_path():
+    text = f"exclude: '{CORE}'\nrepos: []\n"
+    assert sc.refresh_precommit_exclude(text, CORE, CORE) == (text, "unchanged")
+
+
+def _with_adopt_day_exclude(p):
+    """The exclude that adopt wrote for the core-only render of _adopted_core_repo, above its scaffold:core block.
+    The fixture regex equals add_pack's `before` regex (checked at plan time, 2026-10-03)."""
+    regex = sc.owned_exclude_regex(rendered_files(p))
+    path = p / ".pre-commit-config.yaml"
+    path.write_text(f"exclude: '{regex}'\n" + path.read_text())
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "exclude"], cwd=p, check=True)
+    return regex
+
+
+def test_add_pack_dry_run_names_the_exclude_refresh(tmp_path, offline_preview, capsys):
+    p = _adopted_core_repo(tmp_path)
+    _with_adopt_day_exclude(p)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 0
+    assert re.search(
+        r"edit\s+\.pre-commit-config\.yaml: the scaffold exclude gains the dbt pack's owned paths",
+        capsys.readouterr().out,
+    )
+    # a dry run writes nothing
+    assert "scaffold-dbt-deps" not in (p / ".pre-commit-config.yaml").read_text()
+
+
+def test_add_pack_refreshes_the_adopt_day_exclude_and_records_it(
+    tmp_path, offline_preview, monkeypatch
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    _with_adopt_day_exclude(p)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 0
+    exclude = yaml.safe_load((p / ".pre-commit-config.yaml").read_text())["exclude"]
+    assert re.search(exclude, ".github/workflows/scaffold-dbt-deps.yml")
+    assert re.search(exclude, "scripts/scaffold/dbt_gates.py")
+    [record] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    assert (
+        "- Pre-commit exclude: refreshed with the owned paths of the dbt pack."
+        in record.read_text()
+    )
+
+
+def test_add_pack_records_an_exclude_it_did_not_find(
+    tmp_path, offline_preview, monkeypatch
+):
+    # no exclude: the team declined it at adopt
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 0
+    [record] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    assert (
+        "- Pre-commit exclude: not refreshed: the top-level exclude does not hold the"
+        " adopt-day pattern" in record.read_text()
+    )

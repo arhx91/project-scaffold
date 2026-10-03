@@ -14,6 +14,8 @@ dev = [
   "pre-commit>=4",
   "zizmor>=1.30",
   "actionlint-py>=1.7",
+  # actionlint runs shellcheck on `run:` scripts only when shellcheck is on PATH: the GitHub runner has it, so pin it here too
+  "shellcheck-py>=0.11",
   "ruff>=0.14",
   "packaging>=24",
 ]

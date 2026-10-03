@@ -122,10 +122,15 @@ def test_workflow_linters(which, workflow, request):
     )
 
 
-# C10: scaffold-dbt-deps.yml is the one named exception to `contents: read`; it pushes a branch and opens a PR
+# C10: scaffold-dbt-deps.yml is the one named exception to `contents: read`; it pushes a branch, opens a PR, and
+# keeps one issue for the releases that packages.yml blocks (decision 0007)
 WORKFLOW_PERMISSIONS = {
     "scaffold-ci.yml": {"contents": "read"},
-    "scaffold-dbt-deps.yml": {"contents": "write", "pull-requests": "write"},
+    "scaffold-dbt-deps.yml": {
+        "contents": "write",
+        "pull-requests": "write",
+        "issues": "write",
+    },
 }
 
 
@@ -743,6 +748,70 @@ def test_the_deps_workflow_and_the_ci_cache_follow_the_answers(tmp_path):
     ]
     assert len(cache) == 1
     assert cache[0]["with"]["key"].startswith("dbt-1.12.5-${{ hashFiles(")
+
+
+ISSUE_TITLE = "scaffold-dbt-deps: newer dbt package releases need a packages.yml change"
+
+
+def _steps(project, workflow, job):
+    return yaml.safe_load((project / ".github/workflows" / workflow).read_text())[
+        "jobs"
+    ][job]["steps"]
+
+
+def test_the_deps_workflow_runs_deps_upgrade_through_the_gate_script(dbt_proj):
+    steps = _steps(dbt_proj, "scaffold-dbt-deps.yml", "scaffold-dbt-deps")
+    runs = [s.get("run", "") for s in steps]
+    assert any(
+        r.strip()
+        == 'uv run --script scripts/scaffold/dbt_gates.py deps-upgrade --report "$RUNNER_TEMP/dbt-updates.md"'
+        for r in runs
+    )
+    # the pins live in dbt.yml, read by the script
+    assert not any("uvx --from" in r for r in runs)
+
+
+def test_the_deps_workflow_opens_the_pr_before_it_touches_the_issue(dbt_proj):
+    """Review Focus 2: with Issues turned off, the issue step fails, but the lock PR is open by then."""
+    steps = _steps(dbt_proj, "scaffold-dbt-deps.yml", "scaffold-dbt-deps")
+    names = [s.get("name", "") for s in steps]
+    pr = names.index("Open or refresh the pull request when a lock changed")
+    issue = names.index(
+        "Open, refresh or close the issue for the releases that packages.yml blocks"
+    )
+    assert pr < issue
+    step = steps[issue]
+    assert step["env"]["TITLE"] == ISSUE_TITLE
+    for command in (
+        "gh issue list --state open",
+        "gh issue edit",
+        "gh issue create",
+        "gh issue close",
+    ):
+        assert command in step["run"], command
+    assert '[ -s "$RUNNER_TEMP/dbt-updates.md" ]' in step["run"]
+
+
+def test_the_deps_workflow_runs_without_a_uv_cache(dbt_proj):
+    """F5: a job that can push restores no cache (decision 0007)."""
+    steps = _steps(dbt_proj, "scaffold-dbt-deps.yml", "scaffold-dbt-deps")
+    [uv] = [s for s in steps if s.get("uses", "").startswith("astral-sh/setup-uv@")]
+    assert uv["with"] == {"enable-cache": False}
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
+def test_the_ci_uv_cache_keys_on_the_scaffold_scripts_too(which, request):
+    """F5: the default globs match no file in a repository without Python dependencies (decision 0007-2)."""
+    steps = _steps(request.getfixturevalue(which), "scaffold-ci.yml", "scaffold-ci")
+    [uv] = [s for s in steps if s.get("uses", "").startswith("astral-sh/setup-uv@")]
+    globs = uv["with"]["cache-dependency-glob"].split()
+    if which == "proj":
+        # the python pack adds the action's Python defaults
+        assert globs[-1] == "scripts/scaffold/**"
+        assert "**/uv.lock" in globs and "**/pyproject.toml" in globs
+    else:
+        # R7: no Python glob outside the python pack (spec §2.3 pack leakage)
+        assert globs == ["scripts/scaffold/**"]
 
 
 def test_a_dbt_render_ships_the_sql_suppression_rules(dbt_proj, proj):

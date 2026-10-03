@@ -287,6 +287,9 @@ def test_adopt_refuses_dbt_pins_that_do_not_install_before_any_change(tmp_path):
     assert (
         "dbt-core" in r.stderr.split("failed (exit", 1)[1]
     )  # the resolver's own explanation follows
+    assert (
+        r.stderr.count(" failed (exit ") == 1
+    )  # only the adapter argv failed: bouncer and sqlfluff resolved
     assert r.stderr.rstrip().endswith(
         "Pick versions that install together, then run the command again"
     )

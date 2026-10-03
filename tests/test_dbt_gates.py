@@ -113,6 +113,203 @@ def test_typecheck_names_the_network_when_deps_fails(repo):
     )
 
 
+def test_typecheck_names_each_parsed_project_and_its_tools(repo, capsys):
+    """v0.3.1: a green typecheck printed nothing, so a CI log could not show what it parsed."""
+    project(repo, "core", "core")
+    project(repo, "mkt", "mkt", upstream=["core"])
+    (repo / "mkt/dbt_loom.config.yml").write_text("manifests: []\n")
+    g = gates(repo)
+    assert g.typecheck(repo, _cfg(g, ["mkt", "core"]), run=Fake()) == []
+    out = capsys.readouterr().out
+    assert (
+        "scaffold-dbt-typecheck: core: dbt parse passed (dbt-core 1.12.5, dbt-duckdb 1.11.0)"
+        in out
+    )
+    assert (
+        "scaffold-dbt-typecheck: mkt: dbt parse passed (dbt-core 1.12.5, dbt-duckdb 1.11.0, dbt-loom 0.9.6)"
+        in out
+    )
+
+
+def test_typecheck_names_dbt_oss_alone(repo, capsys):
+    project(repo, ".", "jaffle")
+    g = gates(repo)
+    cfg = _cfg(g, ["."], engine="v2-oss", dbt_version="2.0.5", adapter_version="")
+    assert g.typecheck(repo, cfg, run=Fake()) == []
+    assert (
+        "scaffold-dbt-typecheck: .: dbt parse passed (dbt-oss 2.0.5)"
+        in capsys.readouterr().out
+    )
+
+
+# probe-deps3.log and probe-deps4.log (plan F2, F3), cut to the fields the parser reads
+V1_EVENTS = [
+    '{"info": {"name": "MainReportVersion", "msg": "Running with dbt=1.12.5"}, "data": {}}',
+    (
+        '{"info": {"name": "DepsStartPackageInstall", "msg": "Installing dbt-labs/dbt_utils"},'
+        ' "data": {"package_name": "dbt-labs/dbt_utils"}}'
+    ),
+    (
+        '{"info": {"name": "DepsInstallInfo", "msg": "Installed from version 1.3.0"},'
+        ' "data": {"version_name": "version 1.3.0"}}'
+    ),
+    (
+        '{"info": {"name": "DepsUpdateAvailable", "msg": "Updated version available: 1.4.1"},'
+        ' "data": {"version_latest": "1.4.1"}}'
+    ),
+    (
+        '{"info": {"name": "DepsStartPackageInstall", "msg": "Installing dbt-labs/dbt_date"},'
+        ' "data": {"package_name": "dbt-labs/dbt_date"}}'
+    ),
+    (
+        '{"info": {"name": "DepsInstallInfo", "msg": "Installed from version 0.10.1"},'
+        ' "data": {"version_name": "version 0.10.1"}}'
+    ),
+    (
+        '{"info": {"name": "DepsStartPackageInstall", "msg": "Installing dbt-labs/codegen"},'
+        ' "data": {"package_name": "dbt-labs/codegen"}}'
+    ),
+    (
+        '{"info": {"name": "DepsInstallInfo", "msg": "Installed from version 0.12.1"},'
+        ' "data": {"version_name": "version 0.12.1"}}'
+    ),
+    (
+        '{"info": {"name": "DepsUpdateAvailable", "msg": "Updated version available: 0.14.1"},'
+        ' "data": {"version_latest": "0.14.1"}}'
+    ),
+    (
+        '{"info": {"name": "DepsNotifyUpdatesAvailable", "msg": "Updates available for packages"},'
+        ' "data": {"packages": ["dbt-labs/dbt_utils", "dbt-labs/codegen"]}}'
+    ),
+]
+V1_LOG = "\n".join(V1_EVENTS)
+V2_EVENTS = [
+    (
+        '{"info": {"name": "DepsStartPackageInstall", "msg": "Installing dbt-labs/dbt_utils"},'
+        ' "data": {"package_name": "dbt-labs/dbt_utils"}}'
+    ),
+    (
+        '{"info": {"name": "DepsInstallInfo", "msg": " Installed dbt-labs/dbt_utils: 1.3.0"},'
+        ' "data": {"version_name": "1.3.0"}}'
+    ),
+    '{"info": {"name": "Generic", "msg": "Updated version available for codegen@0.12.1: 0.14.1"}, "data": {}}',
+    '{"info": {"name": "Generic", "msg": "Updated version available for dbt_utils@1.3.0: 1.4.1"}, "data": {}}',
+]
+V2_LOG = "\n".join(V2_EVENTS)
+
+
+@pytest.mark.parametrize(
+    ("log", "expected"),
+    [
+        (
+            V1_LOG,
+            [
+                ("dbt-labs/dbt_utils", "1.3.0", "1.4.1"),
+                ("dbt-labs/codegen", "0.12.1", "0.14.1"),
+            ],
+        ),
+        (V2_LOG, [("codegen", "0.12.1", "0.14.1"), ("dbt_utils", "1.3.0", "1.4.1")]),
+        # presence sibling: no update event, no row
+        ("not json\n" + V1_LOG.splitlines()[0], []),
+    ],
+    ids=["v1", "v2-oss", "no-update"],
+)
+def test_available_updates_reads_both_engines(repo, log, expected):
+    assert gates(repo).available_updates(log) == expected
+
+
+def test_deps_upgrade_reports_exact_pins_and_capped_ranges(repo, tmp_path, capsys):
+    """Review Focus 1: the report lists every release that packages.yml blocks; the lock is dbt's own business."""
+    project(repo, ".", "jaffle", packages=True)
+    g = gates(repo)
+    report = tmp_path / "updates.md"
+    run = Fake(fail={"--upgrade": (0, V1_LOG)})
+    assert g.deps_upgrade(repo, _cfg(g, ["."]), report, run=run) == []
+    [(argv, cwd, _)] = run.calls
+    assert (
+        argv[-6:-2] == ["--log-format", "json", "deps", "--upgrade"]
+        and cwd == repo / "."
+    )
+    text = report.read_text()
+    assert text.startswith(g.REPORT_HEAD)
+    assert "| `.` | `dbt-labs/dbt_utils` | 1.3.0 | 1.4.1 |" in text
+    assert "| `.` | `dbt-labs/codegen` | 0.12.1 | 0.14.1 |" in text
+    assert (
+        "scaffold-dbt-deps: .: 2 package(s) have a newer release than packages.yml allows"
+        in capsys.readouterr().out
+    )
+
+
+def test_deps_upgrade_writes_an_empty_report_when_nothing_is_blocked(
+    repo, tmp_path, capsys
+):
+    project(repo, "a", "a", packages=True)
+    project(repo, "b", "b")  # no packages: skipped, and said so
+    g = gates(repo)
+    report = tmp_path / "updates.md"
+    report.write_text("stale\n")
+    assert g.deps_upgrade(repo, _cfg(g, ["a", "b"]), report, run=Fake()) == []
+    assert report.read_text() == ""
+    out = capsys.readouterr().out
+    assert (
+        "scaffold-dbt-deps: a: 0 package(s) have a newer release than packages.yml allows"
+        in out
+    )
+    assert "scaffold-dbt-deps: b: no packages declared; skipped" in out
+
+
+def test_deps_upgrade_names_a_failed_project_with_dbt_messages(repo, tmp_path):
+    project(repo, ".", "jaffle", packages=True)
+    g = gates(repo)
+    log = '{"info": {"name": "Generic", "msg": "Could not reach hub.getdbt.com"}, "data": {}}'
+    errors = g.deps_upgrade(
+        repo, _cfg(g, ["."]), tmp_path / "u.md", run=Fake(fail={"--upgrade": (2, log)})
+    )
+    assert errors == [
+        ".: dbt deps --upgrade failed (exit 2): Could not reach hub.getdbt.com"
+    ]
+
+
+def test_deps_upgrade_empties_the_report_before_a_broken_configuration_raises(
+    repo, tmp_path
+):
+    """The interface: deps-upgrade always writes --report, also when a GateError stops it (final review Minor 2)."""
+    project(repo, "a", "a", packages=True)
+    (repo / "a/dbt_project.yml").unlink()  # a listed project without dbt_project.yml
+    g = gates(repo)
+    report = tmp_path / "updates.md"
+    report.write_text("stale\n")
+    with pytest.raises(g.GateError):
+        g.deps_upgrade(repo, _cfg(g, ["a"]), report, run=Fake())
+    assert report.read_text() == ""
+
+
+def test_main_labels_deps_upgrade_lines_as_the_deps_workflow(repo, monkeypatch, capsys):
+    project(repo, ".", "jaffle")
+    (repo / "scripts/scaffold/dbt.yml").write_text(
+        yaml.safe_dump(
+            {
+                "projects": ["."],
+                "engine": "v1",
+                "adapter": "duckdb",
+                "dbt_version": "1.12.5",
+                "adapter_version": "1.11.0",
+                "bouncer_version": "4.0.0",
+                "sql_formatter": "sqlfluff",
+                "sql_formatter_version": "4.3.0",
+                "dbt_loom_version": "0.9.6",
+                "base_branch": "main",
+            }
+        )
+    )
+    (
+        repo / "dbt_project.yml"
+    ).unlink()  # a broken configuration: main prints one error line
+    monkeypatch.chdir(repo)
+    assert gates(repo).main(["deps-upgrade", "--report", str(repo / "u.md")]) == 1
+    assert capsys.readouterr().out.startswith("scaffold-dbt-deps: ")
+
+
 def test_typecheck_fails_on_a_lock_that_deps_rewrote(repo):
     project(repo, ".", "jaffle", packages=True)
     lock = repo / "package-lock.yml"
@@ -517,6 +714,7 @@ def test_main_exit_codes(repo, monkeypatch, capsys):
 SCAFFOLD = load_module(REPO / "scripts/scaffold.py", "scaffold_for_dbt_gates_parity")
 
 
+@pytest.mark.parametrize("mesh", [False, True])
 @pytest.mark.parametrize(
     "change",
     [
@@ -525,7 +723,7 @@ SCAFFOLD = load_module(REPO / "scripts/scaffold.py", "scaffold_for_dbt_gates_par
         {"sql_formatter": "sqlfmt", "sql_formatter_version": "0.28.2"},
     ],
 )
-def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change):
+def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change, mesh):
     """R1: scaffold.py resolves the pins with the argv shape of the gates, plus --version (one rule, parity test)."""
     answers = {
         "dbt_projects": ["."],
@@ -547,9 +745,12 @@ def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change):
         adapter_version=answers["dbt_adapter_version"],
         sql_formatter=answers["sql_formatter"],
         sql_formatter_version=answers["sql_formatter_version"],
+        dbt_loom_version=SCAFFOLD.PINS["dbt_loom_pin"]["default"],
     )
-    tools = [g.dbt_argv(cfg, mesh=False), g.bouncer_argv(cfg), g.formatter_tool(cfg)]
-    assert SCAFFOLD.dbt_pin_argvs(answers) == [[*t, "--version"] for t in tools]
+    tools = [g.dbt_argv(cfg, mesh=mesh), g.bouncer_argv(cfg), g.formatter_tool(cfg)]
+    assert SCAFFOLD.dbt_pin_argvs(answers, mesh=mesh) == [
+        [*t, "--version"] for t in tools
+    ]
     assert (
         g.formatter_argv(cfg)[: len(tools[2])] == tools[2]
     )  # the gate runs the same tool
