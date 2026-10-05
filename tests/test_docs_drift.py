@@ -2,7 +2,7 @@
 
 import re
 
-from helpers import DBT_ANSWERS, REPO, render
+from helpers import BILLED_ANSWERS, DBT_ANSWERS, REPO, render
 
 # inline: `make ci`, `make test ARGS=x` (arguments after the target allowed)
 MAKE_INLINE = re.compile(r"`make ([a-z0-9-]+)(?:\s[^`]*)?`")
@@ -11,6 +11,7 @@ MAKE_LINE = re.compile(r"^\s*\$?\s*make ([a-z0-9-]+)", re.MULTILINE)
 SKILL_REF = re.compile(r"/scaffold:([a-z-]+)")
 
 
+TARGET_DEF = re.compile(r"^([a-z0-9-]+):(?!=)", re.MULTILINE)
 FENCE = re.compile(r"^```[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 DOCS = sorted(
     p
@@ -26,8 +27,9 @@ def make_targets(text: str) -> list[str]:
     return MAKE_INLINE.findall(text) + MAKE_LINE.findall("\n".join(FENCE.findall(text)))
 
 
-# the texts that describe the dbt pack: their targets resolve against a dbt render (N8); every other text against
-# the core (python) render, so a core-only doc that names a dbt-only target fails
+# the texts that describe the dbt pack: their targets resolve against a dbt render with the billed tier (N8, v0.4.0),
+# whose make targets are a superset of the free render's; every other text against the core (python) render, so a
+# core-only doc that names a dbt-only target fails
 DBT_TEXTS = {
     "docs/packs/dbt.md",
     "skills/adopt/SKILL.md",
@@ -43,13 +45,17 @@ def _targets(root, *extra) -> str:
 
 def test_readme_docs_and_scaffold_doc_references_resolve(tmp_path):
     p = render(tmp_path / "p", sync=True)
-    dbt = render(tmp_path / "d", sync=True, **DBT_ANSWERS)
+    dbt = render(tmp_path / "d", sync=True, **BILLED_ANSWERS)
     # the README documents both the rendered project's targets and this repo's own (make e2e, make audit)
     core_make = _targets(p, REPO / "Makefile")
     dbt_make = _targets(dbt, REPO / "Makefile")
     assert not re.search(
         r"^scaffold-dbt-bouncer-baseline:", core_make, re.MULTILINE
     )  # the lists differ
+    free = _targets(render(tmp_path / "f", sync=True, **DBT_ANSWERS))
+    free_targets = set(TARGET_DEF.findall(free))
+    assert "scaffold-dbt-typecheck" in free_targets  # presence sibling
+    assert free_targets <= set(TARGET_DEF.findall(dbt_make))  # billed is a superset
     texts = {
         "README.md": (REPO / "README.md").read_text(),
         "docs/scaffold/about.md (rendered)": (p / "docs/scaffold/about.md").read_text(),
@@ -77,7 +83,12 @@ def test_readme_docs_and_scaffold_doc_references_resolve(tmp_path):
                 f"{name}: /scaffold:{skill}"
             )
     assert {"ci", "scaffold-ci", "scaffold-python-typecheck"} <= checked["core"]
-    assert {"scaffold-guard", "scaffold-dbt-bouncer-baseline"} <= checked["dbt"]
+    assert {
+        "scaffold-guard",
+        "scaffold-dbt-bouncer-baseline",
+        "scaffold-dbt-guard",
+        "scaffold-dbt-warehouse",
+    } <= checked["dbt"]
 
 
 def test_make_patterns_cover_inline_args_and_fenced_lines_but_not_prose():

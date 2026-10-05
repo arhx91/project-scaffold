@@ -2,7 +2,8 @@
 # a pack's script is named `{% if ... %}x.py{% endif %}`: ruff's directory walk skips it (no .py suffix), so each
 # one is named here and ruff examines it (zero-input rule)
 PACK_SCRIPTS := "template/project/scripts/scaffold/{% if 'python' in packs %}bump_tools.py{% endif %}" \
-	"template/project/scripts/scaffold/{% if 'dbt' in packs %}dbt_gates.py{% endif %}"
+	"template/project/scripts/scaffold/{% if 'dbt' in packs %}dbt_gates.py{% endif %}" \
+	"template/project/scripts/scaffold/{% if 'dbt' in packs and (dbt_billed_tier | default(false)) %}dbt_warehouse.py{% endif %}"
 lint:
 	uv run ruff check $(wildcard scripts) template/project/scripts tests $(PACK_SCRIPTS)
 	# template scripts ship into projects whose ruff.toml sets line-length = 120: a long line fails here first

@@ -166,7 +166,7 @@ def dbt_errors(answers: dict) -> list[str]:
         errors.append(f"engine v2-oss has no {adapter} adapter")
     orchestration = answers.get("orchestration", "self-hosted")
     if orchestration != "self-hosted":
-        errors.append(f"orchestration {orchestration} ships in v0.4.0")
+        errors.append(f"orchestration {orchestration} ships in v0.4.1")
     projects = answers.get("dbt_projects", ["."])
     if not isinstance(projects, list) or not projects:
         errors.append("dbt_projects needs at least one folder")
@@ -203,6 +203,104 @@ def dbt_errors(answers: dict) -> list[str]:
             errors.append(
                 f"engine {engine} needs a {major}.x dbt_version, not {version}"
             )
+    errors += billed_errors(answers)
+    return errors
+
+
+BILLED_ADAPTERS = ("bigquery", "duckdb")  # decision B4: duckdb for tests only
+DATABASE_NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
+SCHEMA_NAME = re.compile(r"[A-Za-z0-9_]+\Z")
+LOCATION = re.compile(r"[A-Za-z0-9-]+\Z")
+PROD_TARGET = (
+    "dbt_prod_targets.{p} needs a database (letters, digits, _ . -)"
+    " and a schema (letters, digits, _)"
+)
+
+
+CAP_ERROR = "bigquery_maximum_bytes_billed must be a positive number of bytes"
+DEFAULT_MAXIMUM_BYTES_BILLED = 10_000_000_000  # questions.yml's default (R18)
+
+
+def copier_bool(value: object) -> bool:
+    """A bool answer as copier 9.18.2 reads it (copier._tools.cast_to_bool): "false",
+    "no", "off" and "0" are false, so validate() and copier agree on a string answer.
+    None reads as false here, but copier refuses a null bool answer: billed_errors refuses it first."""
+    try:
+        return bool(float(value))
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, str):
+        lower = value.strip().lower()
+        if lower in {"", "n", "no", "f", "false", "off", "~", "null", "none"}:
+            return False
+        if lower in {"y", "yes", "t", "true", "on"}:
+            return True
+    return bool(value)
+
+
+def copier_int(value: object) -> int | None:
+    """An int answer as copier 9.18.2 reads it (`int(value)`), or None when copier
+    cannot read it either."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def maximum_bytes_billed(answers: dict) -> int | None:
+    """The cap as copier records it: its default when the answer is left out (R18)."""
+    return copier_int(
+        answers.get("bigquery_maximum_bytes_billed", DEFAULT_MAXIMUM_BYTES_BILLED)
+    )
+
+
+def prod_target_errors(targets, projects: list[str]) -> list[str]:
+    if not isinstance(targets, dict):
+        return ["dbt_prod_targets must map each dbt project to its database and schema"]
+    for p in projects:
+        if p not in targets:
+            return [f"dbt_prod_targets has no entry for {p}"]
+    for p, t in targets.items():
+        if p not in projects:
+            return [f"dbt_prod_targets names {p}, which is not in dbt_projects"]
+        if (
+            not isinstance(t, dict)
+            or not DATABASE_NAME.match(str(t.get("database") or ""))
+            or not SCHEMA_NAME.match(str(t.get("schema") or ""))
+        ):
+            return [PROD_TARGET.format(p=p)]
+    return []
+
+
+def billed_errors(answers: dict) -> list[str]:
+    """The billed-tier answers (v0.4.0, spec §4); the copier validators of questions.yml mirror each message.
+    R13: copier reads every --data answer by its type, a hidden one too, so a null or unreadable answer is
+    refused before the tier is read."""
+    if "dbt_billed_tier" in answers and answers["dbt_billed_tier"] is None:
+        return ["dbt_billed_tier must be true or false"]
+    cap = maximum_bytes_billed(answers)
+    if cap is None:
+        return [CAP_ERROR]
+    if not copier_bool(answers.get("dbt_billed_tier", False)):
+        return []
+    adapter = answers.get("dbt_adapter")
+    if adapter not in BILLED_ADAPTERS:
+        return [
+            f"the billed tier supports bigquery in this release (duckdb for tests), not {adapter}"
+        ]
+    errors = []
+    if not answers.get("dbt_ci_database"):
+        errors.append("dbt_ci_database is needed for the billed tier")
+    errors += prod_target_errors(
+        answers.get("dbt_prod_targets", {}), answers.get("dbt_projects", ["."])
+    )
+    if adapter == "bigquery":
+        if not LOCATION.match(str(answers.get("bigquery_location", ""))):
+            errors.append(
+                "bigquery_location must name the location of the production datasets, for example EU or us-east1"
+            )
+        if answers.get("bigquery_billing", "on-demand") == "on-demand" and cap <= 0:
+            errors.append(CAP_ERROR)
     return errors
 
 
@@ -474,6 +572,8 @@ BASELINE = ".scaffold/guard.baseline"  # one rule with guard.BASELINE and migrat
 ADOPTION_RECORD = "adopt-project-scaffold"  # <decisions_dir>/NNNN-adopt-project-scaffold.md (spec §2.2 practice 6)
 MIGRATION_RECORD = "scaffold-migration-record"  # written by migrate.py practices when no adoption record exists
 ADD_PACK_RECORD = "scaffold-add-pack"  # <decisions_dir>/NNNN-scaffold-add-pack-<pack>.md (Task 10), framework too
+# <decisions_dir>/NNNN-scaffold-warehouse-egress.md: the billed tier's egress record (A35), framework too
+WAREHOUSE_RECORD = "scaffold-warehouse-egress"
 RECORD_NUMBER = re.compile(r"^(\d{3,})-")
 
 
@@ -501,9 +601,14 @@ def baseline_entries(path: Path) -> int:
 def open_decisions(answers: dict) -> list[str]:
     """The team decisions the scaffold cannot take (spec §2.2 practices 3 and 6)."""
     base = answers["base_branch"]
-    return [
+    decisions = [
         f"Whether `scaffold-ci` becomes a required status check on `{base}` (branch protection). Open."
     ]
+    if copier_bool(answers.get("dbt_billed_tier", False)):
+        decisions.append(
+            f"Whether `scaffold-dbt-warehouse` becomes a required status check on `{base}`. Open."
+        )
+    return decisions
 
 
 def adoption_record(
@@ -628,9 +733,10 @@ def _in(project: str, name: str) -> str:
     return (Path(project) / name).as_posix()
 
 
-def dbt_refusal(dest: Path, answers: dict) -> str | None:
+def dbt_refusal(dest: Path, answers: dict, *, adding: bool = True) -> str | None:
     """The dbt pack's preconditions at adopt and add-pack (Task 9), before any side effect; None means go.
-    The `.scaffold/dbt/` ignore check needs the render: dbt_ignore_refusal (S30)."""
+    The `.scaffold/dbt/` ignore check needs the render: dbt_ignore_refusal (S30). `adding` False (the change
+    mode, A36): the pack is installed, so its bouncer baselines exist and are not checked."""
     projects = answers.get("dbt_projects", ["."])
     for p in projects:
         if not (dest / p / DBT_PROJECT).is_file():
@@ -642,9 +748,14 @@ def dbt_refusal(dest: Path, answers: dict) -> str | None:
                     f"engine v2-oss cannot resolve cross-project refs ({_in(p, 'dependencies.yml')} lists projects):"
                     " use engine v1, whose gates resolve them through dbt-loom"
                 )
+    if copier_bool(answers.get("dbt_billed_tier", False)) and dbt_mesh(dest, projects):
+        return (
+            "the billed tier does not support dbt mesh (cross-project refs) in this release:"
+            " answer dbt_billed_tier false, and the free gates still run"
+        )
     if err := bouncer_floor_error(answers.get("dbt_bouncer_version")):
         return err
-    for p in projects:
+    for p in projects if adding else []:
         if (dest / p / BOUNCER_BASELINE).exists():
             return (
                 f"{_in(p, BOUNCER_BASELINE)} already exists: the dbt pack takes each bouncer baseline once"
@@ -945,6 +1056,18 @@ def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
         tool("dbt-bouncer", "dbt_bouncer_version"),
         tool(answers["sql_formatter"], "sql_formatter_version"),
     ]
+    if copier_bool(answers.get("dbt_billed_tier", False)):
+        if adapter == "duckdb":
+            lines.append("- Billed tier: on (duckdb, tests only).")
+        elif answers.get("bigquery_billing", "on-demand") == "on-demand":
+            cap = maximum_bytes_billed(answers)
+            lines.append(
+                f"- Billed tier: on (BigQuery, on-demand, maximum_bytes_billed {cap})."
+            )
+        else:
+            lines.append(
+                "- Billed tier: on (BigQuery, editions: the cost rule is enforced by review)."
+            )
     baselines = dbt.get("baselines")
     if baselines is None:
         return [
@@ -958,11 +1081,18 @@ def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
 
 
 def _record_path(
-    dest: Path, answers: dict, rendered: Path | None = None, name: str = ADOPTION_RECORD
+    dest: Path,
+    answers: dict,
+    rendered: Path | None = None,
+    name: str = ADOPTION_RECORD,
+    *,
+    later: int = 0,
 ) -> str:
+    """`later`: the records this run writes before this one, so a preview names the number the run writes."""
     folder = answers.get("decisions_dir", DEFAULT_DECISIONS_DIR)
     more = [rendered / folder] if rendered is not None else []
-    return f"{folder}/{next_record_number(dest / folder, *more)}-{name}.md"
+    number = next_record_number(dest / folder, *more)
+    return f"{folder}/{str(int(number) + later).zfill(len(number))}-{name}.md"
 
 
 def framework_plan(
@@ -978,6 +1108,13 @@ def framework_plan(
             else []
         ),
         f"framework create  {_record_path(dest, answers, rendered)}",
+        *(
+            [
+                f"framework create  {_record_path(dest, answers, rendered, WAREHOUSE_RECORD, later=1)}"
+            ]
+            if copier_bool(answers.get("dbt_billed_tier", False))
+            else []
+        ),
     ]
 
 
@@ -1031,9 +1168,13 @@ def write_framework(
             answers, number, entries, today(), new=new, exclude=exclude, dbt=dbt
         )
     )
+    written.append(rel)
+    # A35: the egress record, after the adoption record
+    if copier_bool(answers.get("dbt_billed_tier", False)):
+        written.append(write_warehouse_record(dest, answers))
     if failed is not None:
         raise failed
-    return [*written, rel]
+    return written
 
 
 def platform_refusal(
@@ -2238,6 +2379,19 @@ def update(
 
 
 ADDABLE_PACKS = ("dbt",)  # the python pack is for new projects only (D19)
+# R19: the answers that `update --answers` (the change mode, A36) can change in v0.4.0
+CHANGE_ANSWERS = frozenset(
+    {
+        "dbt_billed_tier",
+        "dbt_ci_database",
+        "dbt_prod_targets",
+        "bigquery_location",
+        "bigquery_billing",
+        "bigquery_maximum_bytes_billed",
+        "dbt_adapter",
+        "dbt_adapter_version",
+    }
+)
 
 
 def pack_questions(pack: str) -> set[str]:
@@ -2309,13 +2463,119 @@ def add_pack_record(
     )
 
 
+def _turns_billed_on(old: dict, merged: dict) -> bool:
+    """The run turns the billed tier on: the egress record is written once, then."""
+    return copier_bool(merged.get("dbt_billed_tier", False)) and not copier_bool(
+        old.get("dbt_billed_tier", False)
+    )
+
+
+def write_warehouse_record(dest: Path, answers: dict) -> str:
+    """Write the egress record with the next number; returns its path."""
+    rel = _record_path(dest, answers, name=WAREHOUSE_RECORD)
+    (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+    (dest / rel).write_text(
+        warehouse_record(answers, Path(rel).name.split("-", 1)[0], today())
+    )
+    return rel
+
+
+def warehouse_record(answers: dict, number: str, date: str) -> str:
+    """A35: the egress ADR of the billed tier (spec §4.6), a framework record numbered with the team's records."""
+    ci = answers["dbt_ci_database"]
+    schemas = ", ".join(
+        f"`{t['schema']}_pr_<number>`" for t in answers["dbt_prod_targets"].values()
+    )
+    if (
+        answers.get("dbt_adapter") == "bigquery"
+        and answers.get("bigquery_billing", "on-demand") == "on-demand"
+    ):
+        cost = f"`maximum_bytes_billed` {maximum_bytes_billed(answers)} caps each CI query."
+    else:  # R12
+        cost = (
+            "No byte cap applies: the warehouse capacity caps cost, and the cost rule is enforced by review."
+            " Team action: run CI in a small reservation or a separate on-demand CI project."
+        )
+    if answers.get("dbt_adapter") == "bigquery":  # R21: the team confirms this identity
+        prod = ", ".join(
+            f"`{t['database']}.{t['schema']}`"
+            for t in answers["dbt_prod_targets"].values()
+        )
+        identity = (
+            "- CI identity: the workload identity pool's `principalSet` for this repository (the repository"
+            f" variable `SCAFFOLD_WIF_PROVIDER`). Grant it BigQuery User on `{ci}` and BigQuery Data Viewer on"
+            f" each production dataset ({prod}). The team grants this in the cloud project: the scaffold cannot"
+            " enforce it from the repository."
+        )
+    else:
+        identity = "- CI identity: none. DuckDB runs on the runner itself (tests only)."
+    return "\n".join(
+        [
+            f"# {number} — The billed tier queries the warehouse from GitHub ({date}, scaffold.py)",
+            "",
+            "**Status:** proposed — the team confirms the CI identity and the data paths below",
+            "**Supersedes:** —",
+            "**Spec:** project-scaffold, `docs/scaffold/about.md`",
+            "",
+            "## Context",
+            "",
+            (
+                "The billed tier builds each pull request's changed dbt models in the warehouse. GitHub-hosted runners"
+                " query the warehouse with a short-lived token from keyless login (workload identity federation)."
+            ),
+            "",
+            "## Choice",
+            "",
+            (
+                f"- Pull request datasets: {schemas} in `{ci}`, dropped when the pull request closes and by a daily"
+                " sweep."
+            ),
+            f"- Cost: {cost}",
+            identity,
+            (
+                "- Production state comes from parsing the base branch. The base branch is not always what is deployed:"
+                " a model merged but not yet built in production fails the pre-check, which names it."
+            ),
+            "",
+            "## Data paths to confirm",
+            "",
+            (
+                "- dbt data tests log failure counts, not rows. Rows can appear in unit-test diffs and in warehouse error"
+                " messages in the workflow log (inference). Keep failing rows in the pull request datasets with"
+                " `store_failures`, not in the log."
+            ),
+            "- A pull request from a fork gets no warehouse credentials, and the build skips it.",
+            "",
+            "## Open team decisions",
+            "",
+            # R21: the change mode writes no other record that holds this decision
+            f"- Whether `scaffold-dbt-warehouse` becomes a required status check on `{answers['base_branch']}`. Open.",
+            "",
+            "## Consequences accepted",
+            "",
+            "- Each pull request that changes a model costs warehouse time.",
+            "- `engine: v2-oss` with BigQuery keyless login is unverified until a release check confirms it.",
+            "",
+        ]
+    )
+
+
 def add_pack(
-    dest: Path, pack: str, pack_answers: dict, ref: str | None, dry_run: bool
+    dest: Path,
+    pack: str,
+    pack_answers: dict,
+    ref: str | None,
+    dry_run: bool,
+    change: bool = False,
 ) -> int:
     """`update --add-pack`: add a pack to an adopted repo (Task 10). The update rules, a pre-check of the new owned
     paths against two previews, copier update on a branch, then the rebaseline, the framework files and the record.
+    With `change`, the pack is installed already: the answers change, and the pack's one-time steps (rebaseline,
+    seeds, bouncer baselines, add-pack record) are skipped (A36). A run that turns the billed tier on writes the
+    egress record (A35).
 
     Exit 0 ok, 1 conflicts left, 2 refused or rolled back (nothing changed), 3 a step after copier failed."""
+    mode = "update" if change else "add-pack"
     if pack not in ADDABLE_PACKS:
         print(
             f"only the {', '.join(ADDABLE_PACKS)} pack can be added to an adopted repo",
@@ -2339,9 +2599,15 @@ def add_pack(
         return 2
     recorded = yaml.safe_load(answers_file.read_text()) or {}
     packs = list(recorded.get("packs") or [])
-    if pack in packs:
+    if pack in packs and not change:
         print(
             f"this repository already has the {pack} pack ({ANSWERS_FILE}): nothing to add",
+            file=sys.stderr,
+        )
+        return 2
+    if change and pack not in packs:
+        print(
+            f"this repository has no {pack} pack: add it with --add-pack {pack}",
             file=sys.stderr,
         )
         return 2
@@ -2350,6 +2616,14 @@ def add_pack(
         print(
             f"{', '.join(unknown)}: not a question of the {pack} pack; the --answers file holds only the"
             f" pack's answers ({', '.join(sorted(pack_questions(pack)))})",
+            file=sys.stderr,
+        )
+        return 2
+    # R19: other dbt answers need the one-time pack steps, which the change mode skips
+    if change and (other := sorted(set(pack_answers) - CHANGE_ANSWERS)):
+        print(
+            f"{', '.join(other)}: the --answers change mode takes only the billed-tier answers in this release"
+            " (and dbt_adapter, dbt_adapter_version)",
             file=sys.stderr,
         )
         return 2
@@ -2387,16 +2661,16 @@ def add_pack(
     ref = ref or f"v{PLUGIN_VERSION}"
     # S39: copier's own `_` keys never go into a --data-file
     old = {k: v for k, v in recorded.items() if not str(k).startswith("_")}
-    merged = {**old, **pack_answers, "packs": [*packs, pack]}
+    merged = {**old, **pack_answers, "packs": packs if change else [*packs, pack]}
     if errors := validate(merged):
         print("\n".join(errors), file=sys.stderr)
         return 2
-    if err := dbt_refusal(dest, merged):
+    if err := dbt_refusal(dest, merged, adding=not change):
         print(err, file=sys.stderr)
         return 2
     # R1: before the renders and any write
     if err := dbt_pin_refusal(merged, mesh=dbt_mesh(dest, merged["dbt_projects"])):
-        print(f"add-pack refused before any change — {err}", file=sys.stderr)
+        print(f"{mode} refused before any change — {err}", file=sys.stderr)
         return 2
     patterns = skip_patterns(merged)
     with tempfile.TemporaryDirectory(prefix="scaffold-add-pack-") as tmp:
@@ -2434,7 +2708,7 @@ def add_pack(
         new_owned = [r for r in owned if not re.search(exclude_old, r)]
         if hits := [r for r in owned if (dest / r).exists()]:
             print(
-                f"add-pack refused before any change — these scaffold-owned paths of the {pack} pack already exist:",
+                f"{mode} refused before any change — these scaffold-owned paths of the {pack} pack already exist:",
                 *hits,
                 sep="\n  ",
                 file=sys.stderr,
@@ -2447,10 +2721,10 @@ def add_pack(
                 if ln.startswith("block") and ln.split()[1] in ("insert", "create")
             ]
         except SystemExit as e:
-            print(f"add-pack refused before any change — {e}", file=sys.stderr)
+            print(f"{mode} refused before any change — {e}", file=sys.stderr)
             return 2
         if err := dbt_ignore_refusal(rendered, dest):
-            print(f"add-pack refused before any change — {err}", file=sys.stderr)
+            print(f"{mode} refused before any change — {err}", file=sys.stderr)
             return 2
         plan = [
             *(f"owned  add            {r}" for r in owned),
@@ -2467,8 +2741,28 @@ def add_pack(
                 if exclude_preview == "refreshed"
                 else []
             ),
-            *dbt_framework_plan(dest, merged),
-            f"framework create  {_record_path(dest, merged, rendered, f'{ADD_PACK_RECORD}-{pack}')}",
+            *([] if change else dbt_framework_plan(dest, merged)),
+            *(
+                []
+                if change
+                else [
+                    f"framework create  {_record_path(dest, merged, rendered, f'{ADD_PACK_RECORD}-{pack}')}"
+                ]
+            ),
+            *(
+                [
+                    "framework create  "
+                    + _record_path(
+                        dest,
+                        merged,
+                        rendered,
+                        WAREHOUSE_RECORD,
+                        later=0 if change else 1,
+                    )
+                ]
+                if _turns_billed_on(old, merged)
+                else []
+            ),
         ]
         print("\n".join(plan))
     # S31: read before copier writes anything
@@ -2516,8 +2810,9 @@ def add_pack(
         git(dest, "clean", "-fdq", check=False)
         _rollback(dest, branch)
         print(
-            f"copier update failed{f' (exit {rc})' if rc is not None else ''}; its output is above. The add-pack"
-            f" was rolled back: branch {branch} is gone and nothing was changed",
+            f"copier update failed{f' (exit {rc})' if rc is not None else ''}; its output is above. The"
+            f" {mode} was rolled back: branch {branch} is gone and nothing was"
+            " changed",
             file=sys.stderr,
         )
         return 2
@@ -2547,6 +2842,19 @@ def add_pack(
     leave = (
         f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
     )
+    if change:  # A36: no one-time pack step runs again
+        if _turns_billed_on(old, merged):
+            try:
+                rel = write_warehouse_record(dest, merged)
+            except OSError as e:
+                print(
+                    f"writing the egress record failed on branch {branch}: {e}.{leave}",
+                    file=sys.stderr,
+                )
+                return COPIER_FAILED
+            print(f"framework wrote   {rel}")
+        print(f"pre-commit exclude: {exclude_line}")
+        return 1 if hits else 0
     # step 5, in order: A18's rebaseline, the seeds, the bouncer baselines, the record. N5: a failed step leaves
     # the record naming what was not taken, and the exit-3 message the commands that are left, in order. Every
     # failure is shown, and the framework files on disk are listed even when a step after them failed.
@@ -2593,7 +2901,13 @@ def add_pack(
     except (OSError, ValueError) as e:
         failures.append(e)
         rel = None
-    for path in [*written, *([rel] if rel else [])]:
+    egress = None
+    if _turns_billed_on(old, merged):  # A35, after the add-pack record
+        try:
+            egress = write_warehouse_record(dest, merged)
+        except OSError as e:
+            failures.append(e)
+    for path in [*written, *([rel] if rel else []), *([egress] if egress else [])]:
         print(f"framework wrote   {path}")
     if failures:
         details = []
@@ -2659,7 +2973,8 @@ def main(argv: list[str] | None = None) -> int:
     upd.add_argument(
         "--answers",
         type=Path,
-        help="with --add-pack: a JSON file of the pack's answers",
+        help="a JSON file of answers: with --add-pack, the pack's answers;"
+        " alone, answers of an installed pack to change (A36)",
     )
     for name in ("personal-skill", "detect"):
         sub.add_parser(name).add_argument("--dest", type=Path, required=True)
@@ -2691,12 +3006,28 @@ def main(argv: list[str] | None = None) -> int:
         print(err, file=sys.stderr)
         return 2
     if args.cmd == "update":
-        if args.add_pack:
+        if args.add_pack or args.answers is not None:
             if args.answers is None or args.base_branch is not None:
-                ap.error("--add-pack needs --answers, and takes no --base-branch")
+                ap.error(
+                    "--add-pack needs --answers, and --answers takes no --base-branch"
+                )
             pack_answers = json.loads(args.answers.read_text())
+            if args.add_pack:
+                return add_pack(
+                    args.dest,
+                    args.add_pack,
+                    pack_answers,
+                    args.ref,
+                    dry_run=args.dry_run,
+                )
+            # A36: the change mode; dbt is the one pack with answers to change
             return add_pack(
-                args.dest, args.add_pack, pack_answers, args.ref, dry_run=args.dry_run
+                args.dest,
+                "dbt",
+                pack_answers,
+                args.ref,
+                dry_run=args.dry_run,
+                change=True,
             )
         return update(args.dest, args.ref, args.dry_run, args.base_branch)
 

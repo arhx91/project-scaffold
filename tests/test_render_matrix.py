@@ -5,12 +5,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import jinja2
 import pytest
 import yaml
 from copier import run_copy
 from helpers import (
     ALLOWLIST,
     BASE_ANSWERS,
+    BILLED_ANSWERS,
     DBT_ANSWERS,
     DBT_TOKENS,
     MANAGED,
@@ -18,8 +20,9 @@ from helpers import (
     PERSONAL_MARKERS,
     PRETTIER,
     REPO,
+    load_module,
     ownership,
-    pack_questions,
+    pack_question_specs,
     remote_src_prefixes,
     render,
     rendered_files,
@@ -70,7 +73,15 @@ def dbt_proj(tmp_path_factory):
     return render(tmp_path_factory.mktemp("dbt") / "p", sync=True, **DBT_ANSWERS)
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
+@pytest.fixture(scope="module")
+def billed_proj(tmp_path_factory):
+    return render(tmp_path_factory.mktemp("billed") / "p", sync=True, **BILLED_ANSWERS)
+
+
+BILLED_WORKFLOWS = ["scaffold-dbt-warehouse.yml", "scaffold-dbt-sweep.yml"]
+
+
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj", "billed_proj"])
 def test_yaml_files_parse_and_lint(which, request):
     project = request.getfixturevalue(which)
     files = [
@@ -80,9 +91,12 @@ def test_yaml_files_parse_and_lint(which, request):
     ]
     deps = project / ".github/workflows/scaffold-dbt-deps.yml"
     assert deps.is_file() == (
-        which == "dbt_proj"
+        which in ("dbt_proj", "billed_proj")
     )  # H4: yamllint sees the deps workflow too
     files += [deps] if deps.is_file() else []
+    billed = [project / ".github/workflows" / w for w in BILLED_WORKFLOWS]
+    assert [f.is_file() for f in billed] == [which == "billed_proj"] * 2
+    files += [f for f in billed if f.is_file()]
     for f in files:
         yaml.safe_load(f.read_text())
     subprocess.run(
@@ -100,6 +114,8 @@ def test_yaml_files_parse_and_lint(which, request):
         ("core_proj", "scaffold-ci.yml"),
         ("dbt_proj", "scaffold-ci.yml"),
         ("dbt_proj", "scaffold-dbt-deps.yml"),
+        ("billed_proj", "scaffold-dbt-warehouse.yml"),
+        ("billed_proj", "scaffold-dbt-sweep.yml"),
     ],
 )
 def test_workflow_linters(which, workflow, request):
@@ -122,19 +138,30 @@ def test_workflow_linters(which, workflow, request):
     )
 
 
-# C10: scaffold-dbt-deps.yml is the one named exception to `contents: read`; it pushes a branch, opens a PR, and
-# keeps one issue for the releases that packages.yml blocks (decision 0007)
+# C10: scaffold-dbt-deps.yml is the one named exception to `contents: read` for writing; it pushes a branch, opens
+# a PR, and keeps one issue for the releases that packages.yml blocks (decision 0007). The billed-tier jobs add
+# id-token: write for keyless login (decision 0008), and the sweep reads pull requests.
 WORKFLOW_PERMISSIONS = {
-    "scaffold-ci.yml": {"contents": "read"},
+    "scaffold-ci.yml": {"scaffold-ci": {"contents": "read"}},
     "scaffold-dbt-deps.yml": {
-        "contents": "write",
-        "pull-requests": "write",
-        "issues": "write",
+        "scaffold-dbt-deps": {
+            "contents": "write",
+            "pull-requests": "write",
+            "issues": "write",
+        }
+    },
+    "scaffold-dbt-warehouse.yml": {
+        "build": {"contents": "read", "id-token": "write"},
+        "cleanup": {"contents": "read", "id-token": "write"},
+        "fork": {},
+    },
+    "scaffold-dbt-sweep.yml": {
+        "sweep": {"contents": "read", "id-token": "write", "pull-requests": "read"}
     },
 }
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj"])
+@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj", "billed_proj"])
 def test_every_workflow_reads_contents_only_except_the_deps_workflow(which, request):
     workflows = sorted(
         (request.getfixturevalue(which) / ".github/workflows").glob("*.yml")
@@ -144,15 +171,155 @@ def test_every_workflow_reads_contents_only_except_the_deps_workflow(which, requ
         data = yaml.safe_load(wf.read_text())
         # the top level grants nothing, so each job's own block is what it gets
         assert data["permissions"] == {}, wf.name
-        jobs = data["jobs"].values()
-        assert jobs, wf.name
-        for job in jobs:
-            assert job["permissions"] == WORKFLOW_PERMISSIONS[wf.name], wf.name
+        assert set(data["jobs"]) == set(WORKFLOW_PERMISSIONS[wf.name]), wf.name
+        for name, job in data["jobs"].items():
+            assert job["permissions"] == WORKFLOW_PERMISSIONS[wf.name][name], (
+                wf.name,
+                name,
+            )
 
 
 def test_a_dbt_render_has_the_deps_workflow_and_a_python_render_has_not(dbt_proj, proj):
     assert (dbt_proj / ".github/workflows/scaffold-dbt-deps.yml").is_file()
     assert not (proj / ".github/workflows/scaffold-dbt-deps.yml").exists()
+
+
+def test_the_warehouse_workflow_builds_same_repo_pull_requests_and_cleans_up_on_close(
+    billed_proj,
+):
+    wf = yaml.safe_load(
+        (billed_proj / ".github/workflows/scaffold-dbt-warehouse.yml").read_text()
+    )
+    # YAML 1.1: on -> True
+    assert wf[True]["pull_request"]["types"] == [
+        "opened",
+        "synchronize",
+        "reopened",
+        "closed",
+    ]
+    assert wf["concurrency"]["cancel-in-progress"] is True
+    same_repo = "github.event.pull_request.head.repo.full_name == github.repository"
+    # R15: a Dependabot pull request gets read-only permissions, so no keyless login
+    no_bot = "github.event.pull_request.user.login != 'dependabot[bot]'"
+    build, cleanup, fork = (wf["jobs"][k] for k in ("build", "cleanup", "fork"))
+    assert "github.event.action != 'closed'" in build["if"]
+    assert "github.event.action == 'closed'" in cleanup["if"]
+    for job in (build, cleanup):
+        assert same_repo in job["if"] and no_bot in job["if"], job["if"]
+    assert fork["if"] == (
+        "github.event.pull_request.head.repo.full_name != github.repository"
+        " || github.event.pull_request.user.login == 'dependabot[bot]'"
+    )
+    assert fork["steps"][-1]["run"] == (
+        'echo "scaffold-dbt-warehouse: skipped, because a pull request from a fork'
+        ' or from Dependabot gets no warehouse credentials"'
+    )
+    runs = [s.get("run", "") for s in build["steps"]]
+    assert runs[-1] == "make scaffold-dbt-warehouse"
+    assert build["steps"][-1]["env"] == {
+        "SCAFFOLD_PR": "${{ github.event.pull_request.number }}"
+    }
+    checkout = build["steps"][0]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    sweep = yaml.safe_load(
+        (billed_proj / ".github/workflows/scaffold-dbt-sweep.yml").read_text()
+    )["jobs"]["sweep"]
+    # a hung billed job holds a runner for six hours: the build gets an hour, the drops a quarter
+    timeouts = {"build": 60, "cleanup": 15, "sweep": 15}
+    for name, job in (("build", build), ("cleanup", cleanup), ("sweep", sweep)):
+        assert job["timeout-minutes"] == timeouts[name], name
+        auth = [
+            s
+            for s in job["steps"]
+            if s.get("uses", "").startswith("google-github-actions/auth@")
+        ]
+        assert len(auth) == 1, name  # every credentialed job logs in
+        assert auth[0]["with"] == {
+            "workload_identity_provider": "${{ vars.SCAFFOLD_WIF_PROVIDER }}"
+        }, name
+    uv = [
+        s for s in build["steps"] if s.get("uses", "").startswith("astral-sh/setup-uv@")
+    ]
+    assert uv[0]["with"] == {"enable-cache": False}
+    assert any(
+        "make scaffold-dbt-cleanup" in s.get("run", "") for s in cleanup["steps"]
+    )
+
+
+def test_the_sweep_passes_the_open_pull_requests(billed_proj):
+    wf = yaml.safe_load(
+        (billed_proj / ".github/workflows/scaffold-dbt-sweep.yml").read_text()
+    )
+    run = wf["jobs"]["sweep"]["steps"][-1]["run"]
+    assert "gh pr list --state open --limit 1000" in run
+    assert "make scaffold-dbt-sweep" in run and "set -eu" in run
+    # R14: a full list may be cut, so the sweep stops before it drops anything
+    guard = 'if [ "$count" -ge 1000 ]; then'
+    assert guard in run and run.index(guard) < run.index("make scaffold-dbt-sweep")
+
+
+def test_a_billed_duckdb_render_has_no_google_login(tmp_path):
+    p = render(
+        tmp_path / "p",
+        **{
+            **BILLED_ANSWERS,
+            "dbt_adapter": "duckdb",
+            "dbt_adapter_version": "1.11.0",
+            "dbt_ci_database": "wh.duckdb",
+            "dbt_prod_targets": {".": {"database": "wh", "schema": "analytics"}},
+        },
+    )
+    workflows = p / ".github/workflows"
+    for w in BILLED_WORKFLOWS:
+        assert "google-github-actions/auth" not in (workflows / w).read_text(), w
+    assert "--with duckdb" in (p / "scaffold.mk").read_text()
+
+
+def test_the_billed_tier_renders_only_when_it_is_on(billed_proj, dbt_proj):
+    for rel in (
+        ".github/workflows/scaffold-dbt-warehouse.yml",
+        ".github/workflows/scaffold-dbt-sweep.yml",
+        "scripts/scaffold/dbt_warehouse.py",
+    ):
+        assert (billed_proj / rel).is_file(), rel
+        assert not (dbt_proj / rel).exists(), rel  # absence sibling
+    mk = (billed_proj / "scaffold.mk").read_text()
+    assert "SCAFFOLD_TEST_TARGETS += scaffold-dbt-guard" in mk
+    assert "scaffold-dbt-guard" not in (dbt_proj / "scaffold.mk").read_text()
+    billed_doc = (billed_proj / "docs/scaffold/testing.md").read_text()
+    dbt_doc = (dbt_proj / "docs/scaffold/testing.md").read_text()
+    assert "scaffold_allow_empty" in billed_doc
+    assert "scaffold_allow_empty" not in dbt_doc  # absence sibling
+    assert "a check that the table is not empty" in dbt_doc
+
+
+@pytest.mark.parametrize(
+    ("billing", "ref"),
+    [("on-demand", "gate(make scaffold-dbt-guard)"), ("editions", "review")],
+)
+def test_the_cost_rule_follows_the_billing_model(tmp_path, billing, ref):
+    p = render(
+        tmp_path / "p", sync=True, **{**BILLED_ANSWERS, "bigquery_billing": billing}
+    )
+    rules = (p / "docs/scaffold/constitution.md").read_text()
+    [cost] = [
+        ln
+        for ln in rules.splitlines()
+        if ln.startswith("- **Every billed CI run has a cost limit.**")
+    ]
+    assert cost.endswith(f"Enforced by: {ref}.")
+
+
+def test_every_rule_of_a_billed_render_has_a_real_enforcement(billed_proj):
+    """Codebase map §7: no unit test checked the dbt render's rules; this closes it for the billed render."""
+    guard = load_module(
+        billed_proj / "scripts/scaffold/guard.py", "guard_billed_render"
+    )
+    assert guard.check_rules(billed_proj) == []
+    rules = (billed_proj / "docs/scaffold/constitution.md").read_text()
+    assert rules.count("make scaffold-dbt-guard") >= 2
+    assert "gate(make scaffold-dbt-warehouse)" in rules
 
 
 def test_constitution_rules_have_enforcement(proj):
@@ -308,13 +475,27 @@ MATRIX = [
                 "dbt_adapter_version": "",
                 "audience": "personal",
             },
+            {
+                k: v
+                for k, v in BILLED_ANSWERS.items()
+                if k not in DBT_ANSWERS or k in ("dbt_adapter", "dbt_adapter_version")
+            },
         )
     ],
 ]
 
 
+def _asked(spec: dict, recorded: dict) -> bool:
+    """Copier records an answer only when its `when` is true (codebase map §0.2)."""
+    when = spec.get("when", True)
+    if isinstance(when, bool):
+        return when
+    rendered = jinja2.Environment().from_string(when).render(**recorded)
+    return rendered.strip().lower() not in ("", "false", "none")
+
+
 def test_matrix_size():
-    assert len(MATRIX) == 27
+    assert len(MATRIX) == 28
 
 
 @pytest.mark.matrix
@@ -341,10 +522,15 @@ def test_matrix_render(tmp_path, answers):
         hits(rel) == ["managed"] for rel in rendered_files(p)
     )  # presence: sync wrote managed files
     answers_text = (p / ".copier-answers.scaffold.yml").read_text()
+    recorded = yaml.safe_load(answers_text)
     for pack in answers.get("packs", ["python"]):
-        for q in pack_questions(pack):
-            assert f"{q}:" in answers_text, (
-                f"pack question {q} missing (silent !include miss?)"
+        specs = pack_question_specs(pack)
+        assert specs, f"pack {pack} has no questions"  # the check examined some
+        for q, spec in specs.items():
+            asked = _asked(spec, recorded)
+            assert (q in recorded) == asked, (
+                f"pack question {q}: recorded {q in recorded}, asked {asked}"
+                " (silent !include miss?)"
             )
     adr = p / "docs/decisions/0001-logfire-sub-processor.md"
     if answers["audience"] == "client" and answers.get("observability") == "logfire":
@@ -790,6 +976,8 @@ def test_the_deps_workflow_opens_the_pr_before_it_touches_the_issue(dbt_proj):
     ):
         assert command in step["run"], command
     assert '[ -s "$RUNNER_TEMP/dbt-updates.md" ]' in step["run"]
+    # v0.3.1 release check: the log line names what the step did to the issue
+    assert 'echo "scaffold-dbt-deps: issue $outcome"' in step["run"]
 
 
 def test_the_deps_workflow_runs_without_a_uv_cache(dbt_proj):
@@ -902,8 +1090,9 @@ SANCTIONED = {
 }
 
 
-def test_a_dbt_render_has_no_python_leakage(dbt_proj):
-    texts = _texts(dbt_proj)
+@pytest.mark.parametrize("which", ["dbt_proj", "billed_proj"])
+def test_a_dbt_render_has_no_python_leakage(which, request):
+    texts = _texts(request.getfixturevalue(which))
     for rel, line in SANCTIONED.items():
         assert texts[rel].count(line) == 1, (
             rel

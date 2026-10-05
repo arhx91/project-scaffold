@@ -9,3 +9,10 @@ sql_formatter: {{ sql_formatter }}
 sql_formatter_version: "{{ sql_formatter_version }}"
 dbt_loom_version: "{{ dbt_loom_pin }}"
 base_branch: "{{ base_branch }}"
+# The billed tier (v0.4.0). dbt_warehouse.py reads these. Change them with scaffold.py update --answers.
+billed_tier: {{ (dbt_billed_tier | default(false)) | tojson }}
+ci_database: "{{ dbt_ci_database | default('') }}"
+prod_targets: {{ (dbt_prod_targets | default({})) | tojson }}
+bigquery_location: "{{ bigquery_location | default('') }}"
+bigquery_billing: "{{ bigquery_billing | default('on-demand') }}"
+maximum_bytes_billed: {{ bigquery_maximum_bytes_billed | default(0) }}

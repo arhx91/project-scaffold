@@ -1,6 +1,6 @@
 
 ## dbt
 - Lint runs sqlfmt or sqlfluff, the team's choice; `scripts/scaffold/dbt.yml` records which, and its exact version.
-- `unique` and `not_null` also pass on an empty table: pair them with a row-count-above-zero test (presence sibling) in the warehouse tier.
+- `unique` and `not_null` also pass on an empty table: {% if dbt_billed_tier | default(false) %}the billed tier's presence check fails an empty table, unless the model sets `meta: {scaffold_allow_empty: "<reason>"}`.{% else %}pair them with a check that the table is not empty.{% endif %}
 - Logic gets a dbt unit test: a model with a CASE, a window or a status derivation has one case per branch.
 - Guard tests live outside dbt's `test-paths`, so `dbt build` never runs them as data tests.

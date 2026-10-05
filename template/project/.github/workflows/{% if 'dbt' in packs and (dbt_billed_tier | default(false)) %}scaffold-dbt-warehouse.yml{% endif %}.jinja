@@ -1,0 +1,67 @@
+# Owned by project-scaffold (spec §4.2, v0.4.0). Builds the changed dbt models of a pull request in the warehouse,
+# in the pull request's own schemas, and drops those schemas when the pull request closes.
+# It needs the repository variable SCAFFOLD_WIF_PROVIDER and a CI identity that reads production and writes only
+# the pull request datasets (see the warehouse egress ADR in the decisions folder).
+name: scaffold-dbt-warehouse
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+permissions: {}
+concurrency:
+  group: {% raw %}scaffold-dbt-warehouse-${{ github.event.pull_request.number }}{% endraw %}
+  cancel-in-progress: true
+jobs:
+  build:
+    if: {% raw %}github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'{% endraw %}
+    runs-on: {{ runner_image }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write  # keyless login: a short-lived token for the warehouse, no stored key
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the base state parses the merge base with the base branch
+{%- if dbt_adapter == 'bigquery' %}
+      - uses: google-github-actions/auth@{{ google_auth_sha }}  # {{ google_auth_version }}
+        with:
+          workload_identity_provider: {% raw %}${{ vars.SCAFFOLD_WIF_PROVIDER }}{% endraw %}
+{%- endif %}
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+        with:
+          enable-cache: false  # a job that holds a warehouse token restores no cache (decision 0007)
+      - name: Build the changed models in the pull request's schemas
+        env:
+          SCAFFOLD_PR: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
+        run: make scaffold-dbt-warehouse
+  cleanup:
+    if: {% raw %}github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'{% endraw %}
+    runs-on: {{ runner_image }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write  # keyless login: drop the pull request datasets
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          persist-credentials: false
+{%- if dbt_adapter == 'bigquery' %}
+      - uses: google-github-actions/auth@{{ google_auth_sha }}  # {{ google_auth_version }}
+        with:
+          workload_identity_provider: {% raw %}${{ vars.SCAFFOLD_WIF_PROVIDER }}{% endraw %}
+{%- endif %}
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+        with:
+          enable-cache: false
+      - name: Drop the pull request's schemas
+        env:
+          SCAFFOLD_PR: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
+        run: make scaffold-dbt-cleanup
+  fork:
+    # GitHub gives a Dependabot pull request read-only permissions, so keyless login fails there too
+    if: {% raw %}github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]'{% endraw %}
+    runs-on: {{ runner_image }}
+    permissions: {}
+    steps:
+      - run: 'echo "scaffold-dbt-warehouse: skipped, because a pull request from a fork or from Dependabot gets no warehouse credentials"'

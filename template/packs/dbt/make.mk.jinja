@@ -18,3 +18,17 @@ scaffold-dbt-audit: ## package-lock.yml matches the declared packages
 	$(SCAFFOLD_DBT) audit
 scaffold-dbt-bouncer-baseline: ## Once, at adopt: write each project's .dbt-bouncer-baseline.json
 	$(SCAFFOLD_DBT) bouncer-baseline
+{%- if dbt_billed_tier | default(false) %}
+SCAFFOLD_TEST_TARGETS += scaffold-dbt-guard
+SCAFFOLD_DBT_WAREHOUSE := uv run{% if dbt_adapter == 'duckdb' %} --with duckdb{% endif %} --script scripts/scaffold/dbt_warehouse.py
+.PHONY: scaffold-dbt-guard scaffold-dbt-warehouse scaffold-dbt-cleanup scaffold-dbt-sweep
+scaffold-dbt-guard: ## the billed build writes only into the pull request's schemas (free: parse only)
+	@uv run --script scripts/scaffold/inputs.py dbt-projects{% for p in dbt_projects %} '{{ '' if p == '.' else p ~ '/' }}dbt_project.yml'{% endfor %}
+	$(SCAFFOLD_DBT_WAREHOUSE) guard
+scaffold-dbt-warehouse: ## build the changed models in the pull request's schemas (needs warehouse credentials and SCAFFOLD_PR)
+	$(SCAFFOLD_DBT_WAREHOUSE) build --pr "$$SCAFFOLD_PR"
+scaffold-dbt-cleanup: ## drop the pull request's schemas (needs SCAFFOLD_PR)
+	$(SCAFFOLD_DBT_WAREHOUSE) cleanup --pr "$$SCAFFOLD_PR"
+scaffold-dbt-sweep: ## drop the schemas of closed pull requests (needs SCAFFOLD_OPEN)
+	$(SCAFFOLD_DBT_WAREHOUSE) sweep --open "$$SCAFFOLD_OPEN"
+{%- endif %}

@@ -443,6 +443,17 @@ def test_test_runs_parse_before_bouncer(repo):
     assert tools[:2] == ["parse", "bouncer"]
 
 
+def test_test_prints_no_typecheck_line(repo, capsys):
+    """v0.3.1 release check: parse printed the typecheck label for every caller."""
+    project(repo, ".", "jaffle")
+    (repo / "dbt-bouncer.yml").write_text("manifest_checks: []\n")
+    (repo / ".dbt-bouncer-baseline.json").write_text('{"version": 1, "failures": []}')
+    gates(repo).test(repo, _cfg(gates(repo), ["."]), run=Fake())
+    lines = capsys.readouterr().out.splitlines()
+    assert "scaffold-dbt-test: .: dbt-bouncer passed" in lines
+    assert not [line for line in lines if line.startswith("scaffold-dbt-typecheck:")]
+
+
 def test_test_ratchet_names_the_bouncer_remedy(repo):
     """S28/S47: the ratchet on a project's bouncer baseline names the dbt pack's remedy, not the guard's."""
     project(repo, "projects/core", "core")

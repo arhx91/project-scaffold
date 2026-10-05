@@ -3,8 +3,10 @@ a two-project mesh, and a repo adopted with the dbt pack. Synthetic only. Not a 
 
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
+import yaml
 from helpers import DBT_ANSWERS
 from support import ENV, _adopt, sh
 
@@ -167,7 +169,12 @@ def mesh_pair(root: Path) -> None:
 
 
 def adopted_dbt_repo(
-    tmp_path: Path, *, packages: bool = False, mesh: bool = False, **answers
+    tmp_path: Path,
+    *,
+    packages: bool = False,
+    mesh: bool = False,
+    builder: Callable[..., object] = spike_project,
+    **answers,
 ) -> Path:
     """S42: the spike fixture (or the mesh pair) committed on main, adopted with the dbt pack, the adopt merged into
     main (so the ratchets compare against an adopted base), and a feature branch checked out."""
@@ -178,7 +185,7 @@ def adopted_dbt_repo(
         mesh_pair(fx)
         answers = {"dbt_projects": ["projects/core", "projects/mkt"], **answers}
     else:
-        spike_project(fx, packages=packages)
+        builder(fx, packages=packages)
     sh(["git", "init", "-q", "-b", "main"], fx)
     # N9 (T11 review M6): copier update reads this repo's objects; no background repack under it
     sh(["git", "config", "maintenance.auto", "false"], fx)
@@ -193,3 +200,86 @@ def adopted_dbt_repo(
     )  # the adopt branch merged (fast-forward)
     sh(["git", "switch", "-qc", "feature"], fx)
     return fx
+
+
+# Task 6: the billed tier on a DuckDB file warehouse (probes P1 to P5)
+WAREHOUSE_FILES = {
+    "dbt_project.yml": "name: shop\nprofile: shop\nversion: '1.0'\nmodels:\n  shop:\n"
+    "    +materialized: view\n",
+    "seeds/raw_orders.csv": "id,amount\n1,10\n2,20\n3,30\n",
+    "models/stg_orders.sql": "select id, amount from {{ ref('raw_orders') }}\n",
+    "models/fct_orders.sql": "{{ config(materialized='table') }}\n"
+    "select id, amount * 2 as amount2 from {{ ref('stg_orders') }}\n",
+    "models/orders_inc.sql": (
+        "{{ config(materialized='incremental', unique_key='id') }}\n"
+        "select id, amount from {{ ref('stg_orders') }}\n"
+        "{% if is_incremental() %}"
+        "where id > (select coalesce(max(id), 0) from {{ this }})"
+        "{% endif %}\n"
+    ),
+}
+
+
+def warehouse_project(
+    root: Path, path: str = ".", name: str = "shop", packages: bool = False
+) -> None:
+    """Probe P1 to P5 shape: a seed referenced with ref() (a source over a seed has no
+    DAG link), a view, a table and an incremental model. Synthetic data only."""
+    _write(root / path, WAREHOUSE_FILES)
+
+
+def billed_duckdb(tmp_path: Path) -> dict:
+    """The billed answers on DuckDB. The adapter and its version come from DBT_ANSWERS
+    (v1) or V2_OSS_ANSWERS (v2-oss), so they are not repeated here."""
+    return {
+        "dbt_adapter": "duckdb",
+        "dbt_billed_tier": True,
+        "dbt_ci_database": str(tmp_path / "wh.duckdb"),
+        "dbt_prod_targets": {".": {"database": "wh", "schema": "analytics"}},
+    }
+
+
+def dbt_cmd(engine: str) -> list[str]:
+    if engine == "v2-oss":
+        return ["uvx", "--python", "3.12", "--from", "dbt-oss==2.0.5", "dbt"]
+    return [
+        *("uvx", "--python", "3.12", "--from", "dbt-core==1.12.5"),
+        *("--with", "dbt-duckdb==1.11.0", "dbt"),
+    ]
+
+
+def build_production(fx: Path, tmp_path: Path, engine: str) -> None:
+    """Production as of the base branch: seed and build into schema analytics of
+    wh.duckdb."""
+    prof = tmp_path / "prod-profile"
+    prof.mkdir(exist_ok=True)
+    out = {
+        "type": "duckdb",
+        "path": str(tmp_path / "wh.duckdb"),
+        "schema": "analytics",
+        "threads": 1,
+    }
+    profiles = {"shop": {"target": "prod", "outputs": {"prod": out}}}
+    (prof / "profiles.yml").write_text(yaml.safe_dump(profiles))
+    sh(["git", "switch", "-q", "main"], fx)
+    for verb in ("seed", "build"):
+        sh([*dbt_cmd(engine), verb, "--profiles-dir", prof, "--target", "prod"], fx)
+    sh(["git", "switch", "-q", "feature"], fx)
+
+
+def relations(path: Path) -> dict[tuple[str, str], int]:
+    """(schema, table) -> row count, for every base table in the DuckDB file."""
+    import duckdb
+
+    con = duckdb.connect(str(path))
+    try:
+        tables = con.execute(
+            "select table_schema, table_name from information_schema.tables"
+            " where table_type = 'BASE TABLE'"
+        ).fetchall()
+        return {
+            (s, t): con.execute(f'select count(*) from "{s}"."{t}"').fetchone()[0]
+            for s, t in tables
+        }
+    finally:
+        con.close()

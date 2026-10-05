@@ -13,6 +13,7 @@ from copier._main import Worker
 from helpers import (
     ALLOWLIST,
     BASE_ANSWERS,
+    BILLED_ANSWERS,
     DBT_ANSWERS,
     PERSONAL_MARKERS,
     REPO,
@@ -37,6 +38,8 @@ PACK_FRAMEWORK: dict[str, set[str]] = {}
 for _pack_yml in PACKS_DIR.glob("*/pack.yml"):
     for _pat in yaml.safe_load(_pack_yml.read_text())["framework_owned"]:
         PACK_FRAMEWORK.setdefault(_pat, set()).add(_pack_yml.parent.name)
+# framework patterns that scaffold.py writes only for the billed tier of the dbt pack (v0.4.0)
+BILLED_FRAMEWORK = {"docs/decisions/*-scaffold-warehouse-egress.md"}
 
 
 def _skip_if_exists_union() -> set[str]:
@@ -188,10 +191,12 @@ def test_replay_guard_expression(dst, real):
 
 
 @pytest.mark.parametrize(
-    "answers", [{}, {"audience": "client", "agent_layer": False}, DBT_ANSWERS]
+    "answers",
+    [{}, {"audience": "client", "agent_layer": False}, DBT_ANSWERS, BILLED_ANSWERS],
 )
 def test_about_names_every_path_class(tmp_path, answers):
     """v0.1.4 drift item: docs/scaffold/about.md lists every class path that applies to the render."""
+    assert BILLED_FRAMEWORK <= set(ownership()["framework"])  # the carve-out is real
     p = render(tmp_path / "p", sync=True, **answers)
     about = (p / "docs/scaffold/about.md").read_text()
     files = rendered_files(p)
@@ -205,6 +210,10 @@ def test_about_names_every_path_class(tmp_path, answers):
             ):  # never rendered: the pack's own files with the pack, the core's always
                 owners = PACK_FRAMEWORK.get(pat)
                 applies = bool(owners & set(full["packs"])) if owners else True
+                if pat in BILLED_FRAMEWORK:
+                    applies = bool(full.get("dbt_billed_tier"))
+                    # absence sibling: the record is named only with the billed tier
+                    assert (f"`{pat}`" in about) == applies, (cls, pat)
             elif (
                 cls == "local"
             ):  # never rendered: the plugin writes it only with the agent layer
@@ -831,6 +840,7 @@ def test_the_decision_records_are_framework_inside_the_seed_folder():
         "docs/decisions/0002-adopt-project-scaffold.md",
         "docs/decisions/0003-scaffold-migration-record.md",
         "docs/decisions/0005-scaffold-add-pack-dbt.md",  # v0.3.0 Task 10
+        "docs/decisions/0009-scaffold-warehouse-egress.md",  # v0.4.0, the billed tier
     ):
         assert [k for k, s in classes.items() if s.match_file(rel)] == [
             "seed",
