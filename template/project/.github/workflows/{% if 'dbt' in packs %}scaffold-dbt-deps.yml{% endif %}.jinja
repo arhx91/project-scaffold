@@ -61,9 +61,17 @@ jobs:
           number="$(gh issue list --state open --search "in:title $TITLE" --json number,title \
             --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
           if [ -s "$RUNNER_TEMP/dbt-updates.md" ]; then
-            if [ -n "$number" ]; then gh issue edit "$number" --body-file "$RUNNER_TEMP/dbt-updates.md"
-            else gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/dbt-updates.md"; fi
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body-file "$RUNNER_TEMP/dbt-updates.md"
+              outcome="refreshed #$number"
+            else
+              gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/dbt-updates.md"
+              outcome="created"
+            fi
           elif [ -n "$number" ]; then
             gh issue close "$number" --comment "Every dbt package is on its latest release within packages.yml."
+            outcome="closed #$number"
+          else
+            outcome="nothing to report"
           fi
-          echo "scaffold-dbt-deps: issue ${number:-none} checked"
+          echo "scaffold-dbt-deps: issue $outcome"

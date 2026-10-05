@@ -4,7 +4,7 @@ The dbt pack adds four free gates to an existing dbt repository: lint, typecheck
 
 ## What the pack checks
 
-Free means no warehouse, no credentials, no platform account and no cost. It does not mean offline. The first run needs network for the tool installs and for `dbt deps`.
+Free means no warehouse, no credentials, no platform account and no cost. It does not mean offline. The first run needs network for the tool installs and for `dbt deps`. The free gates still need no warehouse. The pack also has a billed tier. It is new in v0.4.0, and it is optional. See [The billed tier](#the-billed-tier).
 
 The pack uses these tools:
 
@@ -112,7 +112,7 @@ A `-- noqa: enable=...` line needs no reason.
 | Question | What it decides |
 |---|---|
 | `dbt_projects` | The dbt project folders, relative to the repository root. `.` is the root. |
-| `orchestration` | Who runs the dbt jobs. This release has one choice: `self-hosted`. |
+| `orchestration` | Who runs the dbt jobs. This release has one choice: `self-hosted`. dbt platform jobs ship in v0.4.1. |
 | `engine` | `v1` (dbt-core with an adapter package) or `v2-oss` (dbt-oss). v2-oss has no postgres or fabric adapter, and it cannot resolve the cross-project refs of a Mesh project. |
 | `dbt_adapter` | bigquery, snowflake, databricks, postgres, fabric or duckdb. |
 | `dbt_version` | The exact dbt version: 1.x on v1, 2.x on v2-oss. |
@@ -120,6 +120,8 @@ A `-- noqa: enable=...` line needs no reason.
 | `dbt_bouncer_version` | The exact dbt-bouncer version. It must be 4.0.0 or later. |
 | `sql_formatter` | `sqlfmt` or `sqlfluff`. |
 | `sql_formatter_version` | The exact version of that formatter. |
+
+The billed tier adds six questions. See [The answers of the billed tier](#the-answers-of-the-billed-tier).
 
 ## Adopt with the dbt pack
 
@@ -188,6 +190,7 @@ The adoption record, or the add-pack record, names the dbt setup:
 - the dbt projects, the engine and the adapter
 - each tool version with its source, for example `team uv.lock`, `scaffold pin` or `answer`
 - the number of baselined failures in each bouncer baseline
+- with the billed tier, one line such as `Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)`, and one open decision: whether `scaffold-dbt-warehouse` becomes a required status check
 
 The source `answer` means that the value came from you, not from a detected source.
 
@@ -202,6 +205,118 @@ The workflow needs two repository settings: "Allow GitHub Actions to create and 
 
 In CI, `scaffold-ci.yml` caches each project's `dbt_packages/`. The cache key holds the dbt version and a hash of `package-lock.yml`, `packages.yml` and `dependencies.yml`.
 
+## The billed tier
+
+The billed tier is optional, and it is off by default. When you turn it on, each pull request builds its changed models in BigQuery, in the pull request's own schemas. BigQuery bills these builds to your CI project. In this release, the billed tier supports BigQuery only. DuckDB serves the scaffold's own tests. The decisions behind the billed tier are in [decision 0008](../decisions/0008-v0.4.0-billed-tier.md).
+
+The billed tier adds these parts:
+
+- The workflow `.github/workflows/scaffold-dbt-warehouse.yml`. It builds each pull request. When the pull request closes, it drops the pull request's schemas.
+- The workflow `.github/workflows/scaffold-dbt-sweep.yml`. Each night, it drops the schemas of closed pull requests.
+- The free gate `scaffold-dbt-guard`. It is part of `make scaffold-ci`.
+- The script `scripts/scaffold/dbt_warehouse.py`, and three rules in the constitution.
+- The warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`.
+
+### The pull request's schemas
+
+The CI schema of a project is `<production schema>_pr_<number>`, in the CI database (`dbt_ci_database`). For example, the production schema `analytics` and pull request 7 give `analytics_pr_7`. Under dbt's default `generate_schema_name`, a custom schema `finance` becomes `analytics_pr_7_finance`. Each schema that is `analytics_pr_7` or starts with `analytics_pr_7_` belongs to pull request 7. The schema `analytics_pr_70` belongs to pull request 70. Cleanup and the sweep match the names exactly, so they never drop the schemas of another pull request.
+
+### What the billed tier proves
+
+The build runs these steps for each dbt project, in the order of each `dependencies.yml`:
+
+1. The cost limit. On on-demand billing, the CI profile must set `maximum_bytes_billed`. Without it, the project fails before any dbt command.
+2. The production state. The build checks out the merge base with the base branch in a git worktree. It parses each project there against the production target. No artifact storage is necessary.
+3. The selection. `dbt ls --select state:modified+` selects the changed nodes and their children. A project that does not exist on the base branch selects every node.
+4. The relation guard. Each selected relation must land in the pull request's schemas.
+5. The production check. Each parent outside the selection must exist in production. A missing parent fails with `production relation <name> does not exist: deploy the base branch first (the build defers to production)`.
+6. The clone, on engine v1 only. `dbt clone` copies the selected incremental models that production already has.
+7. The build. `dbt build --select state:modified+ --defer --favor-state` builds and tests the selection. A project that is new on the branch builds every node without `--defer`.
+8. The presence check. Each table, incremental model, snapshot and seed in the selection must have rows. On BigQuery, the check reads the row count from the table metadata, so it runs no query.
+
+- Proves: each changed model and each model downstream of it builds against the production state. Its dbt tests pass. Each relation lands only in the pull request's schemas, and a built table is not empty.
+- Does not prove: the run time or the cost of the production run at full data volume. It also does not prove the result on another adapter, or the models that the change does not select. A pull request that changes only a test, and no model, counts as nothing modified, so the changed test does not run in the warehouse.
+
+A pull request that changes no model passes. The build then prints `scaffold-dbt-build: <project>: nothing modified`, and it sends no query. A failed step in the build of one project stops that project, and the other projects still build. Some failures come before the projects, and they stop the whole run. These are the parse of the production state, the mesh refusal and the connection to the warehouse.
+
+### The answers of the billed tier
+
+| Question | What it decides |
+|---|---|
+| `dbt_billed_tier` | `true` turns the billed tier on. The default is `false`. |
+| `dbt_ci_database` | The GCP project that holds the pull request datasets. |
+| `dbt_prod_targets` | The production database and schema of each dbt project, as `{project: {database: ..., schema: ...}}`. The build defers to them. |
+| `bigquery_location` | The location of the production datasets, for example `EU` or `us-east1`. The pull request datasets use it too. |
+| `bigquery_billing` | `on-demand` or `editions`. On on-demand, the CI profile caps the bytes of each query. On editions, your reservation caps the cost, and the cost rule is enforced by review. |
+| `bigquery_maximum_bytes_billed` | On on-demand only: the most bytes that one CI query can bill. The default is 10 GB. A larger query fails. |
+
+Here is a file with the six answers, for one dbt project at the repository root:
+
+```json
+{
+  "dbt_billed_tier": true,
+  "dbt_ci_database": "acme-ci",
+  "dbt_prod_targets": {".": {"database": "acme-prod", "schema": "analytics"}},
+  "bigquery_location": "EU",
+  "bigquery_billing": "on-demand",
+  "bigquery_maximum_bytes_billed": 10000000000
+}
+```
+
+### The CI identity
+
+The workflow logs in to Google Cloud without a stored key. GitHub gives the job a short-lived token, and Google's workload identity federation exchanges it for access to BigQuery. The scaffold cannot grant or check these rights from the repository. Your team grants them in Google Cloud. These steps follow the README of `google-github-actions/auth`. This project has not tested them yet. The release check of v0.4.0 tests them (decision 0008-5).
+
+1. Create a separate GCP project for CI. This is recommended, because the CI cost and the pull request datasets then stay apart from production. Put its name in `dbt_ci_database`. The nightly sweep of a repository works on the whole CI project. So give each repository its own CI project, or its own production schema names.
+2. Create a workload identity pool and a provider for GitHub Actions. Map the GitHub claim `repository` to the attribute `attribute.repository`.
+3. Give the provider an attribute condition that admits only your repository, for example `assertion.repository == '<owner>/<repo>'`. Without this condition, any GitHub repository can use the pool.
+4. Grant the role BigQuery User on the CI project to the `principalSet` of your repository in that pool.
+5. Grant the role BigQuery Data Viewer on each production dataset to the same `principalSet`.
+6. Set the repository variable `SCAFFOLD_WIF_PROVIDER` to the full name of the provider. The form is `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+
+The identity reads production and writes only the pull request datasets. The warehouse egress record names the CI identity: the `principalSet` of the pool and the variable `SCAFFOLD_WIF_PROVIDER`. It also names the two grants: BigQuery User on the CI project and BigQuery Data Viewer on each production dataset. The team checks the grants against this record.
+
+A pull request from a fork or from Dependabot gets no warehouse credentials. For such a pull request, the workflow skips the build and prints `scaffold-dbt-warehouse: skipped, because a pull request from a fork or from Dependabot gets no warehouse credentials`. The free gates in `scaffold-ci.yml` still run.
+
+### Targets of the billed tier
+
+| Target | What it does |
+|---|---|
+| `scaffold-dbt-guard` | Free. Checks that each selected relation lands in the pull request's schemas. It needs no credentials. |
+| `scaffold-dbt-warehouse` | Billed. Builds the changed models in the pull request's schemas. It needs warehouse credentials and `SCAFFOLD_PR`. |
+| `scaffold-dbt-cleanup` | Drops the pull request's schemas. It needs `SCAFFOLD_PR`. |
+| `scaffold-dbt-sweep` | Drops the schemas of closed pull requests. It needs `SCAFFOLD_OPEN`, the open pull request numbers. |
+
+`make scaffold-dbt-guard` is a free gate, and `make scaffold-ci` runs it. It parses the base branch and the change, and it runs `dbt ls` with the CI target. It never connects to the warehouse. It uses the pull request number 0, because only the shape of the schema names matters. A relation outside the pull request's schemas fails with `<project>: <type> <node> writes to <database>.<schema>, outside the pull request's schemas`. The guard also fails on on-demand billing without a cost limit. Without a change to a model, it prints `nothing modified` and passes.
+
+`make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request. To run it on your own machine, log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project.
+
+### Cleanup and the sweep
+
+When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave datasets, and the nightly sweep drops them. The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete.
+
+### Turn the billed tier on
+
+At adopt, `/scaffold:adopt` asks once whether to turn the billed tier on, and then asks the six answers. Add-pack takes the same answers. In a repository that already has the dbt pack, `/scaffold:update-project` turns it on. The script is `scaffold.py update --dest . --answers <file>`, without `--add-pack`. These are the steps:
+
+1. Write the six answers to a JSON file outside the repository.
+2. Run `scaffold.py update --dest . --answers <file> --dry-run`.
+3. Read the plan. It lists the two new workflows, `scripts/scaffold/dbt_warehouse.py` and the egress record. It can also list an `edit` line for the pre-commit `exclude`.
+4. Run the same command without `--dry-run`.
+5. Review the branch, and commit it.
+6. Grant the CI identity its rights.
+7. Set the repository variable `SCAFFOLD_WIF_PROVIDER`.
+
+The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the files of the billed tier: the two workflows, `scripts/scaffold/dbt_warehouse.py` and the new targets in `scaffold.mk`. Then the script writes the warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`, with the status "proposed". The run does not repeat the one-time steps of the pack: no rebaseline, no seed files, no bouncer baselines and no add-pack record. It refreshes the pre-commit `exclude` as add-pack does. The checks and the rollback are those of add-pack. Exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record was not written. It prints no list of steps left, and the message names how to leave the branch. A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the six answers of the billed tier, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
+
+The egress record names the CI identity and its two grants. It also names the pull request datasets, the cost limit and the data paths for the team to check. It also names the open decision: whether `scaffold-dbt-warehouse` becomes a required status check. One example of such a data path: a warehouse error message in the workflow log can show rows.
+
+The billed tier adds three rules to the constitution:
+
+- The billed build writes only into the pull request's own schemas. `make scaffold-dbt-guard` enforces it.
+- Every billed CI run has a cost limit. On on-demand billing, `make scaffold-dbt-guard` enforces it. On editions, review enforces it.
+- A built table is never empty unless it declares why. `make scaffold-dbt-warehouse` enforces it.
+
 ## FAQ
 
 ### Why does lint run sqlfmt in one repository and sqlfluff in another?
@@ -214,7 +329,7 @@ The gate uses the team's pin so that the checks and the team's own runs agree. C
 
 ### Why does the first run need network?
 
-`uvx` downloads each pinned tool on its first use. If declared packages are not installed, `dbt parse` refuses to run. `dbt deps` contacts `hub.getdbt.com`, also with a lock. Later runs use the uv cache and `dbt_packages/`. A project without packages runs offline after the tools are cached. If `dbt deps` fails, the gate says so: `dbt deps failed (exit <code>); the first run needs network (hub.getdbt.com)`.
+`uvx` downloads each pinned tool on its first use. If declared packages are not installed, `dbt parse` refuses to run. `dbt deps` contacts `hub.getdbt.com`, also with a lock. Later runs use the uv cache and `dbt_packages/`. The billed tier's guard and build parse the base branch in a git worktree. When the package files there are the same as in your branch, they reuse your `dbt_packages/` and run no `dbt deps`. A project without packages runs offline after the tools are cached. If `dbt deps` fails, the gate says so: `dbt deps failed (exit <code>); the first run needs network (hub.getdbt.com)`.
 
 ### Why are package macros not linted under sqlfluff?
 
@@ -226,11 +341,11 @@ Not yet. `scaffold.py new` with the dbt pack exits with `new dbt projects: not y
 
 ### Does it work with Bitbucket Pipelines?
 
-`make scaffold-ci` runs in any CI system that has `uv`, `git` and `make`. The scaffold renders GitHub Actions workflows only: `scaffold-ci.yml` and `scaffold-dbt-deps.yml`. For another CI system, call `make scaffold-ci` from your own pipeline. The weekly package upgrade and the `dbt_packages/` cache are then yours to set up.
+`make scaffold-ci` runs in any CI system that has `uv`, `git` and `make`. The scaffold renders GitHub Actions workflows only: `scaffold-ci.yml` and `scaffold-dbt-deps.yml`. With the billed tier, it renders four workflows: `scaffold-ci.yml`, `scaffold-dbt-deps.yml`, `scaffold-dbt-warehouse.yml` and `scaffold-dbt-sweep.yml`. For another CI system, call `make scaffold-ci` from your own pipeline. The weekly package upgrade and the `dbt_packages/` cache are then yours to set up. The billed build, the cleanup and the sweep are also yours to set up.
 
 ### What do the free gates not prove?
 
-They do not prove that the data is correct. No free gate runs a model or reads a row. A dbt test, a column type and an empty table all need the warehouse. The billed tier, planned for v0.4.0, will build the changed models in the warehouse for each pull request.
+They do not prove that the data is correct. No free gate runs a model or reads a row. A dbt test, a column type and an empty table all need the warehouse. The free gates still need no warehouse. The billed tier is new in v0.4.0, and it is optional. It builds the changed models in the warehouse for each pull request. See [The billed tier](#the-billed-tier).
 
 ### A dbt-core upgrade fails to resolve. Why?
 
@@ -239,3 +354,36 @@ Some adapters accept only a narrow range of dbt-core versions. For example, dbt-
 ### I edited an answer in `.copier-answers.scaffold.yml` by hand, and the update fails. Why?
 
 Copier checks the recorded dbt answers with its validators, which apply the answer rules of adopt. An answer that breaks a rule stops the update with `Validation error for question '<name>'`. Copier does not replace the answer with its default. Correct the value in the answers file, commit it, and run the update again.
+
+### Why does the guard fail on my snapshot?
+
+A legacy snapshot sets `target_schema`. dbt then writes the snapshot to that fixed schema, outside the pull request's schemas. The guard fails and names the node and its schema. Set `schema` on the snapshot instead. Then dbt's `generate_schema_name` puts it below the CI schema. The same rule applies to a model with a fixed schema. A snapshot outside the selection does not fail the guard.
+
+### Why is my view not counted?
+
+The presence check counts only tables, incremental models, snapshots and seeds. A view or an ephemeral model has no stored row count. A count query on a BigQuery view scans the view, and BigQuery bills that scan. So presence skips views and ephemeral models, and it prints how many it skipped. An empty view passes. A table that is empty on purpose sets `meta: {scaffold_allow_empty: "<reason>"}`.
+
+### Why does v2-oss rebuild my incremental models?
+
+In a probe on DuckDB, `dbt clone` failed on engine v2-oss. On BigQuery, this is not tested yet. So on v2-oss, the build skips the clone step, and a changed incremental model builds in full in the pull request's schemas. The build says so: `engine v2-oss has no dbt clone: incremental models build in full`. That build scans the full model, and on on-demand billing the byte cap applies to it. On engine v1, the build clones the production table first. On BigQuery, a real table clone is expected, and the release check of v0.4.0 checks it (decision 0008, A33).
+
+### What if adopt with v2-oss fails on a lock that dbt-core wrote?
+
+dbt-oss rewrites a `package-lock.yml` that dbt-core wrote. Adopt then stops at the bouncer baseline with exit code 3. Do these steps on the adopt branch:
+
+1. Run `dbt deps` with dbt-oss, at the version in `scripts/scaffold/dbt.yml`.
+2. Commit `package-lock.yml`.
+3. Run `make scaffold-dbt-bouncer-baseline`.
+4. Commit each `.dbt-bouncer-baseline.json`.
+
+### Can I use Databricks, Snowflake or Fabric?
+
+Not yet for the billed tier. The free gates work on these adapters. The billed tier refuses them with `the billed tier supports bigquery in this release (duckdb for tests), not <adapter>`. A later release adds one adapter at a time, after a test account exists for it (decision 0008-4).
+
+### Can I use the billed tier with dbt Mesh?
+
+Not in v0.4.0. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run. If a project gets cross-project refs after the billed tier is on, the guard skips with the note `scaffold-dbt-guard: <project>: skipped: the billed tier does not support dbt mesh (cross-project refs) in this release`. So `make scaffold-ci` still passes. The build refuses with `<project>: the billed tier does not support dbt mesh (cross-project refs) in this release: the free gates still run`.
+
+### `uvx` fails to install dbt on my machine. Why?
+
+`uvx` takes the first Python that it finds. On some machines that is a very new Python, for example 3.14. Some dependencies of dbt have no wheels for it yet, so the install fails to resolve. Set `UV_PYTHON=3.12` in your shell, and run the command again. A later release pins the Python in the tools.

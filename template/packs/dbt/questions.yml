@@ -11,7 +11,7 @@ orchestration:
   type: str
   choices: [self-hosted]
   default: self-hosted
-  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler (dbt platform jobs ship in v0.4.0)"
+  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler (dbt platform jobs ship in v0.4.1)"
   when: "{{ 'dbt' in packs }}"
 engine:
   type: str
@@ -63,3 +63,47 @@ sql_formatter_version:
   when: "{{ 'dbt' in packs }}"
   validator: >-
     {% if not (sql_formatter_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) %}sql_formatter_version must be an exact version X.Y.Z{% endif %}
+# The billed tier (v0.4.0, spec §4). The validators mirror scripts/scaffold.py billed_errors (parity tests).
+# Each validator repeats its question's `when` condition: copier still validates a hidden question whose
+# key is in --data, and billed_errors skips that answer.
+dbt_billed_tier:
+  type: bool
+  default: false
+  help: "The billed tier: each pull request builds its changed models in the warehouse, in its own schemas (BigQuery, with a CI identity)"
+  when: "{{ 'dbt' in packs }}"
+  validator: >-
+    {% if dbt_billed_tier and dbt_adapter not in ['bigquery', 'duckdb'] %}the billed tier supports bigquery in this release (duckdb for tests), not {{ dbt_adapter }}{% endif %}
+dbt_ci_database:
+  type: str
+  default: ""
+  help: "BigQuery: the GCP project that holds the pull request datasets. DuckDB (tests only): the database file"
+  when: "{{ 'dbt' in packs and dbt_billed_tier }}"
+  validator: >-
+    {% if dbt_billed_tier and not dbt_ci_database %}dbt_ci_database is needed for the billed tier{% endif %}
+dbt_prod_targets:
+  type: yaml
+  default: {}
+  help: "Each dbt project's production database and schema, as {project: {database: ..., schema: ...}}. The build defers to them"
+  when: "{{ 'dbt' in packs and dbt_billed_tier }}"
+  validator: >-
+    {% set ns = namespace(err='') %}{% if not dbt_billed_tier %}{% elif dbt_prod_targets is not mapping %}{% set ns.err = 'dbt_prod_targets must map each dbt project to its database and schema' %}{% else %}{% for p in dbt_projects %}{% if not ns.err and p not in dbt_prod_targets %}{% set ns.err = 'dbt_prod_targets has no entry for ' ~ p %}{% endif %}{% endfor %}{% for p, t in dbt_prod_targets.items() %}{% if not ns.err %}{% if p not in dbt_projects %}{% set ns.err = 'dbt_prod_targets names ' ~ p ~ ', which is not in dbt_projects' %}{% elif t is not mapping or not ((t.database | default('', true) ~ '') | regex_search('^[A-Za-z0-9_.-]+\\Z')) or not ((t.schema | default('', true) ~ '') | regex_search('^[A-Za-z0-9_]+\\Z')) %}{% set ns.err = 'dbt_prod_targets.' ~ p ~ ' needs a database (letters, digits, _ . -) and a schema (letters, digits, _)' %}{% endif %}{% endif %}{% endfor %}{% endif %}{{ ns.err }}
+bigquery_location:
+  type: str
+  default: ""
+  help: "The location of the production datasets, for example EU or us-east1. The pull request datasets use it too"
+  when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'bigquery' }}"
+  validator: >-
+    {% if dbt_billed_tier and dbt_adapter == 'bigquery' and not (bigquery_location | regex_search('^[A-Za-z0-9-]+\\Z')) %}bigquery_location must name the location of the production datasets, for example EU or us-east1{% endif %}
+bigquery_billing:
+  type: str
+  choices: [on-demand, editions]
+  default: on-demand
+  help: "on-demand: the CI profile caps the bytes of each query. editions: capacity caps cost, and the cost rule is reviewed"
+  when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'bigquery' }}"
+bigquery_maximum_bytes_billed:
+  type: int
+  default: 10000000000
+  help: "The most bytes one CI query can bill (default 10 GB). A larger query fails"
+  when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' }}"
+  validator: >-
+    {% if dbt_billed_tier and dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' and bigquery_maximum_bytes_billed <= 0 %}bigquery_maximum_bytes_billed must be a positive number of bytes{% endif %}

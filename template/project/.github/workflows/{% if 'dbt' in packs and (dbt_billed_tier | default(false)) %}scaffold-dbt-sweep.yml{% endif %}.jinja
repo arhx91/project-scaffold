@@ -1,0 +1,44 @@
+# Owned by project-scaffold (spec §4.2 step 7, v0.4.0). Drops the schemas of closed pull requests that the
+# warehouse workflow left, for example after a cancelled run. It uses the same CI identity as that workflow.
+name: scaffold-dbt-sweep
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: {% raw %}${{ github.workflow }}{% endraw %}
+  cancel-in-progress: false
+jobs:
+  sweep:
+    runs-on: {{ runner_image }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write  # keyless login: drop the datasets of closed pull requests
+      pull-requests: read  # list the open pull requests, whose datasets stay
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          persist-credentials: false
+{%- if dbt_adapter == 'bigquery' %}
+      - uses: google-github-actions/auth@{{ google_auth_sha }}  # {{ google_auth_version }}
+        with:
+          workload_identity_provider: {% raw %}${{ vars.SCAFFOLD_WIF_PROVIDER }}{% endraw %}
+{%- endif %}
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+        with:
+          enable-cache: false
+      - name: Drop the schemas of closed pull requests
+        env:
+          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+        run: |
+          set -eu
+          SCAFFOLD_OPEN="$(gh pr list --state open --limit 1000 --json number --jq 'map(.number | tostring) | join(",")')"
+          count="$(printf '%s' "$SCAFFOLD_OPEN" | tr ',' '\n' | grep -c . || true)"
+          if [ "$count" -ge 1000 ]; then
+            echo "scaffold-dbt-sweep: 1000 or more open pull requests: the list may be cut, so nothing is dropped"
+            exit 1
+          fi
+          export SCAFFOLD_OPEN
+          make scaffold-dbt-sweep

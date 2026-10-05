@@ -338,7 +338,6 @@ def parse(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> li
     r = run([*dbt_argv(cfg, bool(upstream)), "parse", "--profiles-dir", str(profiles)], d, env)
     if r.returncode:
         return [f"{proj}: dbt parse failed: {_tail(r, PARSE_TAIL)}"]
-    print(f"scaffold-dbt-typecheck: {proj}: dbt parse passed ({_tools(cfg, bool(upstream))})")
     return []
 
 
@@ -350,9 +349,20 @@ def _tools(cfg: Config, mesh: bool) -> str:
     return f"dbt-core {cfg.dbt_version}, dbt-{cfg.adapter} {cfg.adapter_version}{loom}"
 
 
+def _mesh(root: Path, proj: str) -> bool:
+    return bool(_upstream(root / proj))
+
+
 def typecheck(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
+    """Only this gate prints the parse line: the test and bouncer-baseline gates parse too (v0.3.1 release check)."""
     profiles = write_profiles(root, cfg)
-    return [e for proj in project_order(root, cfg.projects) for e in parse(root, cfg, proj, profiles, run)]
+    errors: list[str] = []
+    for proj in project_order(root, cfg.projects):
+        if found := parse(root, cfg, proj, profiles, run):
+            errors += found
+        else:
+            print(f"scaffold-dbt-typecheck: {proj}: dbt parse passed ({_tools(cfg, _mesh(root, proj))})")
+    return errors
 
 
 def audit(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:

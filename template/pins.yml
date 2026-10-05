@@ -23,3 +23,5 @@ sqlfmt_pin: {type: str, default: "0.28.2", when: false}
 dbt_loom_pin: {type: str, default: "0.9.6", when: false}
 cache_version: {type: str, default: "v6.1.0", when: false}
 cache_sha: {type: str, default: "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", when: false}
+google_auth_version: {type: str, default: "v3.0.0", when: false}
+google_auth_sha: {type: str, default: "7c6bc770dae815cd3e89ee6cdf493a5fab2cc093", when: false}

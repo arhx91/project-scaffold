@@ -46,6 +46,18 @@ DBT_ANSWERS: dict = {
     "sql_formatter": "sqlfluff",
     "sql_formatter_version": "4.3.0",
 }
+# the billed tier (v0.4.0): a valid set of answers on bigquery, for one dbt project at the root
+BILLED_ANSWERS: dict = {
+    **DBT_ANSWERS,
+    "dbt_adapter": "bigquery",
+    "dbt_adapter_version": "1.12.1",
+    "dbt_billed_tier": True,
+    "dbt_ci_database": "acme-ci",
+    "dbt_prod_targets": {".": {"database": "acme-prod", "schema": "analytics"}},
+    "bigquery_location": "EU",
+    "bigquery_billing": "on-demand",
+    "bigquery_maximum_bytes_billed": 10_000_000_000,
+}
 DBT_TOKENS = [
     r"dbt_gates",
     r"dbt-bouncer",
@@ -231,3 +243,9 @@ def pack_questions(pack: str) -> list[str]:
     """The questions a pack adds: the keys of its questions.yml, without copier's `_` settings."""
     docs = load_yaml_docs(REPO / "template/packs" / pack / "questions.yml")
     return [k for d in docs for k in d if not k.startswith("_")]
+
+
+def pack_question_specs(pack: str) -> dict[str, dict]:
+    """The questions a pack adds, with their specs (`when`, `default`, ...), keyed by name."""
+    docs = load_yaml_docs(REPO / "template/packs" / pack / "questions.yml")
+    return {k: v for d in docs for k, v in d.items() if not k.startswith("_")}

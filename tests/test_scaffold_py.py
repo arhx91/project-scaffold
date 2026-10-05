@@ -10,6 +10,7 @@ import yaml
 from copier import run_copy
 from helpers import (
     BASE_ANSWERS,
+    BILLED_ANSWERS,
     DBT_ANSWERS,
     PRETTIER,
     REPO,
@@ -708,7 +709,7 @@ def test_base_branch_validation_matches_copier(tmp_path, value):
             {"engine": "v2-oss", "dbt_adapter": "fabric", "dbt_version": "2.0.5"},
             "engine v2-oss has no fabric adapter",
         ),
-        ({"orchestration": "platform"}, "orchestration platform ships in v0.4.0"),
+        ({"orchestration": "platform"}, "orchestration platform ships in v0.4.1"),
         (
             {"dbt_projects": ["../x"]},
             "dbt_projects entries are relative folders inside the repo",
@@ -763,6 +764,114 @@ def test_validate_refuses_bad_dbt_answers(change, error):
 )
 def test_validate_accepts_the_dbt_answers(change):  # presence sibling
     assert sc.validate({**BASE_ANSWERS, **DBT_ANSWERS, **change}) == []
+
+
+BILLED = {k: v for k, v in BILLED_ANSWERS.items()}
+PROD_TARGET_ROOT = (
+    "dbt_prod_targets.. needs a database (letters, digits, _ . -)"
+    " and a schema (letters, digits, _)"
+)
+# (question, change, message): validate() and copier's validator of the question refuse each with the message
+BILLED_CASES = [
+    (
+        "dbt_billed_tier",
+        {"dbt_adapter": "snowflake", "dbt_adapter_version": "1.12.0"},
+        "the billed tier supports bigquery in this release (duckdb for tests), not snowflake",
+    ),
+    (
+        "dbt_ci_database",
+        {"dbt_ci_database": ""},
+        "dbt_ci_database is needed for the billed tier",
+    ),
+    (
+        "dbt_prod_targets",
+        {"dbt_prod_targets": {}},
+        "dbt_prod_targets has no entry for .",
+    ),
+    (
+        "dbt_prod_targets",
+        {"dbt_prod_targets": {".": {"database": "acme-prod"}}},
+        PROD_TARGET_ROOT,
+    ),
+    (
+        "dbt_prod_targets",  # a YAML `database:` with no value is None, not "None"
+        {"dbt_prod_targets": {".": {"database": None, "schema": "analytics"}}},
+        PROD_TARGET_ROOT,
+    ),
+    (
+        "dbt_prod_targets",
+        {
+            "dbt_prod_targets": {
+                ".": {"database": "p", "schema": "s"},
+                "x": {"database": "p", "schema": "s"},
+            }
+        },
+        "dbt_prod_targets names x, which is not in dbt_projects",
+    ),
+    (
+        "bigquery_location",
+        {"bigquery_location": "eu west"},
+        (
+            "bigquery_location must name the location of the production datasets,"
+            " for example EU or us-east1"
+        ),
+    ),
+    (
+        "bigquery_maximum_bytes_billed",
+        {"bigquery_maximum_bytes_billed": 0},
+        "bigquery_maximum_bytes_billed must be a positive number of bytes",
+    ),
+]
+
+
+CAP_ERROR = "bigquery_maximum_bytes_billed must be a positive number of bytes"
+# (question, change, message): copier refuses each answer by its type before any validator runs (R13), so its
+# error is a type error, not a validator message. A hidden question's answer in --data is typed too.
+BILLED_TYPE_CASES = [
+    (
+        "dbt_billed_tier",
+        {"dbt_billed_tier": None},
+        "dbt_billed_tier must be true or false",
+    ),
+    (
+        "bigquery_maximum_bytes_billed",
+        {"bigquery_maximum_bytes_billed": None},
+        CAP_ERROR,
+    ),
+    (
+        "bigquery_maximum_bytes_billed",
+        {"bigquery_billing": "editions", "bigquery_maximum_bytes_billed": None},
+        CAP_ERROR,
+    ),
+    (
+        "bigquery_maximum_bytes_billed",
+        {"bigquery_billing": "editions", "bigquery_maximum_bytes_billed": "ten"},
+        CAP_ERROR,
+    ),
+    (
+        "bigquery_maximum_bytes_billed",
+        {"dbt_billed_tier": False, "bigquery_maximum_bytes_billed": None},
+        CAP_ERROR,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"), [c[1:] for c in BILLED_CASES + BILLED_TYPE_CASES]
+)
+def test_billed_errors_name_each_bad_answer(change, message):
+    assert message in sc.validate({**BASE_ANSWERS, **BILLED, **change})
+
+
+def test_billed_errors_pass_valid_answers_and_an_off_tier():
+    assert sc.billed_errors(BILLED) == []
+    off = {**BILLED, "dbt_billed_tier": False, "dbt_adapter": "snowflake"}
+    assert sc.billed_errors(off) == []  # presence sibling
+
+
+def test_orchestration_message_names_v0_4_1():
+    answers = {**BASE_ANSWERS, **DBT_ANSWERS, "orchestration": "dbt-platform"}
+    assert "orchestration dbt-platform ships in v0.4.1" in sc.validate(answers)
 
 
 def test_v2_oss_adapters_are_dbt_adapters():
@@ -916,6 +1025,46 @@ def test_dbt_projects_validation_matches_copier(tmp_path, projects, ok):
 )
 def test_tool_version_validation_matches_copier(tmp_path, question, value, ok):
     _dbt_parity(tmp_path, question, {question: value}, ok)
+
+
+@pytest.mark.parametrize(("question", "change", "message"), BILLED_CASES)
+def test_billed_validation_matches_copier(tmp_path, question, change, message):
+    _dbt_parity(tmp_path, question, {**BILLED, **change}, False)
+    assert message in sc.validate({**BASE_ANSWERS, **BILLED, **change})
+
+
+@pytest.mark.parametrize(("question", "change", "message"), BILLED_TYPE_CASES)
+def test_billed_answer_types_match_copier(tmp_path, question, change, message):
+    """R13 parity: copier reads every --data answer by its type, so validate() refuses what copier cannot read."""
+    with pytest.raises((TypeError, ValueError)) as e:
+        render(tmp_path / "p", **{**BILLED, **change})
+    assert "Validation error" not in str(e.value)  # a type error, before the validators
+    # int("ten") fails in copier without the question's name
+    if change[question] is None:
+        assert f'to question "{question}"' in str(e.value)
+    assert message in sc.validate({**BASE_ANSWERS, **BILLED, **change})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},  # presence sibling: the valid billed answers
+        # R8: a hidden question's answer in --data still meets its validator in copier,
+        # so each validator repeats its `when`, as billed_errors does
+        {"dbt_billed_tier": False, "dbt_ci_database": ""},
+        {"bigquery_billing": "editions", "bigquery_maximum_bytes_billed": 0},
+        {
+            "dbt_adapter": "duckdb",
+            "dbt_adapter_version": "1.10.0",
+            "bigquery_location": "",
+        },
+        # copier's bool and int types read these strings
+        {"dbt_billed_tier": "false", "dbt_adapter": "snowflake"},
+        {"bigquery_maximum_bytes_billed": "10000000000"},
+    ],
+)
+def test_billed_answers_pass_copier(tmp_path, change):
+    _dbt_parity(tmp_path, "dbt_billed_tier", {**BILLED, **change}, True)
 
 
 def test_new_refuses_the_dbt_pack(tmp_path, capsys):
@@ -3706,6 +3855,32 @@ def test_v1_with_mesh_is_not_refused(tmp_path):  # sibling of the v2-oss mesh re
     assert sc.dbt_refusal(repo, {**BASE_ANSWERS, **DBT_ANSWERS}) is None
 
 
+BILLED_MESH = (
+    "the billed tier does not support dbt mesh (cross-project refs) in this release:"
+    " answer dbt_billed_tier false, and the free gates still run"
+)
+
+
+@pytest.mark.parametrize("adding", [True, False])
+def test_the_billed_tier_refuses_a_mesh(tmp_path, adding):
+    """R11: at adopt and add-pack (adding) and in the change mode."""
+    repo = _dbt_repo(tmp_path)
+    answers = {**BASE_ANSWERS, **BILLED_ANSWERS}
+    assert sc.dbt_refusal(repo, answers, adding=adding) is None  # presence sibling
+    (repo / "dependencies.yml").write_text("projects:\n  - name: core\n")
+    assert sc.dbt_refusal(repo, answers, adding=adding) == BILLED_MESH
+    off = {**answers, "dbt_billed_tier": False}
+    assert sc.dbt_refusal(repo, off, adding=adding) is None  # the free gates run a mesh
+
+
+def test_the_change_mode_keeps_the_bouncer_baselines(tmp_path):
+    repo = _dbt_repo(tmp_path)
+    (repo / ".dbt-bouncer-baseline.json").write_text("{}")
+    answers = {**BASE_ANSWERS, **BILLED_ANSWERS}
+    assert sc.dbt_refusal(repo, answers, adding=False) is None
+    assert "already exists" in sc.dbt_refusal(repo, answers)  # sibling: adding
+
+
 def test_the_adoption_record_names_each_tool_version_and_its_source():
     dbt = {
         "dbt_projects": ["."],
@@ -3889,6 +4064,28 @@ def test_adopt_dry_run_lists_the_dbt_framework_files(
         assert line in out, line
     assert "framework create  .sqlfluff" not in out  # the team has one
     assert copier_spy == [] and not (repo / "dbt-bouncer.yml").exists()
+    assert "scaffold-warehouse-egress" not in out  # sibling: no billed tier
+
+
+def test_adopt_dry_run_lists_the_egress_record_after_the_adoption_record(
+    tmp_path, offline_preview, copier_spy, capsys
+):
+    repo = _team_repo(tmp_path, DBT_FILES)
+    answers = {**ADOPT, **BILLED_ANSWERS}
+    assert sc.adopt(answers, repo, "HEAD", str(REPO), dry_run=True) == 0
+    out = capsys.readouterr().out
+    adoption = re.search(
+        r"framework create  docs/decisions/(\d{4})-adopt-project-scaffold\.md", out
+    )
+    egress = re.search(
+        r"framework create  docs/decisions/(\d{4})-scaffold-warehouse-egress\.md", out
+    )
+    assert adoption and egress and adoption.start() < egress.start()
+    assert int(egress[1]) == int(adoption[1]) + 1  # numbered as write_framework writes
+    assert re.search(
+        r"owned\s+add\s+\.github/workflows/scaffold-dbt-warehouse\.yml", out
+    )
+    assert copier_spy == []
 
 
 def test_adopt_refuses_a_scaffold_dbt_folder_git_would_not_ignore(
@@ -3958,6 +4155,19 @@ def test_adopt_with_dbt_writes_the_framework_files_and_the_record(
         "- Bouncer baseline `.dbt-bouncer-baseline.json`: 2 baselined failures",
     ):
         assert fact in record, fact
+
+
+def test_adopt_with_the_billed_tier_writes_the_egress_record(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, _ = _adopt_with_dbt(tmp_path, monkeypatch, answers=BILLED_ANSWERS)
+    assert rc == 0
+    egress = repo / "docs/decisions/0002-scaffold-warehouse-egress.md"
+    assert f"framework wrote   {egress.relative_to(repo)}" in capsys.readouterr().out
+    assert "# 0002 — The billed tier queries the warehouse" in egress.read_text()
+    adoption = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "- Billed tier: on (BigQuery, on-demand, maximum_bytes_billed" in adoption
+    assert "`scaffold-dbt-warehouse` becomes a required status check" in adoption
 
 
 def test_adopt_names_a_team_pin_as_the_source_and_a_changed_answer_as_answer(
@@ -4534,6 +4744,37 @@ WITH_DBT = (
 )
 
 
+def _exclude_of(*middle: str) -> str:
+    """The exact exclude regex of an agent-layer render with these workflow alternatives."""
+    return "|".join(
+        [
+            r"^(?:\.copier-answers\.scaffold\.yml$",
+            r"scaffold\.mk$",
+            r"\.github/workflows/scaffold-ci\.yml$",
+            *(rf"\.github/workflows/scaffold-{m}\.yml$" for m in middle),
+            r"\.claude/agents/scaffold-reviewer\.md$",
+            r"\.claude/skills/isolated-review/",
+            r"docs/scaffold/constitution\.md$",
+            r"docs/scaffold/testing\.md$",
+            r"docs/scaffold/about\.md$",
+            r"scripts/scaffold/)",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("answers", "workflows"),
+    [
+        (DBT_ANSWERS, ["dbt-deps"]),  # the plain dbt render: unchanged by v0.4.0
+        (BILLED_ANSWERS, ["dbt-deps", "dbt-warehouse", "dbt-sweep"]),  # R1
+    ],
+    ids=["dbt", "billed"],
+)
+def test_owned_exclude_regex_of_a_dbt_render_is_exact(tmp_path, answers, workflows):
+    files = rendered_files(render(tmp_path / "p", sync=True, **answers))
+    assert sc.owned_exclude_regex(files) == _exclude_of(*workflows)
+
+
 @pytest.mark.parametrize(
     ("before", "after"),
     [
@@ -4627,3 +4868,296 @@ def test_add_pack_records_an_exclude_it_did_not_find(
         "- Pre-commit exclude: not refreshed: the top-level exclude does not hold the"
         " adopt-day pattern" in record.read_text()
     )
+
+
+# --- v0.4.0 Task 5: the change mode (update --answers), the egress record and the adoption record ---------------
+
+
+def _dbt_repo_with_pack(tmp_path, monkeypatch):
+    """A repository with the dbt pack, rendered like _adopted_core_repo, and copier stubbed for the change mode."""
+    p = render(tmp_path / "p", sync=True, **DBT_ANSWERS)
+    (p / "dbt_project.yml").write_text("name: jaffle\nprofile: jaffle\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=p, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "adopted with dbt"], cwd=p, check=True)
+    real = subprocess.run
+
+    def spy(cmd, **kw):
+        if any("copier@" in str(c) for c in cmd):
+            return subprocess.CompletedProcess(cmd, 0)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", spy)
+    monkeypatch.setattr(sc, "today", lambda: "2026-10-05")
+    return p
+
+
+BILLED_CHANGE = {
+    k: BILLED_ANSWERS[k]
+    for k in (
+        "dbt_billed_tier",
+        "dbt_ci_database",
+        "dbt_prod_targets",
+        "bigquery_location",
+        "bigquery_billing",
+        "bigquery_maximum_bytes_billed",
+    )
+}
+BIGQUERY = {"dbt_adapter": "bigquery", "dbt_adapter_version": "1.12.1"}
+
+
+def test_update_answers_refuses_a_repo_without_the_pack(
+    tmp_path, offline_preview, capsys
+):
+    p = _adopted_core_repo(tmp_path)
+    assert sc.add_pack(p, "dbt", BILLED_CHANGE, "HEAD", dry_run=True, change=True) == 2
+    assert "has no dbt pack: add it with --add-pack dbt" in capsys.readouterr().err
+
+
+def test_update_answers_dry_run_lists_the_new_workflows_and_the_record(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers = {**BILLED_CHANGE, **BIGQUERY}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=True, change=True) == 0
+    out = capsys.readouterr().out
+    assert re.search(
+        r"owned\s+add\s+\.github/workflows/scaffold-dbt-warehouse\.yml", out
+    )
+    assert re.search(
+        r"framework create\s+docs/decisions/\d{4}-scaffold-warehouse-egress\.md", out
+    )
+    # no one-time pack steps
+    assert "scaffold-add-pack" not in out and ".dbt-bouncer-baseline.json" not in out
+
+
+def test_update_answers_writes_the_egress_record_once(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers = {**BILLED_CHANGE, **BIGQUERY}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 0
+    [record] = (p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")
+    text = record.read_text()
+    for fact in (
+        "**Status:** proposed",
+        "GitHub-hosted runners query",
+        "analytics_pr_<number>",
+        "acme-ci",
+        "The base branch is not always what is deployed",
+        "maximum_bytes_billed",
+    ):
+        assert fact in text, fact
+    out = capsys.readouterr().out
+    assert f"framework wrote   {record.relative_to(p).as_posix()}" in out
+    assert _git_out(p, "branch", "--show-current") == "scaffold-update-20260930-1200"
+
+
+def test_update_answers_writes_no_record_when_the_tier_was_on_already(
+    tmp_path, offline_preview, monkeypatch
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers_file = p / ".copier-answers.scaffold.yml"
+    recorded = yaml.safe_load(answers_file.read_text())
+    answers_file.write_text(yaml.safe_dump({**recorded, **BIGQUERY, **BILLED_CHANGE}))
+    subprocess.run([*G, "commit", "-qam", "billed on"], cwd=p, check=True)
+    change = {"bigquery_maximum_bytes_billed": 20_000_000_000}
+    assert sc.add_pack(p, "dbt", change, "HEAD", dry_run=False, change=True) == 0
+    assert list((p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")) == []
+
+
+def test_update_answers_rolls_back_a_failed_copier_update(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    real = subprocess.run
+
+    def fails(cmd, **kw):
+        if any("copier@" in str(c) for c in cmd):
+            return subprocess.CompletedProcess(cmd, 1)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(sc.subprocess, "run", fails)
+    answers = {**BILLED_CHANGE, **BIGQUERY}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 2
+    assert "The update was rolled back" in capsys.readouterr().err
+    assert _git_out(p, "branch", "--show-current") == "main"
+
+
+def test_add_pack_with_the_billed_tier_writes_the_egress_record_after_its_record(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    answers = {**PACK_ANSWERS, **BIGQUERY, **BILLED_CHANGE}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=True) == 0
+    plan = capsys.readouterr().out
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False) == 0
+    out = capsys.readouterr().out
+    [added] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    [egress] = (p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")
+    assert int(egress.name[:4]) == int(added.name[:4]) + 1
+    for path in (added, egress):  # the preview names the numbers the run writes
+        rel = path.relative_to(p).as_posix()
+        assert f"framework create  {rel}" in plan and f"framework wrote   {rel}" in out
+    assert "- Billed tier: on (BigQuery, on-demand" in added.read_text()
+
+
+def test_main_routes_answers_without_add_pack_to_the_change_mode(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(sc, "add_pack", lambda *a, **k: calls.append((a, k)) or 0)
+    monkeypatch.setattr(sc, "platform_refusal", lambda: None)
+    f = tmp_path / "a.json"
+    f.write_text(json.dumps(BILLED_CHANGE))
+    assert sc.main(["update", "--dest", str(tmp_path), "--answers", str(f)]) == 0
+    [(args, kwargs)] = calls
+    assert args[1] == "dbt" and kwargs["change"] is True
+
+
+def test_the_adoption_record_names_the_billed_tier_and_its_open_decision():
+    answers = {**BASE_ANSWERS, **BILLED_ANSWERS, "base_branch": "main"}
+    assert any("scaffold-dbt-warehouse" in d for d in sc.open_decisions(answers))
+    lines = sc.dbt_record_lines(
+        answers, {"dbt_projects": ["."], "sources": {}, "baselines": None}
+    )
+    assert any(
+        "Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)" in ln
+        for ln in lines
+    )
+    assert lines[-1].startswith("- Bouncer baselines: not taken")  # both return paths
+    off = {**answers, "dbt_billed_tier": False}
+    assert not any("scaffold-dbt-warehouse" in d for d in sc.open_decisions(off))
+    assert not any("Billed tier" in ln for ln in sc.dbt_record_lines(off, {}))
+
+
+@pytest.mark.parametrize(
+    ("change", "line"),
+    [
+        (
+            {"bigquery_billing": "editions"},
+            "- Billed tier: on (BigQuery, editions: the cost rule is enforced by review).",
+        ),
+        (
+            {"dbt_adapter": "duckdb", "dbt_adapter_version": "1.10.0"},
+            "- Billed tier: on (duckdb, tests only).",
+        ),
+    ],
+)
+def test_the_record_line_names_the_cost_rule(change, line):
+    answers = {**BASE_ANSWERS, **BILLED_ANSWERS, **change}
+    assert line in sc.dbt_record_lines(answers, {"baselines": {".": 0}})
+
+
+def test_the_editions_egress_record_names_the_team_action():
+    """R12: no byte cap applies, so the record names what the team does instead."""
+    editions = {**BILLED_ANSWERS, "bigquery_billing": "editions", "base_branch": "main"}
+    text = sc.warehouse_record(editions, "0007", "2026-10-05")
+    assert "Team action: run CI in a small reservation" in text
+    assert "caps each CI query" not in text
+    on_demand = sc.warehouse_record(
+        {**BILLED_ANSWERS, "base_branch": "main"}, "0007", "2026-10-05"
+    )
+    assert "`maximum_bytes_billed` 10000000000 caps each CI query." in on_demand
+    assert "Team action" not in on_demand  # sibling
+
+
+# --- Task 5 fix round 1: R18 (the cap default), R19 (the change-mode keys), the review's test gaps -------------
+
+
+def test_update_answers_without_the_cap_and_billing_uses_the_default_cap(
+    tmp_path, offline_preview, monkeypatch
+):
+    """R18: copier gives the cap its default, so the records read it with that default, not as a required key."""
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers = {
+        k: v
+        for k, v in {**BILLED_CHANGE, **BIGQUERY}.items()
+        if k not in ("bigquery_maximum_bytes_billed", "bigquery_billing")
+    }
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 0
+    [record] = (p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")
+    assert (
+        "`maximum_bytes_billed` 10000000000 caps each CI query." in record.read_text()
+    )
+    full = {**BASE_ANSWERS, **DBT_ANSWERS, **answers}
+    assert (
+        "- Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)."
+        in (sc.dbt_record_lines(full, {"baselines": {".": 0}}))
+    )
+
+
+def test_update_answers_refuses_an_answer_outside_the_billed_tier(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """R19: a new dbt project needs the one-time pack steps, which the change mode skips."""
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers = {**BILLED_CHANGE, **BIGQUERY, "dbt_projects": [".", "transform"]}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 2
+    assert (
+        "dbt_projects: the --answers change mode takes only the billed-tier answers in"
+        " this release (and dbt_adapter, dbt_adapter_version)"
+        in capsys.readouterr().err
+    )
+    assert _git_out(p, "branch", "--show-current") == "main"
+    assert _git_out(p, "status", "--porcelain") == ""
+
+
+def test_update_answers_names_the_update_in_its_refusals(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    (p / ".github/workflows/scaffold-dbt-warehouse.yml").write_text("name: team\n")
+    subprocess.run(["git", "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "team workflow"], cwd=p, check=True)
+    answers = {**BILLED_CHANGE, **BIGQUERY}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=True, change=True) == 2
+    err = capsys.readouterr().err
+    assert "update refused before any change" in err and "add-pack refused" not in err
+
+
+def test_update_answers_refuses_a_base_branch(tmp_path, monkeypatch):
+    monkeypatch.setattr(sc, "add_pack", lambda *a, **k: pytest.fail("add_pack ran"))
+    monkeypatch.setattr(sc, "platform_refusal", lambda: None)
+    f = tmp_path / "a.json"
+    f.write_text(json.dumps(BILLED_CHANGE))
+    argv = ["update", "--dest", str(tmp_path), "--answers", str(f)]
+    with pytest.raises(SystemExit):
+        sc.main([*argv, "--base-branch", "main"])
+
+
+def test_update_answers_with_a_false_string_tier_writes_no_record(
+    tmp_path, offline_preview, monkeypatch
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers = {**BILLED_CHANGE, **BIGQUERY, "dbt_billed_tier": "false"}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 0
+    assert list((p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")) == []
+
+
+def test_update_answers_previews_the_egress_number_it_writes(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers = {**BILLED_CHANGE, **BIGQUERY}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=True, change=True) == 0
+    plan = capsys.readouterr().out
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 0
+    [record] = (p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")
+    assert f"framework create  {record.relative_to(p).as_posix()}" in plan
+
+
+def test_the_egress_record_names_the_ci_identity_and_its_open_decision():
+    """R21: the team confirms the CI identity and the required check in this record."""
+    answers = {**BILLED_ANSWERS, "base_branch": "main"}
+    text = sc.warehouse_record(answers, "0007", "2026-10-05")
+    for fact in (
+        "the workload identity pool's `principalSet` for this repository",
+        "`SCAFFOLD_WIF_PROVIDER`",
+        "BigQuery User on `acme-ci`",
+        "BigQuery Data Viewer on each production dataset (`acme-prod.analytics`)",
+        "## Open team decisions",
+        "- Whether `scaffold-dbt-warehouse` becomes a required status check on `main`. Open.",
+    ):
+        assert fact in text, fact
+    duckdb = {**answers, "dbt_adapter": "duckdb", "dbt_adapter_version": "1.10.0"}
+    neutral = sc.warehouse_record(duckdb, "0007", "2026-10-05")
+    assert "principalSet" not in neutral and "- CI identity: none." in neutral
