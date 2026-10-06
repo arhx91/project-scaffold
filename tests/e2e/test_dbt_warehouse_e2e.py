@@ -10,6 +10,7 @@ from dbt_fixture import (
     billed_duckdb,
     build_production,
     relations,
+    switch_engine,
     warehouse_project,
 )
 from support import ENV, sh
@@ -160,3 +161,27 @@ def test_adopt_with_the_billed_tier_writes_the_egress_record_and_passes_scaffold
     assert "analytics_pr_<number>" in record.read_text()
     r = sh(["make", "scaffold-ci"], fx)
     assert "scaffold-dbt-guard: .:" in r.stdout
+
+
+@pytest.mark.parametrize(("base", "head"), [("v1", "v2-oss"), ("v2-oss", "v1")])
+def test_a_pull_request_can_switch_the_engine(tmp_path, base, head):
+    """Task 8 finding (v0.4.0): the guard failed on 'the lock is stale' when a pull request switched the engine."""
+    answers = {**ENGINES["v1"], **billed_duckdb(tmp_path)}
+    fx = adopted_dbt_repo(tmp_path, builder=warehouse_project, packages=True, **answers)
+    if base == "v2-oss":  # main switched first, and production runs on it
+        sh(["git", "switch", "-q", "main"], fx)
+        switch_engine(fx, "v2-oss")
+        sh(["git", "switch", "-q", "feature"], fx)
+        sh(["git", "reset", "-q", "--hard", "main"], fx)
+    build_production(fx, tmp_path, base)
+    switch_engine(fx, head)
+    change_fct(fx)
+    guard = sh(["make", "scaffold-dbt-guard"], fx)
+    assert "1 relation(s), all in the pull request's schemas" in guard.stdout
+    r = warehouse(fx)
+    assert "presence checked 1 relation(s)" in r.stdout
+    rows = relations(tmp_path / "wh.duckdb")
+    assert (
+        rows[("analytics_pr_7", "fct_orders")] == 3
+    )  # deferred to production's stg_orders
+    assert ("analytics_pr_7", "orders_inc") not in rows

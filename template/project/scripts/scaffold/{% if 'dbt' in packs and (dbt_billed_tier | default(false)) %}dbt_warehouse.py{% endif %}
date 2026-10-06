@@ -17,7 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +35,7 @@ BASE_TREE = Path(".scaffold/dbt/base")
 LS_KEYS = ("unique_id", "resource_type", "database", "schema", "alias", "relation_name", "config")
 REQUIRED = ("unique_id", "resource_type", "database", "schema", "alias", "config")
 RELATION_TYPES = frozenset({"model", "seed", "snapshot"})
+TEST_TYPES = frozenset({"test", "unit_test"})
 GUARD_PR = "0"  # the guard runs before any pull request number exists: the schema shape is what it checks
 THREADS = 4
 WKEYS = ("billed_tier", "ci_database", "prod_targets", "bigquery_location", "bigquery_billing", "maximum_bytes_billed")
@@ -173,6 +174,28 @@ def _env(root: Path, proj: str) -> dict[str, str]:
     return env
 
 
+def LIVE(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """C8: a dbt step that prints its output while it runs, so the workflow log shows each model. The output is also
+    kept, for the error tail."""
+    try:
+        p = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env={**os.environ, **env},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except FileNotFoundError:
+        return gates.RUN(argv, cwd, env)  # the same error line as the gates' runner
+    lines = []
+    assert p.stdout is not None
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        lines.append(line)
+    return subprocess.CompletedProcess(argv, p.wait(), "".join(lines), "")
+
+
 def _mesh(root: Path, proj: str) -> bool:
     return bool(gates._upstream(root / proj))
 
@@ -216,7 +239,11 @@ def _reuse_packages(root: Path, tree: Path, proj: str) -> None:
         head, base = root / proj / name, tree / proj / name
         if head.is_file() != base.is_file() or (head.is_file() and head.read_bytes() != base.read_bytes()):
             return
-    shutil.copytree(src, tree / proj / "dbt_packages", dirs_exist_ok=True)
+    try:
+        shutil.copytree(src, tree / proj / "dbt_packages", dirs_exist_ok=True)
+    except (OSError, shutil.Error):
+        # a dangling link or a full disk: no reuse, and ensure_deps runs dbt deps in the worktree
+        shutil.rmtree(tree / proj / "dbt_packages", ignore_errors=True)
 
 
 def base_states(root: Path, cfg, profiles_by_proj: dict[str, Path], target: str, run) -> dict[str, Path | None]:
@@ -243,7 +270,8 @@ def base_states(root: Path, cfg, profiles_by_proj: dict[str, Path], target: str,
                 continue
             profiles = profiles_by_proj[proj]
             _reuse_packages(root, tree, proj)
-            if errors := gates.ensure_deps(tree, cfg, proj, profiles, run):
+            # C5, probe 2: the head's engine can rewrite the base's lock. Both engines install the versions it pins.
+            if errors := gates.ensure_deps(tree, cfg, proj, profiles, run, accept_rewrite=True):
                 raise gates.GateError(f"base branch: {errors[0]}")
             argv = [*gates.dbt_argv(cfg, _mesh(tree, proj)), "parse", "--profiles-dir", str(profiles)]
             r = run([*argv, "--target", target], tree / proj, _env(tree, proj))
@@ -300,6 +328,9 @@ def select(root: Path, cfg, proj: str, profiles: Path, state: Path | None, run) 
             d = json.loads(line)
         except ValueError as e:
             raise gates.GateError(f"{proj}: dbt ls printed a line that is not JSON: {line[:200]}") from e
+        if d.get("resource_type") == "unit_test":
+            nodes.append(_unit_test(proj, d, line))
+            continue
         # probe P1: an unknown key is dropped silently, so a missing key means the engine changed its output
         if missing := [k for k in REQUIRED if k not in d]:
             raise gates.GateError(f"{proj}: dbt ls left out {', '.join(missing)} (an engine change?): {line[:200]}")
@@ -318,6 +349,24 @@ def select(root: Path, cfg, proj: str, profiles: Path, state: Path | None, run) 
             )
         )
     return nodes
+
+
+def _unit_test(proj: str, d: dict, line: str) -> Node:
+    """R6, checked 2026-10-06: a unit_test line of dbt ls has no config.materialized on either engine, and dbt-core
+    1.12.5 also leaves out database and alias. A unit test is no relation, so only unique_id and resource_type are
+    required. Every other resource type keeps the strict checks, which catch an engine change."""
+    if "unique_id" not in d:
+        raise gates.GateError(f"{proj}: dbt ls left out unique_id (an engine change?): {line[:200]}")
+    config = d.get("config") if isinstance(d.get("config"), dict) else {}
+    return Node(
+        str(d["unique_id"]),
+        "unit_test",
+        str(d.get("database") or ""),
+        str(d.get("schema") or ""),
+        str(d.get("alias") or ""),
+        "unit_test",
+        dict(config.get("meta") or {}),
+    )
 
 
 def _relations(nodes: list[Node]) -> list[Node]:
@@ -350,6 +399,42 @@ def _project_error(proj: str, e: gates.GateError) -> str:
     return str(e) if str(e).startswith(f"{proj}:") else f"{proj}: {e}"
 
 
+WIF_PROVIDER = re.compile(
+    r"(?://iam\.googleapis\.com/)?projects/([0-9]+)/locations/global/workloadIdentityPools/([^/]+)/providers/[^/]+"
+)
+NO_MEMBER = (
+    "SCAFFOLD_WIF_PROVIDER is not set, so the pull request datasets stay owned by you, and the nightly sweep cannot"
+    " drop them: drop them with make scaffold-dbt-cleanup (SCAFFOLD_PR=<number>)"
+)
+
+
+def ci_member(env: Mapping[str, str] | None = None) -> str | None:
+    """Probe 1 (v0.4.1): the principalSet of the repository in the pool of SCAFFOLD_WIF_PROVIDER. As an OWNER entry on
+    a pull request dataset, it lets every run of this repository drop the dataset, also the nightly sweep, which runs
+    as another subject. None without a provider: a local run."""
+    env = os.environ if env is None else env
+    provider = env.get("SCAFFOLD_WIF_PROVIDER", "").strip()
+    if not provider:
+        return None
+    m = WIF_PROVIDER.fullmatch(provider)
+    repository = env.get("GITHUB_REPOSITORY", "").strip()
+    if not m or not repository:
+        raise gates.GateError(
+            "SCAFFOLD_WIF_PROVIDER must be projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/"
+            f"<provider>, and GITHUB_REPOSITORY must be set, not {provider!r} and {repository!r}"
+        )
+    return (
+        f"principalSet://iam.googleapis.com/projects/{m[1]}/locations/global/workloadIdentityPools/{m[2]}"
+        f"/attribute.repository/{repository}"
+    )
+
+
+def with_owner(entries: list[dict], member: str) -> list[dict] | None:
+    """The access list with an OWNER entry for member, or None when it has one already."""
+    owner = {"role": "OWNER", "iamMember": member}
+    return None if owner in entries else [*entries, owner]
+
+
 def _prepare(root: Path, cfg, w: WConfig, pr: str, errors: list[str]) -> dict[str, Path]:
     """The profiles of every project that has a production target and a cost limit, in dependency order. The
     problems of the other projects go to errors. A30, A24: guard and build check the cost limit before any dbt call."""
@@ -373,28 +458,45 @@ def _prepare(root: Path, cfg, w: WConfig, pr: str, errors: list[str]) -> dict[st
 MESH_MESSAGE = "the billed tier does not support dbt mesh (cross-project refs) in this release"
 
 
-def _mesh_project(root: Path, cfg) -> str | None:
+def _mesh_projects(root: Path, cfg) -> list[str]:
     """R11: v0.4.0 refuses dbt mesh. At HEAD a downstream's loom refs point at the upstream's pull request schema,
     and no test builds a mesh against a warehouse. base_states already parses a mesh in the right order."""
-    return next((proj for proj in cfg.projects if _mesh(root, proj)), None)
+    return [proj for proj in cfg.projects if _mesh(root, proj)]
+
+
+def _head_deps(root: Path, cfg, profiles: dict[str, Path], run, errors: list[str]) -> dict[str, Path]:
+    """C6: dbt deps at HEAD first, so the base worktree can reuse HEAD's packages on the first run too. A project
+    whose deps fail drops out, with its error."""
+    kept = {}
+    for proj, folder in profiles.items():
+        try:
+            deps = gates.ensure_deps(root, cfg, proj, folder, run)
+        except gates.GateError as e:  # a package file that does not parse stops this project only
+            deps = [_project_error(proj, e)]
+        if deps:
+            errors += deps
+            continue
+        kept[proj] = folder
+    return kept
 
 
 def guard(root: Path, cfg, w: WConfig, run=gates.RUN) -> list[str]:
     """A30, spec §4.2 step 2: every selected relation lands in the pull request's own schemas. Free: parse only.
     A GateError in one project stops that project only."""
     adapter = adapter_for(cfg)
-    if proj := _mesh_project(root, cfg):
-        # R17: the guard is one of the free gates in make scaffold-ci, so a mesh skips it with a note
-        print(f"scaffold-dbt-guard: {proj}: skipped: {MESH_MESSAGE}")
+    if mesh := _mesh_projects(root, cfg):
+        # R17: the guard is one of the free gates in make scaffold-ci, so a mesh skips it with a note per project
+        for proj in cfg.projects:
+            if proj in mesh:
+                print(f"scaffold-dbt-guard: {proj}: skipped: {MESH_MESSAGE}")
+            else:
+                print(f"scaffold-dbt-guard: {proj}: skipped, because another project in this repository uses dbt mesh")
         return []
     errors: list[str] = []
-    profiles = _prepare(root, cfg, w, GUARD_PR, errors)
+    profiles = _head_deps(root, cfg, _prepare(root, cfg, w, GUARD_PR, errors), run, errors)
     states = base_states(root, cfg, profiles, "prod", run)
     for proj, folder in profiles.items():
         try:
-            if deps := gates.ensure_deps(root, cfg, proj, folder, run):
-                errors += deps
-                continue
             nodes = select(root, cfg, proj, folder, states[proj], run)
             database, ci = adapter.ci_database(w), ci_schema(w, proj, GUARD_PR)
             bad = outside(nodes, database, ci)
@@ -433,8 +535,9 @@ class BigQueryWarehouse:
     def __init__(self, w: WConfig):
         from google.cloud import bigquery
 
+        self.location = w.location or None
         with _bigquery_errors():
-            self.client = bigquery.Client(project=w.ci_database, location=w.location or None)
+            self.client = bigquery.Client(project=w.ci_database, location=self.location)
 
     def _table(self, database: str, schema: str, name: str):
         from google.api_core.exceptions import NotFound
@@ -459,6 +562,26 @@ class BigQueryWarehouse:
     def drop_schema(self, database: str, schema: str) -> None:
         with _bigquery_errors():
             self.client.delete_dataset(f"{database}.{schema}", delete_contents=True, not_found_ok=True)
+
+    def share(self, database: str, schema: str, member: str) -> None:
+        """Probe 1b, path B: create the dataset when it is missing, then add the OWNER entry. BigQuery's default
+        entries stay. No query runs."""
+        from google.api_core.exceptions import NotFound
+        from google.cloud import bigquery
+
+        ref = f"{database}.{schema}"
+        with _bigquery_errors():
+            try:
+                ds = self.client.get_dataset(ref)
+            except NotFound:
+                new = bigquery.Dataset(ref)
+                new.location = self.location
+                self.client.create_dataset(new, exists_ok=True)
+                ds = self.client.get_dataset(ref)
+            entries = with_owner([e.to_api_repr() for e in ds.access_entries], member)
+            if entries is not None:
+                ds.access_entries = [bigquery.AccessEntry.from_api_repr(e) for e in entries]
+                self.client.update_dataset(ds, ["access_entries"])
 
 
 class DuckDBWarehouse:
@@ -490,6 +613,10 @@ class DuckDBWarehouse:
 
     def drop_schema(self, database: str, schema: str) -> None:
         self._query(f'drop schema if exists "{schema}" cascade')
+
+    def share(self, database: str, schema: str, member: str) -> None:
+        # DuckDB has no access lists: the schema only has to exist, as on BigQuery
+        self._query(f'create schema if not exists "{schema}"')
 
 
 COUNTED = frozenset({"table", "incremental", "snapshot", "seed"})
@@ -543,30 +670,45 @@ def presence(proj: str, nodes: list[Node], client) -> list[str]:
     return errors
 
 
-def build(root: Path, cfg, w: WConfig, pr: str, run=gates.RUN, connect=None) -> list[str]:
+def build(root: Path, cfg, w: WConfig, pr: str, run=gates.RUN, connect=None, live=None) -> list[str]:
     """Spec §4.2 steps 1 to 6, per project in dependency order: cost limit, base state, selection, guard, pre-check,
     clone (engine v1 only, A33), build with --defer --favor-state, presence. A failed step stops that project only."""
     adapter = adapter_for(cfg)
-    if proj := _mesh_project(root, cfg):
-        return [f"{proj}: {MESH_MESSAGE}: the free gates still run"]
+    if mesh := _mesh_projects(root, cfg):
+        return [f"{proj}: {MESH_MESSAGE}: the free gates still run" for proj in mesh]
     client = (connect or adapter.connect)(w)
     errors: list[str] = []
-    profiles = _prepare(root, cfg, w, pr, errors)
+    member = ci_member() if cfg.adapter == "bigquery" else None
+    if member is None and cfg.adapter == "bigquery":
+        print(f"scaffold-dbt-build: {NO_MEMBER}")
+    profiles = _head_deps(root, cfg, _prepare(root, cfg, w, pr, errors), run, errors)
     states = base_states(root, cfg, profiles, "prod", run)
     for proj, folder in profiles.items():
         try:
-            errors += _build_project(root, cfg, w, pr, proj, folder, states[proj], run, client)
+            errors += _build_project(root, cfg, w, pr, proj, folder, states[proj], run, live or run, client, member)
         except gates.GateError as e:
             errors.append(_project_error(proj, e))
     return errors
 
 
-def _build_project(root: Path, cfg, w: WConfig, pr: str, proj: str, profiles: Path, state: Path | None, run, client):
+def _build_project(
+    root: Path,
+    cfg,
+    w: WConfig,
+    pr: str,
+    proj: str,
+    profiles: Path,
+    state: Path | None,
+    run,
+    live,
+    client,
+    member: str | None,
+):
     adapter = adapter_for(cfg)
-    if deps := gates.ensure_deps(root, cfg, proj, profiles, run):
-        return deps
     nodes = select(root, cfg, proj, profiles, state, run)
-    if not _relations(nodes):
+    relations = _relations(nodes)
+    tests = [n for n in nodes if n.resource_type in TEST_TYPES]
+    if not relations and not (tests and state is not None):
         print(f"scaffold-dbt-build: {proj}: nothing modified")
         return []
     database, ci = adapter.ci_database(w), ci_schema(w, proj, pr)
@@ -590,7 +732,11 @@ def _build_project(root: Path, cfg, w: WConfig, pr: str, proj: str, profiles: Pa
                 for m in missing
             ]
         steps = []
-        if cfg.engine == "v1":
+        if not relations:
+            print(
+                f"scaffold-dbt-build: {proj}: no model changed: running {len(tests)} changed test(s) against production"
+            )
+        elif cfg.engine == "v1":
             sel = "state:modified+,config.materialized:incremental,state:old"  # A25
             steps.append([*dbt, "clone", "--select", sel, "--state", str(state), *common])
         else:
@@ -598,16 +744,46 @@ def _build_project(root: Path, cfg, w: WConfig, pr: str, proj: str, profiles: Pa
         steps.append(
             [*dbt, "build", "--select", "state:modified+", "--defer", "--favor-state", "--state", str(state), *common]
         )
+    if member is not None:
+        for s in sorted({ci, *(n.schema for n in _relations(nodes))}):
+            client.share(database, s, member)
+    failed: list[str] = []
     for argv in steps:
-        r = run(argv, root / proj, _env(root, proj))
+        r = live(argv, root / proj, _env(root, proj))
         if r.returncode:
             verb = "clone" if "clone" in argv else "build"
-            return [f"{proj}: dbt {verb} failed: {gates._tail(r, gates.PARSE_TAIL)}"]
-    return presence(proj, nodes, client)
+            failed = [f"{proj}: dbt {verb} failed: {gates._tail(r, gates.PARSE_TAIL)}"]
+            break
+    if member is not None:  # C2: dbt can make schemas the selection does not name, for example its test audit schema
+        try:
+            for s in pr_schemas(client.schemas(database), ci):
+                client.share(database, s, member)
+        except gates.GateError as e:  # keep dbt's error: it is the one to fix first
+            failed.append(f"{proj}: {e}")
+    return failed or presence(proj, nodes, client)
 
 
 def pr_schemas(names: list[str], ci: str) -> list[str]:
     return sorted(s for s in names if s == ci or s.startswith(ci + "_"))  # A32: never a LIKE prefix
+
+
+LOCAL_RUN_HINT = (
+    "If this is a dataset made in a local run, the person who ran it drops it with make scaffold-dbt-cleanup and"
+    " SCAFFOLD_PR=<number>. The cleanup drops a dataset from v0.4.0 when its pull request closes"
+)
+
+
+def _drop(client, database: str, schemas: list[str]) -> tuple[list[str], list[str]]:
+    """C4: drop each schema on its own. One that cannot be dropped is an error line, and the rest still go."""
+    dropped, errors = [], []
+    for s in schemas:
+        try:
+            client.drop_schema(database, s)
+        except gates.GateError as e:
+            errors.append(f"{s}: cannot drop it: {e}. {LOCAL_RUN_HINT}")
+            continue
+        dropped.append(s)
+    return dropped, errors
 
 
 def cleanup(root: Path, cfg, w: WConfig, pr: str, connect=None) -> list[str]:
@@ -619,11 +795,10 @@ def cleanup(root: Path, cfg, w: WConfig, pr: str, connect=None) -> list[str]:
     errors = [_no_target(proj) for proj in cfg.projects if proj not in w.prod_targets]
     targeted = [proj for proj in cfg.projects if proj in w.prod_targets]
     # two projects can share a production schema: drop each schema once
-    dropped = sorted({s for proj in targeted for s in pr_schemas(names, ci_schema(w, proj, pr))})
-    for s in dropped:
-        client.drop_schema(database, s)
+    targets = sorted({s for proj in targeted for s in pr_schemas(names, ci_schema(w, proj, pr))})
+    dropped, failed = _drop(client, database, targets)
     print(f"scaffold-dbt-cleanup: dropped {len(dropped)} schema(s){': ' + ', '.join(dropped) if dropped else ''}")
-    return errors
+    return errors + failed
 
 
 def sweep(root: Path, cfg, w: WConfig, open_prs: set[str], connect=None) -> list[str]:
@@ -632,17 +807,16 @@ def sweep(root: Path, cfg, w: WConfig, open_prs: set[str], connect=None) -> list
     client = (connect or adapter.connect)(w)
     database = adapter.ci_database(w)
     names = client.schemas(database)
-    dropped = []
+    closed = []
     errors = [_no_target(proj) for proj in cfg.projects if proj not in w.prod_targets]
     for proj in cfg.projects:
         if proj not in w.prod_targets:
             continue
         pattern = re.compile(rf"^{re.escape(w.prod_targets[proj]['schema'])}_pr_([0-9]+)(?:_.*)?$")
-        dropped += [s for s in names if (m := pattern.match(s)) and m[1] not in open_prs]
-    for s in sorted(set(dropped)):
-        client.drop_schema(database, s)
-    print(f"scaffold-dbt-sweep: dropped {len(set(dropped))} schema(s) of closed pull requests")
-    return errors
+        closed += [s for s in names if (m := pattern.match(s)) and m[1] not in open_prs]
+    dropped, failed = _drop(client, database, sorted(set(closed)))
+    print(f"scaffold-dbt-sweep: dropped {len(dropped)} schema(s) of closed pull requests")
+    return errors + failed
 
 
 PR = re.compile(r"[1-9][0-9]{0,9}")
@@ -678,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
 
     commands: dict[str, Callable[[], list[str]]] = {
         "guard": lambda: guard(root, *config()),
-        "build": lambda: build(root, *config(), _pr(a.pr)),
+        "build": lambda: build(root, *config(), _pr(a.pr), live=LIVE),
         "cleanup": lambda: cleanup(root, *config(), _pr(a.pr)),
         "sweep": lambda: sweep(root, *config(), _open(a.open)),
     }

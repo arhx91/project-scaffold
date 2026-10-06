@@ -75,6 +75,9 @@ PLACEHOLDERS = {  # parse offline with dbt-core 1.12.5 (spec §3.3 notes; eviden
     },
 }
 TARGET = "ci"
+TOOL_PYTHON = (
+    "3.12"  # C7 (v0.4.1, R27): uvx and uv run take the newest Python they find, and dbt's dependencies lag new ones
+)
 # spec §3.7: every tool call turns telemetry off, so scaffold.mk exports nothing. J2: no colour codes in error tails
 ENV = {
     "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
@@ -161,10 +164,12 @@ def RUN(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Completed
 
 def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
     if cfg.engine == "v2-oss":
-        return ["uvx", "--from", f"dbt-oss=={cfg.dbt_version}", "dbt"]
+        return ["uvx", "--python", TOOL_PYTHON, "--from", f"dbt-oss=={cfg.dbt_version}", "dbt"]
     loom = ["--with", f"dbt-loom=={cfg.dbt_loom_version}"] if mesh else []
     return [
         "uvx",
+        "--python",
+        TOOL_PYTHON,
         "--from",
         f"dbt-core=={cfg.dbt_version}",
         "--with",
@@ -190,7 +195,7 @@ def _yaml(f: Path) -> dict:
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
     except UnicodeDecodeError as e:
         raise GateError(f"{_rel(f)}: not valid UTF-8 (byte {e.start})") from None
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, ValueError) as e:  # ValueError: PyYAML on a date-shaped value that is no real date
         raise GateError(f"{_rel(f)}: not valid YAML: {' '.join(str(e).split())}") from None
     if data is None:
         return {}
@@ -284,8 +289,12 @@ def _lock_state(root: Path, lock: Path) -> str | None:
     return None
 
 
-def ensure_deps(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> list[str]:
-    """Spec §3.3 typecheck: the lock is clean before and after dbt deps; deps runs only when the key changed."""
+def ensure_deps(
+    root: Path, cfg: Config, proj: str, profiles: Path, run: Runner, accept_rewrite: bool = False
+) -> list[str]:
+    """Spec §3.3 typecheck: the lock is clean before and after dbt deps; deps runs only when the key changed.
+    accept_rewrite: the base worktree of the billed tier, where the head's engine can rewrite the base's lock
+    (v0.4.1, probe 2)."""
     d = root / proj
     if not _packages_declared(d):
         return []
@@ -308,7 +317,7 @@ def ensure_deps(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner)
     if r.returncode:
         network = "the first run needs network (hub.getdbt.com)"
         return [f"{proj}: dbt deps failed (exit {r.returncode}); {network}: {_tail(r, PARSE_TAIL)}"]
-    if not _lock_clean(root, lock):
+    if not accept_rewrite and not _lock_clean(root, lock):
         return [f"{proj}: dbt deps rewrote package-lock.yml: the lock is stale; run dbt deps and commit the lock"]
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(key)
@@ -401,7 +410,7 @@ def audit(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
 
 
 def bouncer_argv(cfg: Config) -> list[str]:
-    return ["uvx", "--from", f"dbt-bouncer=={cfg.bouncer_version}", "dbt-bouncer"]
+    return ["uvx", "--python", TOOL_PYTHON, "--from", f"dbt-bouncer=={cfg.bouncer_version}", "dbt-bouncer"]
 
 
 def _bouncer_failure(code: int, baselined: bool) -> str:
@@ -474,8 +483,8 @@ def formatter_tool(cfg: Config) -> list[str]:
     """The pinned formatter. Adopt checks that it installs with this argv shape (scaffold.py dbt_pin_argvs)."""
     v = cfg.sql_formatter_version
     if cfg.sql_formatter == "sqlfmt":
-        return ["uvx", "--from", f"shandy-sqlfmt[jinjafmt]=={v}", "sqlfmt"]
-    return ["uvx", "--from", f"sqlfluff=={v}", "sqlfluff"]
+        return ["uvx", "--python", TOOL_PYTHON, "--from", f"shandy-sqlfmt[jinjafmt]=={v}", "sqlfmt"]
+    return ["uvx", "--python", TOOL_PYTHON, "--from", f"sqlfluff=={v}", "sqlfluff"]
 
 
 def formatter_argv(cfg: Config) -> list[str]:

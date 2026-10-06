@@ -60,9 +60,21 @@ def repo(tmp_path):
 
 
 def wh(repo):
-    return load_module(
+    global WH_GATE_ERROR
+    m = load_module(
         repo / "scripts/scaffold/dbt_warehouse.py", "dbt_warehouse_under_test"
     )
+    WH_GATE_ERROR = m.gates.GateError
+    return m
+
+
+WH_GATE_ERROR = Exception
+
+
+@pytest.fixture(autouse=True)
+def _no_ci_provider(monkeypatch):
+    """A runner that sets SCAFFOLD_WIF_PROVIDER must not change the build tests: each test sets it itself."""
+    monkeypatch.delenv("SCAFFOLD_WIF_PROVIDER", raising=False)
 
 
 def ls_line(
@@ -460,10 +472,12 @@ def test_main_prints_errors_with_the_command_label(repo, monkeypatch, capsys):
 class Mem:
     """A fake warehouse client: relations maps (database, schema, name) to a row count, None for a view."""
 
-    def __init__(self, relations=None, schemas=()):
+    def __init__(self, relations=None, schemas=(), undroppable=()):
         self.relations = dict(relations or {})
         self.names = list(schemas)
         self.dropped = []
+        self.shared = []
+        self.undroppable = set(undroppable)
 
     def exists(self, database, schema, name):
         return (database, schema, name) in self.relations
@@ -475,7 +489,16 @@ class Mem:
         return list(self.names)
 
     def drop_schema(self, database, schema):
+        if schema in self.undroppable:
+            raise WH_GATE_ERROR(
+                f"BigQuery: 403 Access Denied: Dataset {database}:{schema}"
+            )
         self.dropped.append((database, schema))
+
+    def share(self, database, schema, member):
+        self.shared.append((schema, member))
+        if schema not in self.names:
+            self.names.append(schema)
 
 
 def test_duckdb_client_lists_counts_and_drops(repo, tmp_path):
@@ -769,6 +792,149 @@ def test_build_without_base_state_builds_everything_without_defer(repo, capsys):
     )
 
 
+def test_live_prints_the_output_as_it_runs_and_keeps_it(repo, capfd):
+    m = wh(repo)
+    r = m.LIVE(
+        [sys.executable, "-c", "print('1 of 2 OK'); print('2 of 2 OK')"], repo, {}
+    )
+    assert r.returncode == 0
+    assert r.stdout == "1 of 2 OK\n2 of 2 OK\n"
+    assert "1 of 2 OK\n2 of 2 OK\n" in capfd.readouterr().out
+
+
+def test_live_names_a_missing_program(repo):
+    m = wh(repo)
+    r = m.LIVE(["no-such-program-scaffold"], repo, {})
+    assert r.returncode == 127 and "cannot run no-such-program-scaffold" in r.stdout
+
+
+def test_build_runs_the_dbt_steps_through_live_and_ls_through_run(repo):
+    m = wh(repo)
+    run = _build_fake(
+        [ls_line("model.shop.a", schema="analytics_pr_7", mat="incremental")]
+    )
+    live = Fake()
+    client = Mem({("acme-ci", "analytics_pr_7", "a"): 3})
+    cfg, w = m.gates.load_config(repo), m.load_wconfig(repo)
+    assert m.build(repo, cfg, w, "7", run, connect=lambda w: client, live=live) == []
+    assert [
+        next(v for v in ("clone", "build") if v in a) for a, _, _ in live.calls
+    ] == ["clone", "build"]
+    assert not any("clone" in a or "build" in a for a, _, _ in run.calls)
+
+
+def test_build_runs_changed_tests_when_no_model_changed(repo, capsys):
+    m = wh(repo)
+    run = _build_fake([ls_line("test.shop.not_null_a_id", rtype="test", mat="test")])
+    client = Mem()
+    cfg, w = m.gates.load_config(repo), m.load_wconfig(repo)
+    assert m.build(repo, cfg, w, "7", run, connect=lambda w: client) == []
+    out = capsys.readouterr().out
+    assert "no model changed: running 1 changed test(s) against production" in out
+    builds = [a for a, _, _ in run.calls if "build" in a]
+    assert len(builds) == 1
+    for flag in ("--defer", "--favor-state", "--state"):
+        assert flag in builds[0], flag
+    assert not any("clone" in a for a, _, _ in run.calls)
+
+
+# R6, checked 2026-10-06: real `dbt ls` unit_test lines. Neither engine prints config.materialized, and dbt-core
+# also leaves out database and alias.
+UT_V1 = (
+    '{"unique_id": "unit_test.probe.customer_rank.ut_customer_rank", "resource_type": "unit_test",'
+    ' "schema": "analytics_pr_7", "config": {"tags": [], "meta": {}, "enabled": true, "static_analysis": null}}'
+)
+UT_V2 = (
+    '{"alias":"ut_customer_rank","config":{"enabled":true,"static_analysis":"baseline","tags":[]},'
+    '"database":"p2","resource_type":"unit_test","schema":"analytics_pr_7",'
+    '"unique_id":"unit_test.probe.customer_rank.ut_customer_rank"}'
+)
+
+
+@pytest.mark.parametrize(
+    ("line", "database", "alias"),
+    [(UT_V1, "", ""), (UT_V2, "p2", "ut_customer_rank")],
+    ids=["v1", "v2-oss"],
+)
+def test_select_reads_a_unit_test_line_of_both_engines(repo, line, database, alias):
+    m = wh(repo)
+    run = Fake(lines=[ls_line("model.shop.a"), line])
+    nodes = m.select(
+        repo, m.gates.load_config(repo), ".", repo / "p", repo / "state", run
+    )
+    assert nodes[0].unique_id == "model.shop.a" and nodes[0].materialized == "table"
+    assert nodes[1] == m.Node(
+        "unit_test.probe.customer_rank.ut_customer_rank",
+        "unit_test",
+        database,
+        "analytics_pr_7",
+        alias,
+        "unit_test",
+        {},
+    )
+
+
+def test_select_still_refuses_a_model_line_without_materialized(repo):
+    m = wh(repo)
+    line = json.loads(ls_line("model.shop.a"))
+    line["config"] = {"meta": {}}
+    run = Fake(lines=[json.dumps(line)])
+    with pytest.raises(m.gates.GateError, match="config.materialized"):
+        m.select(repo, m.gates.load_config(repo), ".", repo / "p", repo / "state", run)
+
+
+def test_select_refuses_a_unit_test_line_without_unique_id(repo):
+    m = wh(repo)
+    run = Fake(lines=['{"resource_type": "unit_test", "schema": "s"}'])
+    with pytest.raises(m.gates.GateError, match="left out unique_id"):
+        m.select(repo, m.gates.load_config(repo), ".", repo / "p", repo / "state", run)
+
+
+def test_build_runs_a_changed_unit_test_when_no_model_changed(repo, capsys):
+    m = wh(repo)
+    run = _build_fake([UT_V1])
+    cfg, w = m.gates.load_config(repo), m.load_wconfig(repo)
+    assert m.build(repo, cfg, w, "7", run, connect=lambda w: Mem()) == []
+    out = capsys.readouterr().out
+    assert "nothing modified" not in out
+    assert "no model changed: running 1 changed test(s) against production" in out
+    builds = [a for a, _, _ in run.calls if "build" in a]
+    assert len(builds) == 1 and "--defer" in builds[0]
+
+
+def test_test_only_build_shares_the_ci_schema_before_and_the_audit_schema_after(
+    repo, monkeypatch
+):
+    monkeypatch.setenv("SCAFFOLD_WIF_PROVIDER", PROVIDER)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/shop")
+    m = wh(repo)
+    run = _build_fake([ls_line("test.shop.not_null_a_id", rtype="test", mat="test")])
+    client = Mem()
+    shared_before_dbt = []
+
+    def live(argv, cwd, env):
+        shared_before_dbt.extend(s for s, _ in client.shared)
+        client.names.append("analytics_pr_7_dbt_test__audit")  # dbt makes it
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    cfg, w = m.gates.load_config(repo), m.load_wconfig(repo)
+    assert m.build(repo, cfg, w, "7", run, connect=lambda w: client, live=live) == []
+    assert shared_before_dbt == ["analytics_pr_7"]
+    after = [s for s, _ in client.shared[len(shared_before_dbt) :]]
+    assert after == ["analytics_pr_7", "analytics_pr_7_dbt_test__audit"]
+    assert all(member == MEMBER for _, member in client.shared)
+
+
+def test_live_keeps_stdout_and_stderr_of_a_failing_step(repo):
+    m = wh(repo)
+    code = (
+        "import sys; print('out line'); print('err line', file=sys.stderr); sys.exit(2)"
+    )
+    r = m.LIVE([sys.executable, "-c", code], repo, {})
+    assert r.returncode == 2
+    assert "out line" in r.stdout and "err line" in r.stdout
+
+
 def _fake_google(monkeypatch, failure):
     """The dev environment has no google-cloud-bigquery: fake modules, so the error path of BigQueryWarehouse runs
     offline. failure "credentials": Client() fails as it does without credentials. failure "refresh": Client()
@@ -1041,3 +1207,356 @@ def test_the_duckdb_profile_and_client_open_the_same_file(repo):
     assert outputs["ci"]["path"] == outputs["prod"]["path"] == expected
     assert m.adapter_for(cfg).connect(w).path == expected
     assert m.adapter_for(cfg).ci_database(w) == "wh"
+
+
+# v0.4.1 Task 1: the sweep can drop pull request datasets
+
+PROVIDER = "projects/123456789012/locations/global/workloadIdentityPools/ci-pool/providers/github"
+MEMBER = (
+    "principalSet://iam.googleapis.com/projects/123456789012/locations/global/"
+    "workloadIdentityPools/ci-pool/attribute.repository/acme/shop"
+)
+
+
+@pytest.mark.parametrize(
+    ("provider", "member"),
+    [
+        (PROVIDER, MEMBER),
+        ("//iam.googleapis.com/" + PROVIDER, MEMBER),
+        (PROVIDER + "\n", MEMBER),
+        ("", None),
+    ],
+)
+def test_ci_member(repo, provider, member):
+    m = wh(repo)
+    env = {"SCAFFOLD_WIF_PROVIDER": provider, "GITHUB_REPOSITORY": "acme/shop"}
+    assert m.ci_member(env) == member
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "SCAFFOLD_WIF_PROVIDER": "ci@acme.iam.gserviceaccount.com",
+            "GITHUB_REPOSITORY": "acme/shop",
+        },
+        {"SCAFFOLD_WIF_PROVIDER": PROVIDER},  # no GITHUB_REPOSITORY
+    ],
+)
+def test_ci_member_refuses_another_form(repo, env):
+    m = wh(repo)
+    with pytest.raises(
+        m.gates.GateError,
+        match="projects/<number>/locations/global/workloadIdentityPools",
+    ):
+        m.ci_member(env)
+
+
+def test_with_owner_adds_the_entry_once(repo):
+    m = wh(repo)
+    defaults = [{"role": "WRITER", "specialGroup": "projectWriters"}]
+    added = m.with_owner(defaults, MEMBER)
+    assert added == [*defaults, {"role": "OWNER", "iamMember": MEMBER}]
+    assert m.with_owner(added, MEMBER) is None  # already there: no update call
+    reader = [{"role": "READER", "iamMember": MEMBER}]
+    assert m.with_owner(reader, MEMBER) == [
+        *reader,
+        {"role": "OWNER", "iamMember": MEMBER},
+    ]
+
+
+def test_build_shares_every_pull_request_schema_before_and_after_dbt(repo, monkeypatch):
+    monkeypatch.setenv("SCAFFOLD_WIF_PROVIDER", PROVIDER)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/shop")
+    m = wh(repo)
+    run = _build_fake([ls_line("model.shop.a", schema="analytics_pr_7_fin")])
+
+    class AuditMem(Mem):
+        """dbt makes the test audit schema during the build: the second pass must find it."""
+
+        def schemas(self, database):
+            return [*self.names, "analytics_pr_7_dbt_test__audit", "analytics_pr_70"]
+
+    client = AuditMem({("acme-ci", "analytics_pr_7_fin", "a"): 1})
+    errors = m.build(
+        repo,
+        m.gates.load_config(repo),
+        m.load_wconfig(repo),
+        "7",
+        run,
+        connect=lambda w: client,
+    )
+    assert errors == []
+    before = [s for s, _ in client.shared[:2]]
+    assert before == ["analytics_pr_7", "analytics_pr_7_fin"]
+    after = {s for s, _ in client.shared[2:]}
+    assert after == {
+        "analytics_pr_7",
+        "analytics_pr_7_fin",
+        "analytics_pr_7_dbt_test__audit",
+    }
+    # never analytics_pr_70, never production
+    assert all(member == MEMBER for _, member in client.shared)
+
+
+def test_build_shares_after_a_failed_dbt_step(repo, monkeypatch):
+    monkeypatch.setenv("SCAFFOLD_WIF_PROVIDER", PROVIDER)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/shop")
+    m = wh(repo)
+    run = Fake(
+        lines=[ls_line("model.shop.a", schema="analytics_pr_7")],
+        fail={"build": (2, "boom")},
+    )
+    client = Mem()
+    errors = m.build(
+        repo,
+        m.gates.load_config(repo),
+        m.load_wconfig(repo),
+        "7",
+        run,
+        connect=lambda w: client,
+    )
+    assert errors and "dbt build failed" in errors[0]
+    assert ("analytics_pr_7", MEMBER) in client.shared[1:]  # the pass after dbt ran
+
+
+def test_build_without_a_provider_shares_nothing_and_says_so(repo, monkeypatch, capsys):
+    monkeypatch.delenv("SCAFFOLD_WIF_PROVIDER", raising=False)
+    m = wh(repo)
+    run = _build_fake([ls_line("model.shop.a", schema="analytics_pr_7")])
+    client = Mem({("acme-ci", "analytics_pr_7", "a"): 1})
+    assert (
+        m.build(
+            repo,
+            m.gates.load_config(repo),
+            m.load_wconfig(repo),
+            "7",
+            run,
+            connect=lambda w: client,
+        )
+        == []
+    )
+    assert client.shared == []
+    out = capsys.readouterr().out
+    assert "SCAFFOLD_WIF_PROVIDER is not set" in out
+    assert "make scaffold-dbt-cleanup" in out
+
+
+def test_build_refuses_a_bad_provider_before_any_dbt_call(repo, monkeypatch):
+    monkeypatch.setenv("SCAFFOLD_WIF_PROVIDER", "ci@acme.iam.gserviceaccount.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/shop")
+    m = wh(repo)
+    run = _build_fake([])
+    # main prints it as one line
+    with pytest.raises(m.gates.GateError, match="SCAFFOLD_WIF_PROVIDER"):
+        m.build(
+            repo,
+            m.gates.load_config(repo),
+            m.load_wconfig(repo),
+            "7",
+            run,
+            connect=lambda w: Mem(),
+        )
+    assert run.calls == []
+
+
+def test_sweep_drops_the_rest_and_names_a_schema_it_cannot_drop(repo, capsys):
+    m = wh(repo)
+    mem = Mem(
+        schemas=["analytics_pr_3", "analytics_pr_4", "analytics_pr_5"],
+        undroppable={"analytics_pr_4"},
+    )
+    errors = m.sweep(
+        repo,
+        m.gates.load_config(repo),
+        m.load_wconfig(repo),
+        set(),
+        connect=lambda w: mem,
+    )
+    assert [s for _, s in mem.dropped] == ["analytics_pr_3", "analytics_pr_5"]
+    assert len(errors) == 1
+    assert errors[0].startswith("analytics_pr_4: cannot drop it: BigQuery: 403")
+    assert "made in a local run" in errors[0]
+    assert "dropped 2 schema(s)" in capsys.readouterr().out
+
+
+def test_cleanup_drops_the_rest_and_names_a_schema_it_cannot_drop(repo):
+    m = wh(repo)
+    mem = Mem(
+        schemas=["analytics_pr_7", "analytics_pr_7_fin"], undroppable={"analytics_pr_7"}
+    )
+    errors = m.cleanup(
+        repo,
+        m.gates.load_config(repo),
+        m.load_wconfig(repo),
+        "7",
+        connect=lambda w: mem,
+    )
+    assert [s for _, s in mem.dropped] == ["analytics_pr_7_fin"]
+    assert len(errors) == 1 and errors[0].startswith("analytics_pr_7: cannot drop it")
+
+
+def _fake_bigquery_share(monkeypatch, existing):
+    """google-cloud-bigquery is not in the dev environment: fakes for get/create/update_dataset. existing is the
+    access list of a dataset that exists, or None for a missing dataset."""
+    calls = []
+
+    class GoogleAPIError(Exception):
+        pass
+
+    class NotFound(GoogleAPIError):
+        pass
+
+    class AccessEntry:
+        def __init__(self, d):
+            self.d = d
+
+        @classmethod
+        def from_api_repr(cls, d):
+            return cls(dict(d))
+
+        def to_api_repr(self):
+            return dict(self.d)
+
+    class Dataset:
+        def __init__(self, ref):
+            self.ref, self.location, self.access_entries = ref, None, []
+
+    class Client:
+        def __init__(self, **kw):  # BigQueryWarehouse passes project and location
+            pass
+
+        def get_dataset(self, ref):
+            calls.append(("get", ref))
+            if existing is None and not any(c[0] == "create" for c in calls):
+                raise NotFound(ref)
+            ds = Dataset(ref)
+            ds.access_entries = [AccessEntry(e) for e in (existing or [])]
+            return ds
+
+        def create_dataset(self, ds, exists_ok):
+            calls.append(("create", ds.ref, ds.location, exists_ok))
+            return ds
+
+        def update_dataset(self, ds, fields):
+            calls.append(
+                ("update", ds.ref, [e.to_api_repr() for e in ds.access_entries], fields)
+            )
+            return ds
+
+    bq = types.ModuleType("google.cloud.bigquery")
+    bq.AccessEntry, bq.Dataset, bq.Client = AccessEntry, Dataset, Client
+    exc = types.ModuleType("google.api_core.exceptions")
+    exc.NotFound, exc.GoogleAPIError = NotFound, GoogleAPIError
+    auth = types.ModuleType("google.auth.exceptions")
+    auth.GoogleAuthError = type("GoogleAuthError", (Exception,), {})
+    for name, mod in {
+        "google": types.ModuleType("google"),
+        "google.cloud": types.ModuleType("google.cloud"),
+        "google.cloud.bigquery": bq,
+        "google.api_core": types.ModuleType("google.api_core"),
+        "google.api_core.exceptions": exc,
+        "google.auth": types.ModuleType("google.auth"),
+        "google.auth.exceptions": auth,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "existing", [None, [{"role": "OWNER", "specialGroup": "projectOwners"}]]
+)
+def test_bigquery_share_creates_a_missing_dataset_and_adds_the_owner(
+    repo, monkeypatch, existing
+):
+    calls = _fake_bigquery_share(monkeypatch, existing)
+    m = wh(repo)
+    client = m.BigQueryWarehouse(m.load_wconfig(repo))
+    client.share("acme-ci", "analytics_pr_7", MEMBER)
+    creates = [c for c in calls if c[0] == "create"]
+    assert creates == (
+        [("create", "acme-ci.analytics_pr_7", "EU", True)] if existing is None else []
+    )
+    update = [c for c in calls if c[0] == "update"]
+    assert update[-1][2][-1] == {"role": "OWNER", "iamMember": MEMBER}
+    assert update[-1][3] == ["access_entries"]
+
+
+# Task 3 (v0.4.1): a pull request can switch the dbt engine
+
+
+def test_base_states_accepts_a_lock_that_deps_rewrites(repo):
+    """Probe 2 (v0.4.1): the head's engine rewrites the base's lock in the throwaway worktree. That is not stale."""
+    _commit_on_main(repo, {**PACKAGES})
+    m = wh(repo)
+
+    class Rewrites(Fake):
+        def __call__(self, argv, cwd, env):
+            if "deps" in argv:
+                (Path(cwd) / "package-lock.yml").write_text(
+                    "packages: []\nsha1_hash: other\n"
+                )
+            return super().__call__(argv, cwd, env)
+
+    run = Rewrites()
+    cfg = m.gates.load_config(repo)
+    folder = m.write_warehouse_profiles(repo, cfg, m.load_wconfig(repo), ".", "0")
+    states = m.base_states(repo, cfg, {".": folder}, "prod", run)
+    assert states["."] is not None
+
+
+def test_head_deps_run_before_the_base_worktree(repo):
+    """C6: HEAD's dbt_packages exist before base_states, so a matching lock is reused on the first run."""
+    _commit_on_main(repo, {**PACKAGES})
+    m = wh(repo)
+    run = _build_fake([])
+    m.build(
+        repo,
+        m.gates.load_config(repo),
+        m.load_wconfig(repo),
+        "7",
+        run,
+        connect=lambda w: Mem(),
+    )
+    cwds = [Path(cwd) for argv, cwd, _ in run.calls if "deps" in argv]
+    assert cwds and cwds[0] == repo  # the first deps call is at HEAD
+
+
+def test_reuse_packages_falls_back_to_deps_when_the_copy_fails(
+    repo, monkeypatch, tmp_path
+):
+    m = wh(repo)
+    (repo / "dbt_packages/dbt_utils").mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(m.shutil, "copytree", broken)
+    m._reuse_packages(repo, tree, ".")  # no traceback
+    assert not (tree / "dbt_packages").exists()
+
+
+def test_guard_names_every_project_it_skips_for_mesh(repo, capsys):
+    """The parked minor: core has no cross-project ref, but the guard skips it too. Each skipped project gets a line."""
+    _commit_on_main(repo, MESH)
+    m = wh(repo)
+    assert m.guard(repo, m.gates.load_config(repo), m.load_wconfig(repo), Fake()) == []
+    out = capsys.readouterr().out
+    assert (
+        "scaffold-dbt-guard: mkt: skipped: the billed tier does not support dbt mesh"
+        in out
+    )
+    assert (
+        "scaffold-dbt-guard: core: skipped, because another project in this repository"
+        " uses dbt mesh" in out
+    )
+
+
+def test_head_deps_keeps_a_bad_package_file_to_its_project(repo):
+    """A GateError in one project stops that project only, also in the HEAD deps step."""
+    (repo / "packages.yml").write_text("packages: [\n")
+    m = wh(repo)
+    errors = m.guard(repo, m.gates.load_config(repo), m.load_wconfig(repo), Fake())
+    assert len(errors) == 1 and "packages.yml: not valid YAML" in errors[0]

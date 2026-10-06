@@ -2,7 +2,7 @@ SCAFFOLD_LINT_TARGETS += scaffold-dbt-lint
 SCAFFOLD_TYPECHECK_TARGETS += scaffold-dbt-typecheck
 SCAFFOLD_TEST_TARGETS += scaffold-dbt-test
 SCAFFOLD_AUDIT_TARGETS += scaffold-dbt-audit
-SCAFFOLD_DBT := uv run --script scripts/scaffold/dbt_gates.py
+SCAFFOLD_DBT := uv run --python 3.12 --script scripts/scaffold/dbt_gates.py
 .PHONY: scaffold-dbt-lint scaffold-dbt-typecheck scaffold-dbt-test scaffold-dbt-audit scaffold-dbt-bouncer-baseline
 scaffold-dbt-lint: ## {{ sql_formatter }} on changed SQL files
 	@uv run --script scripts/scaffold/inputs.py sql{% for p in dbt_projects %} ':(glob){{ '' if p == '.' else p ~ '/' }}**/*.sql'{% endfor %}
@@ -20,7 +20,7 @@ scaffold-dbt-bouncer-baseline: ## Once, at adopt: write each project's .dbt-boun
 	$(SCAFFOLD_DBT) bouncer-baseline
 {%- if dbt_billed_tier | default(false) %}
 SCAFFOLD_TEST_TARGETS += scaffold-dbt-guard
-SCAFFOLD_DBT_WAREHOUSE := uv run{% if dbt_adapter == 'duckdb' %} --with duckdb{% endif %} --script scripts/scaffold/dbt_warehouse.py
+SCAFFOLD_DBT_WAREHOUSE := uv run --python 3.12{% if dbt_adapter == 'duckdb' %} --with duckdb{% endif %} --script scripts/scaffold/dbt_warehouse.py
 .PHONY: scaffold-dbt-guard scaffold-dbt-warehouse scaffold-dbt-cleanup scaffold-dbt-sweep
 scaffold-dbt-guard: ## the billed build writes only into the pull request's schemas (free: parse only)
 	@uv run --script scripts/scaffold/inputs.py dbt-projects{% for p in dbt_projects %} '{{ '' if p == '.' else p ~ '/' }}dbt_project.yml'{% endfor %}

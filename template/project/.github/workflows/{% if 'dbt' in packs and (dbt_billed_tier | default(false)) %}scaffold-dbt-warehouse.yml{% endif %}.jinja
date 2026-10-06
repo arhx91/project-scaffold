@@ -34,6 +34,8 @@ jobs:
       - name: Build the changed models in the pull request's schemas
         env:
           SCAFFOLD_PR: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
+          # the build makes the repository's principalSet an owner of each pull request dataset, so the sweep can drop it
+          SCAFFOLD_WIF_PROVIDER: {% raw %}${{ vars.SCAFFOLD_WIF_PROVIDER }}{% endraw %}
         run: make scaffold-dbt-warehouse
   cleanup:
     if: {% raw %}github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'{% endraw %}

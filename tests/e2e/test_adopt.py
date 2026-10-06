@@ -281,8 +281,8 @@ def test_adopt_refuses_dbt_pins_that_do_not_install_before_any_change(tmp_path):
     r = _adopt(tmp_path, fx, answers)
     assert r.returncode == 2, r.stdout + r.stderr
     assert (
-        "the dbt pins do not install: uvx --from dbt-core==1.12.5 --with dbt-databricks==1.12.0"
-        in r.stderr
+        "the dbt pins do not install: uvx --python 3.12 --from dbt-core==1.12.5"
+        " --with dbt-databricks==1.12.0" in r.stderr
     )
     assert (
         "dbt-core" in r.stderr.split("failed (exit", 1)[1]

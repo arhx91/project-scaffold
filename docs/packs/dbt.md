@@ -112,7 +112,7 @@ A `-- noqa: enable=...` line needs no reason.
 | Question | What it decides |
 |---|---|
 | `dbt_projects` | The dbt project folders, relative to the repository root. `.` is the root. |
-| `orchestration` | Who runs the dbt jobs. This release has one choice: `self-hosted`. dbt platform jobs ship in v0.4.1. |
+| `orchestration` | Who runs the dbt jobs. This release has one choice: `self-hosted`. dbt platform jobs ship in v0.4.2. |
 | `engine` | `v1` (dbt-core with an adapter package) or `v2-oss` (dbt-oss). v2-oss has no postgres or fabric adapter, and it cannot resolve the cross-project refs of a Mesh project. |
 | `dbt_adapter` | bigquery, snowflake, databricks, postgres, fabric or duckdb. |
 | `dbt_version` | The exact dbt version: 1.x on v1, 2.x on v2-oss. |
@@ -231,13 +231,13 @@ The build runs these steps for each dbt project, in the order of each `dependenc
 4. The relation guard. Each selected relation must land in the pull request's schemas.
 5. The production check. Each parent outside the selection must exist in production. A missing parent fails with `production relation <name> does not exist: deploy the base branch first (the build defers to production)`.
 6. The clone, on engine v1 only. `dbt clone` copies the selected incremental models that production already has.
-7. The build. `dbt build --select state:modified+ --defer --favor-state` builds and tests the selection. A project that is new on the branch builds every node without `--defer`.
+7. The build. `dbt build --select state:modified+ --defer --favor-state` builds and tests the selection. A project that is new on the branch builds every node without `--defer`. The workflow log shows dbt's output of the clone and the build.
 8. The presence check. Each table, incremental model, snapshot and seed in the selection must have rows. On BigQuery, the check reads the row count from the table metadata, so it runs no query.
 
 - Proves: each changed model and each model downstream of it builds against the production state. Its dbt tests pass. Each relation lands only in the pull request's schemas, and a built table is not empty.
-- Does not prove: the run time or the cost of the production run at full data volume. It also does not prove the result on another adapter, or the models that the change does not select. A pull request that changes only a test, and no model, counts as nothing modified, so the changed test does not run in the warehouse.
+- Does not prove: the run time or the cost of the production run at full data volume. It also does not prove the result on another adapter, or the models that the change does not select.
 
-A pull request that changes no model passes. The build then prints `scaffold-dbt-build: <project>: nothing modified`, and it sends no query. A failed step in the build of one project stops that project, and the other projects still build. Some failures come before the projects, and they stop the whole run. These are the parse of the production state, the mesh refusal and the connection to the warehouse.
+A pull request that changes no model and no test passes. The build then prints `scaffold-dbt-build: <project>: nothing modified`, and it sends no query. A pull request that changes only tests or unit tests runs them against production, with `--defer --favor-state`. The build then prints `scaffold-dbt-build: <project>: no model changed: running <n> changed test(s) against production`, and it builds no model. A failed step in the build of one project stops that project, and the other projects still build. Some failures come before the projects, and they stop the whole run. These are the parse of the production state, the mesh refusal and the connection to the warehouse.
 
 ### The answers of the billed tier
 
@@ -265,14 +265,17 @@ Here is a file with the six answers, for one dbt project at the repository root:
 
 ### The CI identity
 
-The workflow logs in to Google Cloud without a stored key. GitHub gives the job a short-lived token, and Google's workload identity federation exchanges it for access to BigQuery. The scaffold cannot grant or check these rights from the repository. Your team grants them in Google Cloud. These steps follow the README of `google-github-actions/auth`. This project has not tested them yet. The release check of v0.4.0 tests them (decision 0008-5).
+The workflow logs in to Google Cloud without a stored key. GitHub gives the job a short-lived token, and Google's workload identity federation exchanges it for access to BigQuery. The scaffold cannot grant or check these rights from the repository. Your team grants them in Google Cloud. These steps follow the README of `google-github-actions/auth`. The release check of v0.4.0 ran them on a sandbox project. v0.4.1 fixed what it found (decision 0009).
 
 1. Create a separate GCP project for CI. This is recommended, because the CI cost and the pull request datasets then stay apart from production. Put its name in `dbt_ci_database`. The nightly sweep of a repository works on the whole CI project. So give each repository its own CI project, or its own production schema names.
-2. Create a workload identity pool and a provider for GitHub Actions. Map the GitHub claim `repository` to the attribute `attribute.repository`.
-3. Give the provider an attribute condition that admits only your repository, for example `assertion.repository == '<owner>/<repo>'`. Without this condition, any GitHub repository can use the pool.
-4. Grant the role BigQuery User on the CI project to the `principalSet` of your repository in that pool.
-5. Grant the role BigQuery Data Viewer on each production dataset to the same `principalSet`.
-6. Set the repository variable `SCAFFOLD_WIF_PROVIDER` to the full name of the provider. The form is `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+2. Enable the Security Token Service API (`sts.googleapis.com`) in the project that holds the pool. Keyless login needs it.
+3. Create a workload identity pool and a provider for GitHub Actions. Map the GitHub claim `repository` to the attribute `attribute.repository`.
+4. Give the provider an attribute condition that admits only your repository, for example `assertion.repository == '<owner>/<repo>'`. Without this condition, any GitHub repository can use the pool.
+5. Grant the role BigQuery User on the CI project to the `principalSet` of your repository in that pool.
+6. Grant the role BigQuery Data Viewer on each production dataset to the same `principalSet`. Add it to the dataset's access list as a READER entry with `iamMember: <principalSet>`. For example, save the list with `bq show --format=prettyjson`, edit its `access` list, and apply it with `bq update --source <file> <project>:<dataset>`. `bq add-iam-policy-binding` on a dataset can fail with `This feature requires allowlisting`.
+7. Set the repository variable `SCAFFOLD_WIF_PROVIDER` to the full name of the provider. The form is `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+
+The build makes the `principalSet` an OWNER of each pull request dataset. The nightly sweep runs as another member of the same set, so it can drop the dataset. No grant is necessary for this. The workflow passes `SCAFFOLD_WIF_PROVIDER` to the build, and the build makes the `principalSet` from it and from the repository name. A value in another form stops the build before any dbt command, and the message shows the expected form.
 
 The identity reads production and writes only the pull request datasets. The warehouse egress record names the CI identity: the `principalSet` of the pool and the variable `SCAFFOLD_WIF_PROVIDER`. It also names the two grants: BigQuery User on the CI project and BigQuery Data Viewer on each production dataset. The team checks the grants against this record.
 
@@ -289,11 +292,11 @@ A pull request from a fork or from Dependabot gets no warehouse credentials. For
 
 `make scaffold-dbt-guard` is a free gate, and `make scaffold-ci` runs it. It parses the base branch and the change, and it runs `dbt ls` with the CI target. It never connects to the warehouse. It uses the pull request number 0, because only the shape of the schema names matters. A relation outside the pull request's schemas fails with `<project>: <type> <node> writes to <database>.<schema>, outside the pull request's schemas`. The guard also fails on on-demand billing without a cost limit. Without a change to a model, it prints `nothing modified` and passes.
 
-`make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request. To run it on your own machine, log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project.
+`make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request. To run it on your own machine, log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project. A local run creates the pull request datasets under your own account, and the nightly sweep cannot drop them. The build prints a note about this. Drop them with `make scaffold-dbt-cleanup` and the same `SCAFFOLD_PR`. If you run the build locally before CI builds the same pull request, CI cannot use your datasets and fails with a 403. Drop your datasets first.
 
 ### Cleanup and the sweep
 
-When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave datasets, and the nightly sweep drops them. The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete.
+When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave datasets, and the nightly sweep drops them. The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete. If the cleanup or the sweep cannot drop a dataset, it names the dataset, drops the others, and fails. A dataset that a person made in a local run is an example.
 
 ### Turn the billed tier on
 
@@ -306,6 +309,7 @@ At adopt, `/scaffold:adopt` asks once whether to turn the billed tier on, and th
 5. Review the branch, and commit it.
 6. Grant the CI identity its rights.
 7. Set the repository variable `SCAFFOLD_WIF_PROVIDER`.
+8. For a sqlfluff team only. If the answers change `dbt_adapter`, set `dialect` in your `.sqlfluff` to the new adapter. The update does not change that file, because your team owns it.
 
 The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the files of the billed tier: the two workflows, `scripts/scaffold/dbt_warehouse.py` and the new targets in `scaffold.mk`. Then the script writes the warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`, with the status "proposed". The run does not repeat the one-time steps of the pack: no rebaseline, no seed files, no bouncer baselines and no add-pack record. It refreshes the pre-commit `exclude` as add-pack does. The checks and the rollback are those of add-pack. Exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record was not written. It prints no list of steps left, and the message names how to leave the branch. A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the six answers of the billed tier, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
 
@@ -363,9 +367,13 @@ A legacy snapshot sets `target_schema`. dbt then writes the snapshot to that fix
 
 The presence check counts only tables, incremental models, snapshots and seeds. A view or an ephemeral model has no stored row count. A count query on a BigQuery view scans the view, and BigQuery bills that scan. So presence skips views and ephemeral models, and it prints how many it skipped. An empty view passes. A table that is empty on purpose sets `meta: {scaffold_allow_empty: "<reason>"}`.
 
+### Why did the guard fail with "an engine change?" on v0.4.0?
+
+In v0.4.0, the guard and the build required every node of `dbt ls` to have its database, alias and `config.materialized`. A unit test lacks some of these keys on both engines. dbt-core prints no database, alias or `config.materialized` for it, and dbt-oss prints no `config.materialized`. So a selection with a unit test failed with `dbt ls left out ... (an engine change?)`. Update to v0.4.1. It accepts a unit test with only `unique_id` and `resource_type`, and every other node keeps the strict check (decision 0009-8).
+
 ### Why does v2-oss rebuild my incremental models?
 
-In a probe on DuckDB, `dbt clone` failed on engine v2-oss. On BigQuery, this is not tested yet. So on v2-oss, the build skips the clone step, and a changed incremental model builds in full in the pull request's schemas. The build says so: `engine v2-oss has no dbt clone: incremental models build in full`. That build scans the full model, and on on-demand billing the byte cap applies to it. On engine v1, the build clones the production table first. On BigQuery, a real table clone is expected, and the release check of v0.4.0 checks it (decision 0008, A33).
+In a probe on DuckDB, `dbt clone` failed on engine v2-oss. On BigQuery, this is not tested yet. So on v2-oss, the build skips the clone step, and a changed incremental model builds in full in the pull request's schemas. The build says so: `engine v2-oss has no dbt clone: incremental models build in full`. That build scans the full model, and on on-demand billing the byte cap applies to it. On engine v1, the build clones the production table first. The release check of v0.4.0 showed a real table clone on BigQuery, with 0 bytes billed (decision 0009).
 
 ### What if adopt with v2-oss fails on a lock that dbt-core wrote?
 
@@ -376,14 +384,24 @@ dbt-oss rewrites a `package-lock.yml` that dbt-core wrote. Adopt then stops at t
 3. Run `make scaffold-dbt-bouncer-baseline`.
 4. Commit each `.dbt-bouncer-baseline.json`.
 
+### Can a pull request switch the dbt engine?
+
+Yes, since v0.4.1. Change the answers `engine`, `dbt_version` and `dbt_adapter_version` with copier, as the header of `scripts/scaffold/dbt.yml` says. For example, to switch to v2-oss:
+
+```bash
+copier update -a .copier-answers.scaffold.yml --trust --defaults --vcs-ref v<version> -d engine=v2-oss -d dbt_version=2.0.5 -d dbt_adapter_version=
+```
+
+`v<version>` is the template release of your project, the `_commit` value in `.copier-answers.scaffold.yml`. `--vcs-ref` keeps that template version, so the pull request holds only the engine switch. This run has no preview and no rollback (decision 0008, A36). Copier refuses a tree with uncommitted changes, so commit your work first. The engine keys in `dbt.yml` then change with the answers. Then run `dbt deps` with the new engine, and commit the lock that it writes, in the same pull request. dbt-core and dbt-oss write the lock in different forms for the same package versions. The guard and the build parse the base branch with the engine of your branch. In that worktree, they accept the lock that the new engine writes, because the worktree is thrown away after the parse. The lock checks of your branch stay as they are.
+
 ### Can I use Databricks, Snowflake or Fabric?
 
 Not yet for the billed tier. The free gates work on these adapters. The billed tier refuses them with `the billed tier supports bigquery in this release (duckdb for tests), not <adapter>`. A later release adds one adapter at a time, after a test account exists for it (decision 0008-4).
 
 ### Can I use the billed tier with dbt Mesh?
 
-Not in v0.4.0. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run. If a project gets cross-project refs after the billed tier is on, the guard skips with the note `scaffold-dbt-guard: <project>: skipped: the billed tier does not support dbt mesh (cross-project refs) in this release`. So `make scaffold-ci` still passes. The build refuses with `<project>: the billed tier does not support dbt mesh (cross-project refs) in this release: the free gates still run`.
+Not in v0.4.0 or v0.4.1. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run. If a project gets cross-project refs after the billed tier is on, the guard skips with the note `scaffold-dbt-guard: <project>: skipped: the billed tier does not support dbt mesh (cross-project refs) in this release`. The guard prints one line for each project. Each other project gets the line `scaffold-dbt-guard: <project>: skipped, because another project in this repository uses dbt mesh`. So `make scaffold-ci` still passes. The build refuses with `<project>: the billed tier does not support dbt mesh (cross-project refs) in this release: the free gates still run`.
 
 ### `uvx` fails to install dbt on my machine. Why?
 
-`uvx` takes the first Python that it finds. On some machines that is a very new Python, for example 3.14. Some dependencies of dbt have no wheels for it yet, so the install fails to resolve. Set `UV_PYTHON=3.12` in your shell, and run the command again. A later release pins the Python in the tools.
+Without a pin, `uvx` takes the first Python that it finds. On some machines that is a very new Python, for example 3.14. Some dependencies of dbt have no wheels for it yet, so the install fails to resolve. Since v0.4.1, every dbt tool and every dbt script of the pack runs on Python 3.12 (`uvx --python 3.12` and `uv run --python 3.12`). On an older release, set `UV_PYTHON=3.12` in your shell, and run the command again.
