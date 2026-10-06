@@ -80,6 +80,8 @@ def test_lint_with_sqlfmt_accepts_a_package_macro(tmp_path):
     sh(
         [
             "uvx",
+            "--python",
+            "3.12",
             "--from",
             f"shandy-sqlfmt[jinjafmt]=={SQLFMT_ANSWERS['sql_formatter_version']}",
             "sqlfmt",

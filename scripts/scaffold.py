@@ -30,6 +30,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 PACKS_DIR = ROOT / "template/packs"
 PINS = yaml.safe_load((ROOT / "template/pins.yml").read_text())
+DBT_TOOL_PYTHON = "3.12"  # dbt_gates.TOOL_PYTHON: the parity test keeps them equal
 COPIER = "copier@" + PINS["copier_version"]["default"]
 DEFAULT_SRC = "gh:arhx91/project-scaffold"
 # plugin version = template version: the installed plugin renders and updates to its own tag
@@ -166,7 +167,7 @@ def dbt_errors(answers: dict) -> list[str]:
         errors.append(f"engine v2-oss has no {adapter} adapter")
     orchestration = answers.get("orchestration", "self-hosted")
     if orchestration != "self-hosted":
-        errors.append(f"orchestration {orchestration} ships in v0.4.1")
+        errors.append(f"orchestration {orchestration} ships in v0.4.2")
     projects = answers.get("dbt_projects", ["."])
     if not isinstance(projects, list) or not projects:
         errors.append("dbt_projects needs at least one folder")
@@ -769,13 +770,22 @@ def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
     bouncer_argv and formatter_tool (parity test), with --version: uvx resolves and installs it, and runs nothing.
     `mesh`: the gates add dbt-loom on v1 (plan F6)."""
     if answers.get("engine") == "v2-oss":
-        dbt = ["uvx", "--from", f"dbt-oss=={answers['dbt_version']}", "dbt"]
+        dbt = [
+            "uvx",
+            "--python",
+            DBT_TOOL_PYTHON,
+            "--from",
+            f"dbt-oss=={answers['dbt_version']}",
+            "dbt",
+        ]
     else:
         loom = (
             ["--with", f"dbt-loom=={PINS['dbt_loom_pin']['default']}"] if mesh else []
         )
         dbt = [
             "uvx",
+            "--python",
+            DBT_TOOL_PYTHON,
             "--from",
             f"dbt-core=={answers['dbt_version']}",
             "--with",
@@ -785,15 +795,31 @@ def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
         ]
     bouncer = [
         "uvx",
+        "--python",
+        DBT_TOOL_PYTHON,
         "--from",
         f"dbt-bouncer=={answers['dbt_bouncer_version']}",
         "dbt-bouncer",
     ]
     v = answers["sql_formatter_version"]
     if answers.get("sql_formatter") == "sqlfmt":
-        formatter = ["uvx", "--from", f"shandy-sqlfmt[jinjafmt]=={v}", "sqlfmt"]
+        formatter = [
+            "uvx",
+            "--python",
+            DBT_TOOL_PYTHON,
+            "--from",
+            f"shandy-sqlfmt[jinjafmt]=={v}",
+            "sqlfmt",
+        ]
     else:
-        formatter = ["uvx", "--from", f"sqlfluff=={v}", "sqlfluff"]
+        formatter = [
+            "uvx",
+            "--python",
+            DBT_TOOL_PYTHON,
+            "--from",
+            f"sqlfluff=={v}",
+            "sqlfluff",
+        ]
     return [[*argv, "--version"] for argv in (dbt, bouncer, formatter)]
 
 
@@ -2505,7 +2531,9 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
             "- CI identity: the workload identity pool's `principalSet` for this repository (the repository"
             f" variable `SCAFFOLD_WIF_PROVIDER`). Grant it BigQuery User on `{ci}` and BigQuery Data Viewer on"
             f" each production dataset ({prod}). The team grants this in the cloud project: the scaffold cannot"
-            " enforce it from the repository."
+            " enforce it from the repository. The build makes this principalSet an OWNER of each pull request"
+            " dataset, so the nightly sweep, which runs as another member of the set, can drop it. This needs no"
+            " other grant."
         )
     else:
         identity = "- CI identity: none. DuckDB runs on the runner itself (tests only)."
@@ -2554,7 +2582,6 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
             "## Consequences accepted",
             "",
             "- Each pull request that changes a model costs warehouse time.",
-            "- `engine: v2-oss` with BigQuery keyless login is unverified until a release check confirms it.",
             "",
         ]
     )

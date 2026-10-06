@@ -709,7 +709,7 @@ def test_base_branch_validation_matches_copier(tmp_path, value):
             {"engine": "v2-oss", "dbt_adapter": "fabric", "dbt_version": "2.0.5"},
             "engine v2-oss has no fabric adapter",
         ),
-        ({"orchestration": "platform"}, "orchestration platform ships in v0.4.1"),
+        ({"orchestration": "platform"}, "orchestration platform ships in v0.4.2"),
         (
             {"dbt_projects": ["../x"]},
             "dbt_projects entries are relative folders inside the repo",
@@ -869,9 +869,9 @@ def test_billed_errors_pass_valid_answers_and_an_off_tier():
     assert sc.billed_errors(off) == []  # presence sibling
 
 
-def test_orchestration_message_names_v0_4_1():
+def test_orchestration_message_names_v0_4_2():
     answers = {**BASE_ANSWERS, **DBT_ANSWERS, "orchestration": "dbt-platform"}
-    assert "orchestration dbt-platform ships in v0.4.1" in sc.validate(answers)
+    assert "orchestration dbt-platform ships in v0.4.2" in sc.validate(answers)
 
 
 def test_v2_oss_adapters_are_dbt_adapters():
@@ -3731,7 +3731,7 @@ def test_dbt_pin_refusal_names_the_resolver_text_and_the_fix():
     run = PinRunner(fail={"dbt-databricks==1.12.0": (1, UV_NO_SOLUTION)})
     err = sc.dbt_pin_refusal({**DBT_ANSWERS, **DATABRICKS_1_12_0}, run=run)
     assert err.startswith(
-        "the dbt pins do not install: uvx --from dbt-core==1.12.5 --with dbt-databricks==1.12.0 dbt --version"
+        "the dbt pins do not install: uvx --python 3.12 --from dbt-core==1.12.5 --with dbt-databricks==1.12.0 dbt --version"
         " failed (exit 1):"
     )
     assert "depends on dbt-core>=1.11.2,<1.11.9" in err
@@ -3747,6 +3747,8 @@ def test_dbt_pin_refusal_resolves_dbt_bouncer_and_the_formatter():  # presence s
     assert run.calls == [
         [
             "uvx",
+            "--python",
+            "3.12",
             "--from",
             "dbt-core==1.12.5",
             "--with",
@@ -3754,8 +3756,24 @@ def test_dbt_pin_refusal_resolves_dbt_bouncer_and_the_formatter():  # presence s
             "dbt",
             "--version",
         ],
-        ["uvx", "--from", "dbt-bouncer==4.0.0", "dbt-bouncer", "--version"],
-        ["uvx", "--from", "sqlfluff==4.3.0", "sqlfluff", "--version"],
+        [
+            "uvx",
+            "--python",
+            "3.12",
+            "--from",
+            "dbt-bouncer==4.0.0",
+            "dbt-bouncer",
+            "--version",
+        ],
+        [
+            "uvx",
+            "--python",
+            "3.12",
+            "--from",
+            "sqlfluff==4.3.0",
+            "sqlfluff",
+            "--version",
+        ],
     ]
 
 
@@ -3770,7 +3788,15 @@ def test_dbt_pin_refusal_resolves_dbt_oss_and_sqlfmt_alone():
         "sql_formatter_version": "9.9.9",
     }
     err = sc.dbt_pin_refusal(answers, run=run)
-    assert run.calls[0] == ["uvx", "--from", "dbt-oss==2.0.5", "dbt", "--version"]
+    assert run.calls[0] == [
+        "uvx",
+        "--python",
+        "3.12",
+        "--from",
+        "dbt-oss==2.0.5",
+        "dbt",
+        "--version",
+    ]
     assert "shandy-sqlfmt[jinjafmt]==9.9.9 sqlfmt --version failed (exit 1)" in err
     assert "no version 9.9.9" in err
 
@@ -3782,6 +3808,8 @@ def test_dbt_pin_refusal_resolves_dbt_loom_for_a_mesh():
     loom = f"dbt-loom=={sc.PINS['dbt_loom_pin']['default']}"
     assert run.calls[0] == [
         "uvx",
+        "--python",
+        "3.12",
         "--from",
         "dbt-core==1.12.5",
         "--with",
@@ -5156,8 +5184,15 @@ def test_the_egress_record_names_the_ci_identity_and_its_open_decision():
         "BigQuery Data Viewer on each production dataset (`acme-prod.analytics`)",
         "## Open team decisions",
         "- Whether `scaffold-dbt-warehouse` becomes a required status check on `main`. Open.",
+        # C1: the OWNER entry lets the sweep drop what the build made
+        (
+            "The build makes this principalSet an OWNER of each pull request dataset,"
+            " so the nightly sweep, which runs as another member of the set, can drop it."
+            " This needs no other grant."
+        ),
     ):
         assert fact in text, fact
+    assert "unverified" not in text  # the v2-oss line is gone
     duckdb = {**answers, "dbt_adapter": "duckdb", "dbt_adapter_version": "1.10.0"}
     neutral = sc.warehouse_record(duckdb, "0007", "2026-10-05")
     assert "principalSet" not in neutral and "- CI identity: none." in neutral

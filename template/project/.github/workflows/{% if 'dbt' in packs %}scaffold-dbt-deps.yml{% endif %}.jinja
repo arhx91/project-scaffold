@@ -32,7 +32,7 @@ jobs:
           # a weekly job gains little from a cache, and a job that can push restores none (decision 0007)
           enable-cache: false
       - name: dbt deps --upgrade in every project (the exact pins of scripts/scaffold/dbt.yml)
-        run: uv run --script scripts/scaffold/dbt_gates.py deps-upgrade --report "$RUNNER_TEMP/dbt-updates.md"
+        run: uv run --python 3.12 --script scripts/scaffold/dbt_gates.py deps-upgrade --report "$RUNNER_TEMP/dbt-updates.md"
       - name: Open or refresh the pull request when a lock changed
         env:
           GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}

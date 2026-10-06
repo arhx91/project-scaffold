@@ -6,7 +6,7 @@
       - id: scaffold-dbt-lint
         name: sqlfluff on staged SQL (scaffold pin)
         language: system
-        entry: uv run --script scripts/scaffold/dbt_gates.py lint-files
+        entry: uv run --python 3.12 --script scripts/scaffold/dbt_gates.py lint-files
         types: [sql]
 {%- if '.' not in dbt_projects %}
         files: ^({% for p in dbt_projects %}{{ p | replace('.', '\\.') }}/{{ '|' if not loop.last }}{% endfor %})

@@ -11,7 +11,7 @@ orchestration:
   type: str
   choices: [self-hosted]
   default: self-hosted
-  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler (dbt platform jobs ship in v0.4.1)"
+  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler (dbt platform jobs ship in v0.4.2)"
   when: "{{ 'dbt' in packs }}"
 engine:
   type: str

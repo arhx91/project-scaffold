@@ -217,7 +217,8 @@ def test_the_warehouse_workflow_builds_same_repo_pull_requests_and_cleans_up_on_
     runs = [s.get("run", "") for s in build["steps"]]
     assert runs[-1] == "make scaffold-dbt-warehouse"
     assert build["steps"][-1]["env"] == {
-        "SCAFFOLD_PR": "${{ github.event.pull_request.number }}"
+        "SCAFFOLD_PR": "${{ github.event.pull_request.number }}",
+        "SCAFFOLD_WIF_PROVIDER": "${{ vars.SCAFFOLD_WIF_PROVIDER }}",
     }
     checkout = build["steps"][0]
     assert checkout["with"]["fetch-depth"] == 0
@@ -950,11 +951,31 @@ def test_the_deps_workflow_runs_deps_upgrade_through_the_gate_script(dbt_proj):
     runs = [s.get("run", "") for s in steps]
     assert any(
         r.strip()
-        == 'uv run --script scripts/scaffold/dbt_gates.py deps-upgrade --report "$RUNNER_TEMP/dbt-updates.md"'
+        == "uv run --python 3.12 --script scripts/scaffold/dbt_gates.py deps-upgrade"
+        ' --report "$RUNNER_TEMP/dbt-updates.md"'
         for r in runs
     )
     # the pins live in dbt.yml, read by the script
     assert not any("uvx --from" in r for r in runs)
+
+
+@pytest.mark.parametrize("which", ["dbt_proj", "billed_proj"])
+def test_every_dbt_script_line_pins_the_python(which, request):
+    """C7 (v0.4.1, R27): every dbt script runs on the Python of the dbt tools."""
+    project = request.getfixturevalue(which)
+    files = [
+        project / "scaffold.mk",
+        project / ".pre-commit-config.yaml",
+        *sorted((project / ".github/workflows").glob("*.yml")),
+    ]
+    lines = [
+        (f.name, ln)
+        for f in files
+        for ln in f.read_text().splitlines()
+        if "scripts/scaffold/dbt_" in ln
+    ]
+    assert len(lines) >= 3, lines
+    assert [x for x in lines if "--python 3.12" not in x[1]] == []
 
 
 def test_the_deps_workflow_opens_the_pr_before_it_touches_the_issue(dbt_proj):

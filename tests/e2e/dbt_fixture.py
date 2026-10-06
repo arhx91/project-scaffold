@@ -91,6 +91,8 @@ def _lock(project: Path, name: str) -> None:
         r = subprocess.run(
             [
                 "uvx",
+                "--python",
+                "3.12",
                 "--from",
                 f"dbt-core=={pins['dbt_version']}",
                 "--with",
@@ -224,8 +226,12 @@ def warehouse_project(
     root: Path, path: str = ".", name: str = "shop", packages: bool = False
 ) -> None:
     """Probe P1 to P5 shape: a seed referenced with ref() (a source over a seed has no
-    DAG link), a view, a table and an incremental model. Synthetic data only."""
+    DAG link), a view, a table and an incremental model. Synthetic data only.
+    packages=True adds dbt_utils and its lock."""
     _write(root / path, WAREHOUSE_FILES)
+    if packages:
+        (root / path / "packages.yml").write_text(DBT_UTILS)
+        _lock(root / path, name)
 
 
 def billed_duckdb(tmp_path: Path) -> dict:
@@ -248,6 +254,30 @@ def dbt_cmd(engine: str) -> list[str]:
     ]
 
 
+ENGINE_KEYS = {
+    "v1": {"engine": "v1", "dbt_version": "1.12.5", "adapter_version": "1.11.0"},
+    "v2-oss": {"engine": "v2-oss", "dbt_version": "2.0.5", "adapter_version": ""},
+}
+
+
+def switch_engine(fx: Path, engine: str) -> None:
+    """What a team commits to switch the engine: the engine keys in dbt.yml, and the lock that the new engine's
+    dbt deps writes (probe 2: same versions, another format)."""
+    cfg = fx / "scripts/scaffold/dbt.yml"
+    keys = ENGINE_KEYS[engine]
+    out = []
+    for line in cfg.read_text().splitlines():
+        key = line.split(":", 1)[0]
+        out.append(f'{key}: "{keys[key]}"' if key in keys else line)
+    cfg.write_text("\n".join(out) + "\n")
+    with tempfile.TemporaryDirectory() as profiles:
+        Path(profiles, "profiles.yml").write_text(
+            "shop:\n  target: ci\n  outputs:\n    ci: {type: duckdb, path: ':memory:', threads: 1}\n"
+        )
+        sh([*dbt_cmd(engine), "deps", "--profiles-dir", profiles], fx)
+    sh(["git", "commit", "-qam", f"switch the engine to {engine}"], fx)
+
+
 def build_production(fx: Path, tmp_path: Path, engine: str) -> None:
     """Production as of the base branch: seed and build into schema analytics of
     wh.duckdb."""
@@ -262,7 +292,13 @@ def build_production(fx: Path, tmp_path: Path, engine: str) -> None:
     profiles = {"shop": {"target": "prod", "outputs": {"prod": out}}}
     (prof / "profiles.yml").write_text(yaml.safe_dump(profiles))
     sh(["git", "switch", "-q", "main"], fx)
-    for verb in ("seed", "build"):
+    # _lock writes the lock and installs nothing: dbt refuses to build undeclared packages
+    verbs = (
+        ("deps", "seed", "build")
+        if (fx / "packages.yml").is_file()
+        else ("seed", "build")
+    )
+    for verb in verbs:
         sh([*dbt_cmd(engine), verb, "--profiles-dir", prof, "--target", "prod"], fx)
     sh(["git", "switch", "-q", "feature"], fx)
 

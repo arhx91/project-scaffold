@@ -327,6 +327,36 @@ def test_typecheck_fails_on_a_lock_that_deps_rewrote(repo):
     ]
 
 
+def test_ensure_deps_accepts_a_rewrite_only_when_asked(repo):
+    """v0.4.1 probe 2: the base worktree of the billed tier accepts the lock that the
+    head's engine writes."""
+    project(repo, ".", "jaffle", packages=True)
+    lock = repo / "package-lock.yml"
+    lock.write_text("packages: []\nsha1_hash: old\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+    def rewriting(argv, cwd, env):
+        if "deps" in argv:
+            lock.write_text("packages: []\nsha1_hash: new\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    g = gates(repo)
+    cfg = _cfg(g, ["."])
+    profiles = g.write_profiles(repo, cfg)
+    assert "the lock is stale" in g.ensure_deps(repo, cfg, ".", profiles, rewriting)[0]
+    subprocess.run(["git", "checkout", "--", "package-lock.yml"], cwd=repo, check=True)
+    assert g.ensure_deps(repo, cfg, ".", profiles, rewriting, accept_rewrite=True) == []
+
+
+def test_yaml_names_a_date_that_does_not_exist(repo):
+    g = gates(repo)
+    f = repo / "packages.yml"
+    # PyYAML: a ValueError, not a YAMLError
+    f.write_text("packages:\n  - package: x/y\n    version: 2001-02-30\n")
+    with pytest.raises(g.GateError, match="not valid YAML"):
+        g._yaml(f)
+
+
 def test_audit_skips_a_project_without_packages(repo, capsys):
     project(repo, ".", "jaffle")
     assert gates(repo).audit(repo, _cfg(gates(repo), ["."]), run=Fake()) == []
@@ -698,6 +728,8 @@ def test_dbt_argv_v2_oss_uses_dbt_oss_alone(repo):
         _cfg(g, ["."], engine="v2-oss", dbt_version="2.0.5"), mesh=True
     ) == [
         "uvx",
+        "--python",
+        "3.12",
         "--from",
         "dbt-oss==2.0.5",
         "dbt",
@@ -723,6 +755,20 @@ def test_main_exit_codes(repo, monkeypatch, capsys):
 
 
 SCAFFOLD = load_module(REPO / "scripts/scaffold.py", "scaffold_for_dbt_gates_parity")
+
+
+def test_every_dbt_tool_pins_the_python(repo):
+    g = gates(repo)
+    cfg = _cfg(g, ["."])
+    tools = (
+        g.dbt_argv(cfg, False),
+        g.dbt_argv(cfg, True),
+        g.bouncer_argv(cfg),
+        g.formatter_tool(cfg),
+    )
+    for argv in tools:
+        assert argv[:3] == ["uvx", "--python", "3.12"], argv
+    assert g.TOOL_PYTHON == SCAFFOLD.DBT_TOOL_PYTHON == "3.12"
 
 
 @pytest.mark.parametrize("mesh", [False, True])
