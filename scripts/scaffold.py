@@ -166,8 +166,8 @@ def dbt_errors(answers: dict) -> list[str]:
     if engine == "v2-oss" and adapter not in V2_OSS_ADAPTERS:
         errors.append(f"engine v2-oss has no {adapter} adapter")
     orchestration = answers.get("orchestration", "self-hosted")
-    if orchestration != "self-hosted":
-        errors.append(f"orchestration {orchestration} ships in v0.4.2")
+    if orchestration not in ORCHESTRATIONS:
+        errors.append(choice_error("orchestration", orchestration, ORCHESTRATIONS))
     projects = answers.get("dbt_projects", ["."])
     if not isinstance(projects, list) or not projects:
         errors.append("dbt_projects needs at least one folder")
@@ -205,6 +205,7 @@ def dbt_errors(answers: dict) -> list[str]:
                 f"engine {engine} needs a {major}.x dbt_version, not {version}"
             )
     errors += billed_errors(answers)
+    errors += platform_errors(answers)
     return errors
 
 
@@ -302,6 +303,71 @@ def billed_errors(answers: dict) -> list[str]:
             )
         if answers.get("bigquery_billing", "on-demand") == "on-demand" and cap <= 0:
             errors.append(CAP_ERROR)
+    return errors
+
+
+ORCHESTRATIONS = ("self-hosted", "platform")
+PLATFORM_PLANS = ("starter", "enterprise")  # D2: the Developer plan has no API
+JOBS_SYNC = ("workflow", "manual")
+# a lower-case host name with at least one dot: no scheme, path, port or trailing dot (D2)
+PLATFORM_HOST = re.compile(
+    r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\Z"
+)
+# vendor facts §8: dbt Labs turns these URLs off on 2027-02-03
+RETIRED_HOST = "getdbt.com"
+PLATFORM_BILLED = (
+    "orchestration platform runs the billed build in the dbt platform's own CI job:"
+    " answer dbt_billed_tier false"
+)
+PLAN_ERROR = (
+    "dbt_platform_plan must be starter or enterprise (the Developer plan has no API)"
+)
+HOST_ERROR = (
+    "dbt_platform_host must be a lower-case host name such as ab123.us1.dbt.com,"
+    " without https:// or a path"
+)
+
+
+def choice_error(name: str, value: object, choices: tuple[str, ...]) -> str:
+    """copier 9.18.2's own refusal of a str answer outside its choices (copier._user_data.Question._parse_answer),
+    so validate() and copier print the same line (parity tests)."""
+    return f"Invalid choice for '{name}': {str(value)!r} is not in {list(choices)}"
+
+
+def is_platform(answers: dict) -> bool:
+    return answers.get("orchestration", "self-hosted") == "platform"
+
+
+def platform_errors(answers: dict) -> list[str]:
+    """dbt platform orchestration (v0.4.2, D2 and D3); the copier validators of questions.yml mirror each message.
+    The answers are asked only under the platform, so a self-hosted repo's hidden answers are not checked, except
+    dbt_jobs_sync: copier checks the choices of a hidden --data answer too."""
+    sync = answers.get("dbt_jobs_sync", "manual")
+    errors = (
+        [] if sync in JOBS_SYNC else [choice_error("dbt_jobs_sync", sync, JOBS_SYNC)]
+    )
+    if not is_platform(answers):
+        return errors
+    if copier_bool(answers.get("dbt_billed_tier", False)):
+        errors.append(PLATFORM_BILLED)
+    plan = answers.get("dbt_platform_plan", "")
+    projects = answers.get("dbt_projects", ["."])
+    if plan not in PLATFORM_PLANS:
+        errors.append(PLAN_ERROR)
+    elif plan == "starter" and isinstance(projects, list) and len(projects) > 1:
+        errors.append(
+            f"dbt platform Starter allows one project, and dbt_projects lists"
+            f" {len(projects)}: use Enterprise, or one dbt project"
+        )
+    host = answers.get("dbt_platform_host", "")
+    if not isinstance(host, str) or not PLATFORM_HOST.match(host):
+        errors.append(HOST_ERROR)
+    elif host == RETIRED_HOST or host.endswith(f".{RETIRED_HOST}"):
+        errors.append(
+            f"dbt_platform_host {host} is a getdbt.com address, which dbt Labs turns off"
+            " on 2027-02-03: use the access URL in your account settings, for example"
+            " ab123.us1.dbt.com"
+        )
     return errors
 
 
@@ -575,6 +641,8 @@ MIGRATION_RECORD = "scaffold-migration-record"  # written by migrate.py practice
 ADD_PACK_RECORD = "scaffold-add-pack"  # <decisions_dir>/NNNN-scaffold-add-pack-<pack>.md (Task 10), framework too
 # <decisions_dir>/NNNN-scaffold-warehouse-egress.md: the billed tier's egress record (A35), framework too
 WAREHOUSE_RECORD = "scaffold-warehouse-egress"
+# <decisions_dir>/NNNN-scaffold-platform-egress.md: the platform's egress record (D11), framework too
+PLATFORM_RECORD = "scaffold-platform-egress"
 RECORD_NUMBER = re.compile(r"^(\d{3,})-")
 
 
@@ -608,6 +676,10 @@ def open_decisions(answers: dict) -> list[str]:
     if copier_bool(answers.get("dbt_billed_tier", False)):
         decisions.append(
             f"Whether `scaffold-dbt-warehouse` becomes a required status check on `{base}`. Open."
+        )
+    if is_platform(answers):
+        decisions.append(
+            f"Whether `scaffold-dbt-jobs` (the plan job) becomes a required status check on `{base}`. Open."
         )
     return decisions
 
@@ -754,6 +826,8 @@ def dbt_refusal(dest: Path, answers: dict, *, adding: bool = True) -> str | None
             "the billed tier does not support dbt mesh (cross-project refs) in this release:"
             " answer dbt_billed_tier false, and the free gates still run"
         )
+    if is_platform(answers) and dbt_mesh(dest, projects):
+        return PLATFORM_MESH
     if err := bouncer_floor_error(answers.get("dbt_bouncer_version")):
         return err
     for p in projects if adding else []:
@@ -768,7 +842,7 @@ def dbt_refusal(dest: Path, answers: dict, *, adding: bool = True) -> str | None
 def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
     """R1 (spec §3.1 trial resolve): each pinned tool the gates run, in the argv shape of dbt_gates.dbt_argv,
     bouncer_argv and formatter_tool (parity test), with --version: uvx resolves and installs it, and runs nothing.
-    `mesh`: the gates add dbt-loom on v1 (plan F6)."""
+    `mesh`: the gates add dbt-loom on v1 (plan F6). Under the platform, dbt-jobs-as-code is a fourth tool."""
     if answers.get("engine") == "v2-oss":
         dbt = [
             "uvx",
@@ -820,7 +894,19 @@ def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
             f"sqlfluff=={v}",
             "sqlfluff",
         ]
-    return [[*argv, "--version"] for argv in (dbt, bouncer, formatter)]
+    tools = [dbt, bouncer, formatter]
+    if is_platform(answers):  # D6: the jobs script runs dbt-jobs-as-code
+        tools.append(
+            [
+                "uvx",
+                "--python",
+                DBT_TOOL_PYTHON,
+                "--from",
+                f"dbt-jobs-as-code=={PINS['dbt_jobs_as_code_pin']['default']}",
+                "dbt-jobs-as-code",
+            ]
+        )
+    return [[*argv, "--version"] for argv in tools]
 
 
 PIN_TAIL = 8  # the resolver's explanation; uv prints it in the last lines
@@ -1094,6 +1180,18 @@ def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
             lines.append(
                 "- Billed tier: on (BigQuery, editions: the cost rule is enforced by review)."
             )
+    if is_platform(answers):
+        base = answers.get("base_branch", "main")
+        sync = (
+            f"the `scaffold-dbt-jobs` workflow on a push to `{base}`"
+            if answers.get("dbt_jobs_sync") == "workflow"
+            else "manual, with `make scaffold-dbt-jobs-sync` after each merge"
+        )
+        lines.append(
+            f"- Orchestration: dbt platform, {answers['dbt_platform_plan'].capitalize()} plan,"
+            f" `{answers['dbt_platform_host']}`. Jobs are code in `jobs/*.yml`. Sync: {sync}. The free gates parse"
+            f" with engine {answers['engine']}. The platform's environments choose their own dbt version."
+        )
     baselines = dbt.get("baselines")
     if baselines is None:
         return [
@@ -1139,6 +1237,13 @@ def framework_plan(
                 f"framework create  {_record_path(dest, answers, rendered, WAREHOUSE_RECORD, later=1)}"
             ]
             if copier_bool(answers.get("dbt_billed_tier", False))
+            else []
+        ),
+        *(
+            [
+                f"framework create  {_record_path(dest, answers, rendered, PLATFORM_RECORD, later=1)}"
+            ]
+            if is_platform(answers)
             else []
         ),
     ]
@@ -1198,6 +1303,8 @@ def write_framework(
     # A35: the egress record, after the adoption record
     if copier_bool(answers.get("dbt_billed_tier", False)):
         written.append(write_warehouse_record(dest, answers))
+    if is_platform(answers):  # D11, after the adoption record
+        written.append(write_platform_record(dest, answers))
     if failed is not None:
         raise failed
     return written
@@ -2405,9 +2512,13 @@ def update(
 
 
 ADDABLE_PACKS = ("dbt",)  # the python pack is for new projects only (D19)
-# R19: the answers that `update --answers` (the change mode, A36) can change in v0.4.0
+# R19: the answers that update --answers (the change mode, A36) can change; the platform answers since v0.4.2
 CHANGE_ANSWERS = frozenset(
     {
+        "orchestration",
+        "dbt_platform_plan",
+        "dbt_platform_host",
+        "dbt_jobs_sync",
         "dbt_billed_tier",
         "dbt_ci_database",
         "dbt_prod_targets",
@@ -2417,6 +2528,17 @@ CHANGE_ANSWERS = frozenset(
         "dbt_adapter",
         "dbt_adapter_version",
     }
+)
+PLATFORM_MESH = (
+    "orchestration platform does not support dbt mesh (cross-project refs) in this"
+    " release: the free gates need a dbt platform token in GitHub to resolve the"
+    " upstream projects. Use orchestration self-hosted, engine v1 and dbt-loom"
+)
+BILLED_TO_PLATFORM = (
+    "this run turns the billed tier off and the platform on: copier then deletes the"
+    " nightly sweep, and the pull request datasets stay. Close the open pull requests,"
+    " run the sweep (gh workflow run scaffold-dbt-sweep.yml), turn the billed tier off"
+    " with dbt_billed_tier false, then turn the platform on in a second run"
 )
 
 
@@ -2587,6 +2709,124 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
     )
 
 
+# D11, vendor facts §3: the token kind per plan. Starter has no service tokens for jobs, so both are personal.
+# Task 0 probe P1 checks the Starter plan token.
+PLATFORM_TOKENS = {
+    "starter": {
+        "plan": "a personal access token of a user with a Read-only license",
+        "sync": "a personal access token of a user with a Developer license (Owner or Member group)",
+    },
+    "enterprise": {
+        "plan": "a service token with the Job Viewer permission set, for the projects in `jobs/*.yml`",
+        "sync": "a service token with the Job Admin permission set, for the same projects",
+    },
+}
+
+
+def _turns_platform_on(old: dict, merged: dict) -> bool:
+    """The run turns the platform on: the egress record is written once, then."""
+    return is_platform(merged) and not is_platform(old)
+
+
+def write_platform_record(dest: Path, answers: dict) -> str:
+    """Write the platform egress record with the next number; returns its path."""
+    rel = _record_path(dest, answers, name=PLATFORM_RECORD)
+    (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+    (dest / rel).write_text(
+        platform_record(answers, Path(rel).name.split("-", 1)[0], today())
+    )
+    return rel
+
+
+def platform_record(answers: dict, number: str, date: str) -> str:
+    """D11: the egress ADR of the platform (spec §4.6), a framework record numbered with the team's records."""
+    plan = answers["dbt_platform_plan"]
+    tokens = PLATFORM_TOKENS[plan]
+    base = answers["base_branch"]
+    workflow = answers.get("dbt_jobs_sync", "manual") == "workflow"
+    if workflow:
+        sync = (
+            f"- Sync token: the secret `DBT_API_KEY` of the environment `scaffold-dbt-jobs`: {tokens['sync']}."
+            f" Only the push job on `{base}` uses it."
+        )
+    else:
+        sync = (
+            "- Sync token: not in GitHub. After each merge, a person runs `make scaffold-dbt-jobs-sync` with"
+            f" {tokens['sync']}."
+        )
+    choice = [
+        (
+            f"- Plan token: the repository secret `DBT_API_KEY_READONLY`: {tokens['plan']}. Every pull request"
+            " job of this repository can read it, because an environment cannot fence a pull request job. It reads"
+            " job settings, runs and environment variable values in its scope."
+        ),
+        sync,
+    ]
+    if plan == "starter":
+        choice.append(
+            "- On the Starter plan, both tokens are personal. They stop working when that person leaves or loses"
+            " the license. Name the people here."
+        )
+    decisions = [
+        *(
+            [
+                (
+                    f"- Restrict the environment `scaffold-dbt-jobs` to the branch `{base}` (Settings, Environments,"
+                    " Deployment branches). Without the rule, a branch author can add a job that reads the sync token."
+                    " Open."
+                )
+            ]
+            if workflow
+            else []
+        ),
+        "- Rotate the tokens on a team calendar: dbt platform documents no expiry. Open.",
+        # R21 of v0.4.0: the change mode writes no other record that holds this decision
+        f"- Whether `scaffold-dbt-jobs` (the plan job) becomes a required status check on `{base}`. Open.",
+    ]
+    return "\n".join(
+        [
+            f"# {number} — GitHub holds dbt platform tokens ({date}, scaffold.py)",
+            "",
+            "**Status:** proposed — the team confirms the tokens and the open decisions below",
+            "**Supersedes:** —",
+            "**Spec:** project-scaffold, `docs/scaffold/about.md`",
+            "",
+            "## Context",
+            "",
+            (
+                "The dbt platform jobs of this repository are code in `jobs/*.yml`, applied with dbt-jobs-as-code."
+                " The dbt platform already processes this data. The new fact is that GitHub holds tokens to it. The"
+                f" tools call `https://{answers['dbt_platform_host']}`."
+            ),
+            "",
+            "## Choice",
+            "",
+            *choice,
+            "",
+            "## Data paths to confirm",
+            "",
+            "- The plan comment names jobs and environment variables, never their values.",
+            "- A pull request from a fork or from Dependabot gets no token, and the plan skips it.",
+            (
+                "- If the account restricts IP addresses (Enterprise+), allow the GitHub-hosted runners, or the jobs"
+                " workflow cannot reach the API."
+            ),
+            "",
+            "## Open team decisions",
+            "",
+            *decisions,
+            "",
+            "## Consequences accepted",
+            "",
+            (
+                "- A job that someone edits in the dbt platform UI changes back on the next sync, when its name ends in"
+                " `[[identifier]]`. A job without `[[identifier]]` is never changed or deleted by sync."
+            ),
+            "",
+        ]
+    )
+
+
 def add_pack(
     dest: Path,
     pack: str,
@@ -2649,8 +2889,8 @@ def add_pack(
     # R19: other dbt answers need the one-time pack steps, which the change mode skips
     if change and (other := sorted(set(pack_answers) - CHANGE_ANSWERS)):
         print(
-            f"{', '.join(other)}: the --answers change mode takes only the billed-tier answers in this release"
-            " (and dbt_adapter, dbt_adapter_version)",
+            f"{', '.join(other)}: the --answers change mode takes only the billed-tier and"
+            " platform answers in this release (and dbt_adapter, dbt_adapter_version)",
             file=sys.stderr,
         )
         return 2
@@ -2689,6 +2929,15 @@ def add_pack(
     # S39: copier's own `_` keys never go into a --data-file
     old = {k: v for k, v in recorded.items() if not str(k).startswith("_")}
     merged = {**old, **pack_answers, "packs": packs if change else [*packs, pack]}
+    # D12: the sweep goes with the billed tier; the datasets of open pull requests need it first
+    if (
+        change
+        and copier_bool(old.get("dbt_billed_tier", False))
+        and is_platform(merged)
+        and not is_platform(old)
+    ):
+        print(BILLED_TO_PLATFORM, file=sys.stderr)
+        return 2
     if errors := validate(merged):
         print("\n".join(errors), file=sys.stderr)
         return 2
@@ -2790,6 +3039,20 @@ def add_pack(
                 if _turns_billed_on(old, merged)
                 else []
             ),
+            *(
+                [
+                    "framework create  "
+                    + _record_path(
+                        dest,
+                        merged,
+                        rendered,
+                        PLATFORM_RECORD,
+                        later=0 if change else 1,
+                    )
+                ]
+                if _turns_platform_on(old, merged)
+                else []
+            ),
         ]
         print("\n".join(plan))
     # S31: read before copier writes anything
@@ -2880,6 +3143,16 @@ def add_pack(
                 )
                 return COPIER_FAILED
             print(f"framework wrote   {rel}")
+        if _turns_platform_on(old, merged):
+            try:
+                rel = write_platform_record(dest, merged)
+            except OSError as e:
+                print(
+                    f"writing the egress record failed on branch {branch}: {e}.{leave}",
+                    file=sys.stderr,
+                )
+                return COPIER_FAILED
+            print(f"framework wrote   {rel}")
         print(f"pre-commit exclude: {exclude_line}")
         return 1 if hits else 0
     # step 5, in order: A18's rebaseline, the seeds, the bouncer baselines, the record. N5: a failed step leaves
@@ -2932,6 +3205,11 @@ def add_pack(
     if _turns_billed_on(old, merged):  # A35, after the add-pack record
         try:
             egress = write_warehouse_record(dest, merged)
+        except OSError as e:
+            failures.append(e)
+    if _turns_platform_on(old, merged):  # D11, after the add-pack record
+        try:
+            egress = write_platform_record(dest, merged)
         except OSError as e:
             failures.append(e)
     for path in [*written, *([rel] if rel else []), *([egress] if egress else [])]:

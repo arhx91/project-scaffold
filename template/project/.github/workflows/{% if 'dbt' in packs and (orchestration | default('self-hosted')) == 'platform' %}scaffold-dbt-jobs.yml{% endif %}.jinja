@@ -1,0 +1,77 @@
+# Owned by project-scaffold (spec §4.4, v0.4.2). dbt platform jobs as code: on a pull request, dbt-jobs-as-code plan
+# shows in one comment what sync changes.{% if dbt_jobs_sync == 'workflow' %} On a push to {{ base_branch }}, sync applies jobs/*.yml.{% else %} Sync is manual: run make scaffold-dbt-jobs-sync after each merge.{% endif %}
+# It needs the repository secret DBT_API_KEY_READONLY{% if dbt_jobs_sync == 'workflow' %} and the secret DBT_API_KEY of the environment scaffold-dbt-jobs, restricted to {{ base_branch }}{% endif %} (see the dbt platform egress ADR in the decisions folder).
+name: scaffold-dbt-jobs
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+{%- if dbt_jobs_sync == 'workflow' %}
+  push:
+    branches: ['{{ base_branch }}']
+{%- endif %}
+permissions: {}
+jobs:
+  plan:
+    if: {% raw %}github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'{% endraw %}
+    runs-on: {{ runner_image }}
+    timeout-minutes: 15
+    concurrency:
+      group: {% raw %}scaffold-dbt-jobs-plan-${{ github.event.pull_request.number }}{% endraw %}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write  # one comment with the plan
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+        with:
+          enable-cache: false  # a job that holds a platform token restores no cache (decision 0007)
+      - name: Plan the dbt platform job changes
+        env:
+          # a read-only token as a repository secret: an environment cannot fence a pull request job (spec §4.5)
+          DBT_API_KEY: {% raw %}${{ secrets.DBT_API_KEY_READONLY }}{% endraw %}  # zizmor: ignore[secrets-outside-env]
+          SCAFFOLD_REPORT: {% raw %}${{ runner.temp }}{% endraw %}/scaffold-dbt-jobs-plan.md
+        run: make scaffold-dbt-jobs-plan
+      - name: Comment the plan on the pull request
+        if: {% raw %}${{ !cancelled() }}{% endraw %}
+        env:
+          GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+          PR: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
+        run: |
+          set -eu
+          if [ ! -s "$RUNNER_TEMP/scaffold-dbt-jobs-plan.md" ]; then echo "scaffold-dbt-jobs: no plan to comment"; exit 0; fi
+          gh pr comment "$PR" --edit-last --create-if-none --body-file "$RUNNER_TEMP/scaffold-dbt-jobs-plan.md"
+{%- if dbt_jobs_sync == 'workflow' %}
+  sync:
+    if: {% raw %}github.event_name == 'push'{% endraw %}
+    runs-on: {{ runner_image }}
+    timeout-minutes: 15
+    environment: scaffold-dbt-jobs  # restrict it to {{ base_branch }}: its secret can change every job
+    concurrency:
+      group: scaffold-dbt-jobs-sync
+      cancel-in-progress: false  # a sync that stops halfway leaves some jobs changed
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@{{ setup_uv_sha }}  # {{ setup_uv_version }}
+        with:
+          enable-cache: false
+      - name: Apply jobs/*.yml to dbt platform
+        env:
+          DBT_API_KEY: {% raw %}${{ secrets.DBT_API_KEY }}{% endraw %}
+        run: make scaffold-dbt-jobs-sync
+{%- endif %}
+  fork:
+    if: {% raw %}github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]'){% endraw %}
+    runs-on: {{ runner_image }}
+    concurrency:
+      group: {% raw %}scaffold-dbt-jobs-fork-${{ github.event.pull_request.number }}{% endraw %}
+      cancel-in-progress: true
+    permissions: {}
+    steps:
+      - run: 'echo "scaffold-dbt-jobs: plan skipped, because a pull request from a fork or from Dependabot gets no dbt platform token"'

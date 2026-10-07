@@ -8,3 +8,7 @@
 - **Every billed CI run has a cost limit.** {% if dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' %}`maximum_bytes_billed` caps each query of the CI profile. Enforced by: gate(make scaffold-dbt-guard).{% else %}The warehouse capacity caps cost, which the repository cannot check. Enforced by: review.{% endif %}
 - **A built table is never empty unless it declares why.** An empty table passes `unique` and `not_null`. Enforced by: gate(make scaffold-dbt-warehouse).
 {%- endif %}
+{%- if (orchestration | default('self-hosted')) == 'platform' %}
+- **Jobs change only through `jobs/*.yml` and sync.** A job that someone edits in the dbt platform UI changes back on the next sync. Enforced by: review.
+- **Every jobs file is valid and declares at least one job.** dbt-jobs-as-code accepts an empty file, so a lost job list goes unnoticed. No job sets a `DBT_ENV_SECRET_` variable: the platform masks a secret's value, so every plan shows a change, and the value sits in git. Enforced by: gate(make scaffold-dbt-audit).
+{%- endif %}

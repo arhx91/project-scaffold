@@ -21,6 +21,7 @@ dbt_bouncer_pin: {type: str, default: "4.0.0", when: false}
 sqlfluff_pin: {type: str, default: "4.3.0", when: false}
 sqlfmt_pin: {type: str, default: "0.28.2", when: false}
 dbt_loom_pin: {type: str, default: "0.9.6", when: false}
+dbt_jobs_as_code_pin: {type: str, default: "1.21.0", when: false}
 cache_version: {type: str, default: "v6.1.0", when: false}
 cache_sha: {type: str, default: "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", when: false}
 google_auth_version: {type: str, default: "v3.0.0", when: false}

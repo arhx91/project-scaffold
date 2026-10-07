@@ -58,6 +58,16 @@ BILLED_ANSWERS: dict = {
     "bigquery_billing": "on-demand",
     "bigquery_maximum_bytes_billed": 10_000_000_000,
 }
+# dbt platform orchestration (v0.4.2): a valid set of answers for one dbt project at the root, sync in a workflow
+PLATFORM_ANSWERS: dict = {
+    **DBT_ANSWERS,
+    "dbt_adapter": "bigquery",
+    "dbt_adapter_version": "1.12.1",
+    "orchestration": "platform",
+    "dbt_platform_plan": "starter",
+    "dbt_platform_host": "ab123.us1.dbt.com",
+    "dbt_jobs_sync": "workflow",
+}
 DBT_TOKENS = [
     r"dbt_gates",
     r"dbt-bouncer",

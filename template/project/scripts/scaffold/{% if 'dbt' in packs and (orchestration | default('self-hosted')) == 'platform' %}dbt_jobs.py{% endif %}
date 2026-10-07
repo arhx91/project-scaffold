@@ -1,0 +1,252 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml>=6", "pathspec>=0.12"]
+# ///
+"""The dbt pack's dbt platform orchestration (spec §4.4, v0.4.2): jobs as code with dbt-jobs-as-code. Subcommands:
+plan (what sync changes, as markdown for the pull request comment; needs a read-only DBT_API_KEY) and sync
+(apply jobs/*.yml; needs a DBT_API_KEY with job admin rights). Both run per dbt project with a jobs/ folder, always
+with -l, so the tool acts only on the projects and environments that the YAML names. Each prints its errors as
+`scaffold-dbt-jobs-<command>: <message>`. Exit 1 on any error."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True  # S21: no __pycache__ in scripts/scaffold/
+sys.path.insert(0, str(HERE))
+gates = importlib.import_module("dbt_gates")
+
+MARKER = "<!-- scaffold-dbt-jobs-plan -->"
+CHANGE_KEYS = ("action", "type", "identifier", "project_id", "environment_id")
+ACTIONS = ("DELETE", "CREATE", "UPDATE")  # D7: deletions first, because they remove a job from the platform
+PATH_PART = re.compile(r"\['([^']*)'\]|\[(\d+)\]")
+NO_TOKEN = {
+    "plan": "DBT_API_KEY is empty: set it from the repository secret DBT_API_KEY_READONLY (see the dbt platform"
+    " egress record)",
+    "sync": "DBT_API_KEY is empty: set it from the secret DBT_API_KEY of the environment scaffold-dbt-jobs, or export"
+    " a token with job admin rights for a manual sync",
+}
+Runner = Callable[[list[str], Path, dict[str, str]], subprocess.CompletedProcess]
+
+
+def SPLIT(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """F6: stdout is the JSON; stderr, the tool's log, goes straight to the workflow log."""
+    try:
+        return subprocess.run(
+            argv, cwd=cwd, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=None, text=True, check=False
+        )
+    except FileNotFoundError:
+        return gates.RUN(argv, cwd, env)  # the same error line as the gates' runner
+
+
+def STREAM(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """sync: the whole log goes to the workflow log as the tool writes it."""
+    try:
+        return subprocess.run(argv, cwd=cwd, env={**os.environ, **env}, check=False)
+    except FileNotFoundError:
+        return gates.RUN(argv, cwd, env)
+
+
+def _env(jobs: gates.JConfig) -> dict[str, str]:
+    """D6: the account's own host; the tool's default host stops on 2027-02-03.
+
+    LOGURU_LEVEL INFO: the tool sets no loguru sink, so the default DEBUG sink prints each job payload into the log.
+    """
+    return {**gates.ENV, "DBT_BASE_URL": f"https://{jobs.platform_host}", "LOGURU_LEVEL": "INFO"}
+
+
+def _projects(root: Path, cfg: gates.Config, label: str) -> tuple[list[str], list[str]]:
+    """The projects with a jobs/ folder, upstream first, and the zero-input errors of the others."""
+    found, errors = [], []
+    for proj in gates.project_order(root, cfg.projects):
+        try:
+            files = gates.jobs_inputs(root, proj)
+        except gates.GateError as e:
+            errors.append(str(e))
+            continue
+        if files is None:
+            print(f"scaffold-dbt-jobs-{label}: {proj}: no {gates.JOBS_DIR}/ folder; skipped")
+        else:
+            found.append(proj)
+    return found, errors
+
+
+def field_paths(path: str) -> str:
+    """root['settings']['threads'] -> settings.threads; root['execute_steps'][1] -> execute_steps[1]."""
+    out = "".join(f".{key}" if key else f"[{index}]" for key, index in PATH_PART.findall(path))
+    return out.lstrip(".") or path
+
+
+def _fields(change: dict) -> str:
+    """The changed field paths of a job update, never their values (D7)."""
+    if change["type"] != "Job" or change["action"] != "UPDATE" or not isinstance(change.get("differences"), dict):
+        return ""
+    paths = [p for category in change["differences"].values() if isinstance(category, dict) for p in category]
+    return ", ".join(f"`{field_paths(p)}`" for p in paths)
+
+
+def plan_changes(text: str, version: str) -> list[dict]:
+    """The changes of one plan --json run, deletions first. The tool owns the schema, so a shape this script does not
+    know is an error line, not a wrong comment."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise gates.GateError(f"dbt-jobs-as-code {version} plan --json printed no JSON") from None
+    if not isinstance(data, dict) or not {"job_changes", "env_var_overwrite_changes"} <= set(data):
+        raise gates.GateError(f"dbt-jobs-as-code {version} printed a plan of unknown shape")
+    changes = [*data["job_changes"], *data["env_var_overwrite_changes"]]
+    for c in changes:
+        if not isinstance(c, dict) or any(k not in c for k in CHANGE_KEYS) or c["action"] not in ACTIONS:
+            raise gates.GateError(f"dbt-jobs-as-code {version} printed a change of unknown shape")
+    return sorted(changes, key=lambda c: ACTIONS.index(c["action"]))
+
+
+def render_plan(results: list[tuple[str, list[dict]]], sync: str, base: str) -> str:
+    lines = [MARKER, "### dbt platform jobs: what sync changes", ""]
+    for proj, changes in results:
+        lines.append(f"`{proj}`: {len(changes)} change(s)" if changes else f"`{proj}`: no change")
+        if changes:
+            lines += [
+                "",
+                "| Action | Type | Identifier | Project | Environment | Fields |",
+                "|---|---|---|---|---|---|",
+            ]
+            lines += [
+                f"| {c['action']} | {c['type']} | `{c['identifier']}` | {c['project_id']} | {c['environment_id']} |"
+                f" {_fields(c)} |"
+                for c in changes
+            ]
+        lines.append("")
+    when = (
+        f"After the merge into `{base}`, the scaffold-dbt-jobs workflow runs sync."
+        if sync == "workflow"
+        else f"Sync is manual in this repository: run `make scaffold-dbt-jobs-sync` after the merge into `{base}`."
+    )
+    lines.append(f"This plan ran with a read-only token. {when} The comment shows no values.")
+    return "\n".join(lines) + "\n"
+
+
+def failure_report(errors: list[str]) -> str:
+    body = "\n".join(errors) if errors else "see the workflow log"
+    return (
+        f"{MARKER}\n### dbt platform jobs: the plan failed\n\nThis comment shows no changes. Read the log of the"
+        f" scaffold-dbt-jobs workflow run.\n\n```\n{body}\n```\n"
+    )
+
+
+def _write(report: Path | None, text: str) -> None:
+    if report is None:
+        print(text, end="")
+    else:
+        report.write_text(text)
+
+
+def plan(
+    root: Path,
+    cfg: gates.Config,
+    jobs: gates.JConfig,
+    report: Path | None,
+    run: Runner = SPLIT,
+    environ: Mapping[str, str] = os.environ,
+) -> list[str]:
+    """dbt-jobs-as-code plan --json per project, rendered as one markdown report. The report is written on every
+    path, so the pull request never keeps an older plan (Review Focus 2)."""
+    if report is not None:  # first: a GateError below still leaves a report that says so
+        report.write_text(failure_report([]))
+    found, errors = _projects(root, cfg, "plan")
+    if not found and not errors:
+        _write(report, f"{MARKER}\n### dbt platform jobs\n\nNo dbt project has a `{gates.JOBS_DIR}/` folder.\n")
+        return []
+    if found and not environ.get("DBT_API_KEY"):
+        errors.append(NO_TOKEN["plan"])
+        found = []
+    results = []
+    for proj in found:
+        r = run(
+            [*gates.jobs_as_code_argv(jobs.jobs_as_code_version), "plan", f"{gates.JOBS_DIR}/*.yml", "-l", "--json"],
+            root / proj,
+            _env(jobs),
+        )
+        if r.returncode:
+            errors.append(f"{proj}: dbt-jobs-as-code plan failed (exit {r.returncode}); its log is above")
+            continue
+        try:
+            results.append((proj, plan_changes(r.stdout or "", jobs.jobs_as_code_version)))
+        except gates.GateError as e:
+            errors.append(f"{proj}: {e}")
+    _write(report, failure_report(errors) if errors else render_plan(results, jobs.jobs_sync, cfg.base_branch))
+    return errors
+
+
+def sync(
+    root: Path,
+    cfg: gates.Config,
+    jobs: gates.JConfig,
+    run: Runner = STREAM,
+    environ: Mapping[str, str] = os.environ,
+) -> list[str]:
+    """dbt-jobs-as-code sync per project. Jobs whose name has no [[identifier]] are never changed."""
+    found, errors = _projects(root, cfg, "sync")
+    if found and not environ.get("DBT_API_KEY"):
+        return [*errors, NO_TOKEN["sync"]]
+    for proj in found:
+        r = run(
+            [*gates.jobs_as_code_argv(jobs.jobs_as_code_version), "sync", f"{gates.JOBS_DIR}/*.yml", "-l"],
+            root / proj,
+            _env(jobs),
+        )
+        if r.returncode:
+            errors.append(
+                f"{proj}: dbt-jobs-as-code sync failed (exit {r.returncode}); its log is above. A sync that stops can"
+                " leave some jobs changed: fix the cause, then run it again"
+            )
+        else:
+            print(f"scaffold-dbt-jobs-sync: {proj}: jobs/*.yml applied")
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dbt_jobs.py", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("plan").add_argument(
+        "--report", default="", help="the markdown file for the pull request comment; empty prints the report"
+    )
+    sub.add_parser("sync")
+    a = ap.parse_args(argv)
+    root = Path.cwd()
+    report = Path(a.report) if getattr(a, "report", "") else None
+
+    def config() -> tuple[gates.Config, gates.JConfig]:
+        cfg, jobs = gates.load_config(root), gates.load_jconfig(root)
+        if jobs.orchestration != "platform":
+            raise gates.GateError(
+                "orchestration is self-hosted: turn the platform on with scaffold.py update --answers"
+            )
+        return cfg, jobs
+
+    commands: dict[str, Callable[[], list[str]]] = {
+        "plan": lambda: plan(root, *config(), report),
+        "sync": lambda: sync(root, *config()),
+    }
+    try:
+        errors = commands[a.cmd]()
+    except gates.GateError as e:
+        errors = [str(e)]
+        if a.cmd == "plan":
+            _write(report, failure_report(errors))
+    for e in errors:
+        print(f"scaffold-dbt-jobs-{a.cmd}: {e}")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

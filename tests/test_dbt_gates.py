@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 import yaml
-from helpers import DBT_ANSWERS, REPO, load_module, render
+from helpers import DBT_ANSWERS, PLATFORM_ANSWERS, REPO, load_module, render
 
 SRC = (
     REPO
@@ -560,6 +560,11 @@ def _dbt_yml(repo, **kw):
         "sql_formatter_version": "4.3.0",
         "dbt_loom_version": "0.9.6",
         "base_branch": "main",
+        "orchestration": "self-hosted",
+        "jobs_as_code_version": "1.21.0",
+        "platform_host": "",
+        "platform_plan": "",
+        "jobs_sync": "manual",
         **kw,
     }
     (repo / "scripts/scaffold/dbt.yml").write_text(yaml.safe_dump(cfg))
@@ -765,12 +770,14 @@ def test_every_dbt_tool_pins_the_python(repo):
         g.dbt_argv(cfg, True),
         g.bouncer_argv(cfg),
         g.formatter_tool(cfg),
+        g.jobs_as_code_argv("1.21.0"),
     )
     for argv in tools:
         assert argv[:3] == ["uvx", "--python", "3.12"], argv
     assert g.TOOL_PYTHON == SCAFFOLD.DBT_TOOL_PYTHON == "3.12"
 
 
+@pytest.mark.parametrize("orchestration", ["self-hosted", "platform"])
 @pytest.mark.parametrize("mesh", [False, True])
 @pytest.mark.parametrize(
     "change",
@@ -780,7 +787,9 @@ def test_every_dbt_tool_pins_the_python(repo):
         {"sql_formatter": "sqlfmt", "sql_formatter_version": "0.28.2"},
     ],
 )
-def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change, mesh):
+def test_the_adopt_pin_check_runs_the_tools_the_gates_run(
+    repo, change, mesh, orchestration
+):
     """R1: scaffold.py resolves the pins with the argv shape of the gates, plus --version (one rule, parity test)."""
     answers = {
         "dbt_projects": ["."],
@@ -791,6 +800,7 @@ def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change, mesh):
         "dbt_bouncer_version": "4.0.0",
         "sql_formatter": "sqlfluff",
         "sql_formatter_version": "4.3.0",
+        "orchestration": orchestration,
         **change,
     }
     g = gates(repo)
@@ -805,6 +815,10 @@ def test_the_adopt_pin_check_runs_the_tools_the_gates_run(repo, change, mesh):
         dbt_loom_version=SCAFFOLD.PINS["dbt_loom_pin"]["default"],
     )
     tools = [g.dbt_argv(cfg, mesh=mesh), g.bouncer_argv(cfg), g.formatter_tool(cfg)]
+    if orchestration == "platform":  # D6: the adopt check installs dbt-jobs-as-code too
+        tools.append(
+            g.jobs_as_code_argv(SCAFFOLD.PINS["dbt_jobs_as_code_pin"]["default"])
+        )
     assert SCAFFOLD.dbt_pin_argvs(answers, mesh=mesh) == [
         [*t, "--version"] for t in tools
     ]
@@ -942,3 +956,244 @@ def test_a_yaml_file_that_is_not_utf8_is_one_error_line(repo, monkeypatch, capsy
         "scaffold-dbt-typecheck: dependencies.yml: not valid UTF-8" in out
         and "Traceback" not in out
     )
+
+
+def test_jobs_as_code_argv_pins_the_tool_and_the_python(repo):
+    assert gates(repo).jobs_as_code_argv("1.21.0") == [
+        "uvx",
+        "--python",
+        "3.12",
+        "--from",
+        "dbt-jobs-as-code==1.21.0",
+        "dbt-jobs-as-code",
+    ]
+
+
+def test_load_jconfig_reads_the_platform_keys_and_names_a_missing_one(repo):
+    g = gates(repo)
+    keys = {
+        "orchestration": "platform",
+        "jobs_as_code_version": "1.21.0",
+        "platform_host": "ab123.us1.dbt.com",
+        "platform_plan": "starter",
+        "jobs_sync": "manual",
+    }
+    (repo / "scripts/scaffold/dbt.yml").write_text(yaml.safe_dump(keys))
+    assert g.load_jconfig(repo) == g.JConfig(**keys)
+    (repo / "scripts/scaffold/dbt.yml").write_text(
+        yaml.safe_dump({k: v for k, v in keys.items() if k != "platform_host"})
+    )
+    with pytest.raises(
+        g.GateError, match="lacks platform_host: run the scaffold update"
+    ):
+        g.load_jconfig(repo)
+
+
+@pytest.mark.parametrize(
+    ("answers", "want"),
+    [
+        (
+            PLATFORM_ANSWERS,
+            {
+                "orchestration": "platform",
+                "jobs_as_code_version": "1.21.0",
+                "platform_host": "ab123.us1.dbt.com",
+                "platform_plan": "starter",
+                "jobs_sync": "workflow",
+            },
+        ),
+        (
+            DBT_ANSWERS,  # presence sibling: the keys exist with the platform off
+            {
+                "orchestration": "self-hosted",
+                "jobs_as_code_version": "1.21.0",
+                "platform_host": "",
+                "platform_plan": "",
+                "jobs_sync": "manual",
+            },
+        ),
+    ],
+)
+def test_the_rendered_dbt_yml_has_the_platform_keys(tmp_path, answers, want):
+    p = render(tmp_path / "p", **answers)
+    data = yaml.safe_load((p / "scripts/scaffold/dbt.yml").read_text())
+    assert {k: data[k] for k in want} == want
+
+
+def test_a_hidden_platform_host_with_a_quote_renders_valid_yaml(tmp_path):
+    """M1: the platform keys render through tojson, so a hidden answer with a " keeps dbt.yml valid YAML."""
+    p = render(tmp_path / "p", **{**DBT_ANSWERS, "dbt_platform_host": 'a"b'})
+    data = yaml.safe_load((p / "scripts/scaffold/dbt.yml").read_text())
+    assert data["orchestration"] == "self-hosted"
+    assert data["platform_host"] == 'a"b'
+
+
+JOB = {
+    "account_id": 1,
+    "project_id": 2,
+    "environment_id": 3,
+    "name": "Nightly build",
+    "settings": {"threads": 4, "target_name": "prod"},
+    "execute_steps": ["dbt build"],
+    "generate_docs": False,
+    "run_generate_sources": False,
+    "triggers": {
+        "github_webhook": False,
+        "git_provider_webhook": False,
+        "schedule": True,
+        "on_merge": False,
+    },
+    "schedule": {"cron": "0 6 * * *"},
+}
+
+
+def jobs_file(repo, proj, name="jobs.yml", jobs=None):
+    d = repo / proj / "jobs"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_text(
+        yaml.safe_dump({"jobs": {"nightly": JOB} if jobs is None else jobs})
+    )
+
+
+def _jcfg(g, **kw):
+    base = {
+        "orchestration": "platform",
+        "jobs_as_code_version": "1.21.0",
+        "platform_host": "ab123.us1.dbt.com",
+        "platform_plan": "starter",
+        "jobs_sync": "manual",
+    }
+    return g.JConfig(**{**base, **kw})
+
+
+def test_audit_validates_the_jobs_files_offline(repo, capsys):
+    project(repo, ".", "jaffle")
+    jobs_file(repo, ".")
+    g, fake = gates(repo), Fake()
+    assert g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g)) == []
+    [(argv, cwd, env)] = [c for c in fake.calls if "validate" in c[0]]
+    assert argv == [*g.jobs_as_code_argv("1.21.0"), "validate", "jobs/*.yml"]
+    assert cwd == repo and "--online" not in argv and "DBT_API_KEY" not in env
+    assert "scaffold-dbt-audit: .: 1 jobs file(s) valid" in capsys.readouterr().out
+
+
+def test_audit_skips_a_project_without_a_jobs_folder(repo, capsys):
+    project(repo, "core", "core")
+    project(repo, "mkt", "mkt")
+    jobs_file(repo, "mkt")
+    g, fake = gates(repo), Fake()
+    assert g.audit(repo, _cfg(g, ["core", "mkt"]), fake, jobs=_jcfg(g)) == []
+    out = capsys.readouterr().out
+    assert "scaffold-dbt-audit: core: no jobs/ folder; jobs validate skipped" in out
+    assert [c[1] for c in fake.calls if "validate" in c[0]] == [repo / "mkt"]
+
+
+def test_audit_fails_a_jobs_folder_without_yml(repo):
+    project(repo, ".", "jaffle")
+    (repo / "jobs").mkdir()
+    g, fake = gates(repo), Fake()
+    errors = g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g))
+    assert errors == [
+        (
+            ".: jobs/ has no *.yml file: add the jobs YAML, or remove the folder if the"
+            " project uses no dbt platform jobs"
+        )
+    ]
+    assert not [c for c in fake.calls if "validate" in c[0]]
+
+
+def test_audit_fails_a_yaml_suffix(repo):
+    """Review Focus 1: validate reads .yaml, but plan and sync read only *.yml."""
+    project(repo, ".", "jaffle")
+    jobs_file(repo, ".")
+    jobs_file(repo, ".", name="more.yaml")
+    g = gates(repo)
+    errors = g.audit(repo, _cfg(g, ["."]), Fake(), jobs=_jcfg(g))
+    assert errors == [
+        ".: jobs/more.yaml: rename to .yml: dbt-jobs-as-code plan and sync read only *.yml"
+    ]
+
+
+def test_audit_fails_jobs_files_that_declare_no_job(repo):
+    """D5: the tool exits 0 on `jobs: {}`; the gate does not trust that exit code."""
+    project(repo, ".", "jaffle")
+    jobs_file(repo, ".", jobs={})
+    g, fake = gates(repo), Fake()
+    errors = g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g))
+    assert errors == [
+        ".: jobs/*.yml declares no job: dbt-jobs-as-code passes an empty file, so the gate fails it"
+    ]
+
+
+SECRET_MSG = (
+    "set secret values in the dbt platform, not in jobs YAML (the platform masks"
+    " them, so every plan shows a change)"
+)
+
+
+def test_audit_fails_a_job_that_sets_a_secret(repo):
+    """Probe P3: dbt masks a secret's value, so every plan shows an UPDATE."""
+    project(repo, ".", "jaffle")
+    env = [{"DBT_ENV_SECRET_KEY": "fake"}, {"DBT_ENV_SECRET_B": "fake"}, "odd"]
+    jobs_file(
+        repo,
+        ".",
+        jobs={
+            "nightly": {**JOB, "custom_environment_variables": env},
+            "plain": JOB,
+            "hourly": {
+                **JOB,
+                "custom_environment_variables": [{"DBT_ENV_SECRET_A": 1}],
+            },
+            "broken": {**JOB, "custom_environment_variables": "not a list"},
+        },
+    )
+    g, fake = gates(repo), Fake()
+    errors = g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g))
+    assert errors == [
+        ".: jobs/jobs.yml: job hourly sets the secret DBT_ENV_SECRET_A and job nightly"
+        " sets the secrets DBT_ENV_SECRET_B, DBT_ENV_SECRET_KEY: " + SECRET_MSG
+    ]  # jobs in file order (safe_dump sorts the keys), names sorted
+    assert not [c for c in fake.calls if "validate" in c[0]]
+
+
+def test_audit_passes_a_job_that_sets_a_plain_variable(repo):
+    """Absence sibling: a DBT_ variable that is not a secret passes."""
+    project(repo, ".", "jaffle")
+    env = [{"DBT_TARGET_SCHEMA": "analytics"}]
+    jobs_file(repo, ".", jobs={"nightly": {**JOB, "custom_environment_variables": env}})
+    g, fake = gates(repo), Fake()
+    assert g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g)) == []
+    assert len([c for c in fake.calls if "validate" in c[0]]) == 1
+
+
+def test_audit_reports_a_failed_validate(repo):
+    project(repo, ".", "jaffle")
+    jobs_file(repo, ".")
+    g = gates(repo)
+    fake = Fake({"validate": (1, "Traceback\nKeyError: 'name'")})
+    [error] = g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g))
+    assert error.startswith(".: dbt-jobs-as-code validate failed (exit 1):")
+    assert "KeyError: 'name'" in error
+
+
+def test_audit_runs_no_validate_when_self_hosted(repo):
+    project(repo, ".", "jaffle")
+    jobs_file(repo, ".")
+    g, fake = gates(repo), Fake()
+    assert (
+        g.audit(repo, _cfg(g, ["."]), fake, jobs=_jcfg(g, orchestration="self-hosted"))
+        == []
+    )
+    assert not [c for c in fake.calls if "validate" in c[0]]  # absence sibling
+
+
+def test_main_audit_needs_the_platform_keys(repo, monkeypatch, capsys):
+    project(repo, ".", "jaffle")
+    _dbt_yml(repo)
+    data = yaml.safe_load((repo / "scripts/scaffold/dbt.yml").read_text())
+    del data["orchestration"]
+    (repo / "scripts/scaffold/dbt.yml").write_text(yaml.safe_dump(data))
+    monkeypatch.chdir(repo)
+    assert gates(repo).main(["audit"]) == 1
+    assert "lacks orchestration: run the scaffold update" in capsys.readouterr().out

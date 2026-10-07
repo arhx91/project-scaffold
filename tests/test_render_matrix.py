@@ -18,6 +18,7 @@ from helpers import (
     MANAGED,
     MANAGED_PRETTIER,
     PERSONAL_MARKERS,
+    PLATFORM_ANSWERS,
     PRETTIER,
     REPO,
     load_module,
@@ -78,10 +79,19 @@ def billed_proj(tmp_path_factory):
     return render(tmp_path_factory.mktemp("billed") / "p", sync=True, **BILLED_ANSWERS)
 
 
+@pytest.fixture(scope="module")
+def platform_proj(tmp_path_factory):
+    return render(
+        tmp_path_factory.mktemp("platform") / "p", sync=True, **PLATFORM_ANSWERS
+    )
+
+
 BILLED_WORKFLOWS = ["scaffold-dbt-warehouse.yml", "scaffold-dbt-sweep.yml"]
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj", "billed_proj"])
+@pytest.mark.parametrize(
+    "which", ["proj", "core_proj", "dbt_proj", "billed_proj", "platform_proj"]
+)
 def test_yaml_files_parse_and_lint(which, request):
     project = request.getfixturevalue(which)
     files = [
@@ -91,12 +101,15 @@ def test_yaml_files_parse_and_lint(which, request):
     ]
     deps = project / ".github/workflows/scaffold-dbt-deps.yml"
     assert deps.is_file() == (
-        which in ("dbt_proj", "billed_proj")
+        which in ("dbt_proj", "billed_proj", "platform_proj")
     )  # H4: yamllint sees the deps workflow too
     files += [deps] if deps.is_file() else []
     billed = [project / ".github/workflows" / w for w in BILLED_WORKFLOWS]
     assert [f.is_file() for f in billed] == [which == "billed_proj"] * 2
     files += [f for f in billed if f.is_file()]
+    jobs = project / ".github/workflows/scaffold-dbt-jobs.yml"
+    assert jobs.is_file() == (which == "platform_proj")
+    files += [jobs] if jobs.is_file() else []
     for f in files:
         yaml.safe_load(f.read_text())
     subprocess.run(
@@ -116,6 +129,7 @@ def test_yaml_files_parse_and_lint(which, request):
         ("dbt_proj", "scaffold-dbt-deps.yml"),
         ("billed_proj", "scaffold-dbt-warehouse.yml"),
         ("billed_proj", "scaffold-dbt-sweep.yml"),
+        ("platform_proj", "scaffold-dbt-jobs.yml"),
     ],
 )
 def test_workflow_linters(which, workflow, request):
@@ -141,6 +155,7 @@ def test_workflow_linters(which, workflow, request):
 # C10: scaffold-dbt-deps.yml is the one named exception to `contents: read` for writing; it pushes a branch, opens
 # a PR, and keeps one issue for the releases that packages.yml blocks (decision 0007). The billed-tier jobs add
 # id-token: write for keyless login (decision 0008), and the sweep reads pull requests.
+# The plan job of the platform writes one pull request comment (v0.4.2).
 WORKFLOW_PERMISSIONS = {
     "scaffold-ci.yml": {"scaffold-ci": {"contents": "read"}},
     "scaffold-dbt-deps.yml": {
@@ -158,11 +173,18 @@ WORKFLOW_PERMISSIONS = {
     "scaffold-dbt-sweep.yml": {
         "sweep": {"contents": "read", "id-token": "write", "pull-requests": "read"}
     },
+    "scaffold-dbt-jobs.yml": {
+        "plan": {"contents": "read", "pull-requests": "write"},
+        "sync": {"contents": "read"},
+        "fork": {},
+    },
 }
 
 
-@pytest.mark.parametrize("which", ["proj", "core_proj", "dbt_proj", "billed_proj"])
-def test_every_workflow_reads_contents_only_except_the_deps_workflow(which, request):
+@pytest.mark.parametrize(
+    "which", ["proj", "core_proj", "dbt_proj", "billed_proj", "platform_proj"]
+)
+def test_every_workflow_grants_only_its_named_permissions(which, request):
     workflows = sorted(
         (request.getfixturevalue(which) / ".github/workflows").glob("*.yml")
     )
@@ -323,6 +345,142 @@ def test_every_rule_of_a_billed_render_has_a_real_enforcement(billed_proj):
     assert "gate(make scaffold-dbt-warehouse)" in rules
 
 
+SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+NO_BOT = "github.event.pull_request.user.login != 'dependabot[bot]'"
+
+
+def _jobs_wf(project):
+    return yaml.safe_load(
+        (project / ".github/workflows/scaffold-dbt-jobs.yml").read_text()
+    )
+
+
+def test_the_jobs_workflow_plans_pull_requests_with_the_read_only_token(platform_proj):
+    wf = _jobs_wf(platform_proj)
+    assert wf[True]["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
+    plan = wf["jobs"]["plan"]
+    assert "github.event_name == 'pull_request'" in plan["if"]
+    assert SAME_REPO in plan["if"] and NO_BOT in plan["if"]
+    assert (
+        "environment" not in plan
+    )  # D8: an environment cannot fence a pull request job
+    assert plan["concurrency"]["cancel-in-progress"] is True
+    steps = plan["steps"]
+    assert steps[0]["with"] == {"persist-credentials": False}
+    [uv] = [s for s in steps if s.get("uses", "").startswith("astral-sh/setup-uv@")]
+    assert uv["with"] == {"enable-cache": False}
+    [step] = [s for s in steps if s.get("run") == "make scaffold-dbt-jobs-plan"]
+    assert step["env"] == {
+        "DBT_API_KEY": "${{ secrets.DBT_API_KEY_READONLY }}",
+        "SCAFFOLD_REPORT": "${{ runner.temp }}/scaffold-dbt-jobs-plan.md",
+    }
+    comment = steps[-1]
+    # Review Focus 2: it runs after a failed plan
+    assert comment["if"] == "${{ !cancelled() }}"
+    assert (
+        'gh pr comment "$PR" --edit-last --create-if-none --body-file'
+        ' "$RUNNER_TEMP/scaffold-dbt-jobs-plan.md"' in comment["run"]
+    )
+    assert plan["timeout-minutes"] == 15
+
+
+def test_sync_runs_only_on_a_push_to_the_base_branch_in_its_environment(tmp_path):
+    """Spec §4.8: sync on pull_request is red. D9: only a push job uses the environment."""
+    p = render(tmp_path / "p", **{**PLATFORM_ANSWERS, "base_branch": "develop"})
+    wf = _jobs_wf(p)
+    assert wf[True]["push"] == {"branches": ["develop"]}
+    sync = wf["jobs"]["sync"]
+    assert sync["if"] == "github.event_name == 'push'"
+    assert sync["environment"] == "scaffold-dbt-jobs"
+    assert sync["concurrency"] == {
+        "group": "scaffold-dbt-jobs-sync",
+        "cancel-in-progress": False,
+    }
+    assert sync["steps"][-1]["env"] == {"DBT_API_KEY": "${{ secrets.DBT_API_KEY }}"}
+    assert sync["steps"][-1]["run"] == "make scaffold-dbt-jobs-sync"
+    others = [j for n, j in wf["jobs"].items() if n != "sync"]
+    assert others and all("environment" not in j for j in others)
+
+
+def test_a_manual_sync_renders_no_sync_job_and_no_push_trigger(tmp_path):
+    p = render(tmp_path / "p", **{**PLATFORM_ANSWERS, "dbt_jobs_sync": "manual"})
+    wf = _jobs_wf(p)
+    assert set(wf["jobs"]) == {"plan", "fork"} and "push" not in wf[True]
+    text = (p / ".github/workflows/scaffold-dbt-jobs.yml").read_text()
+    assert "secrets.DBT_API_KEY }}" not in text  # no admin token in GitHub
+    # by hand: the target stays
+    assert "scaffold-dbt-jobs-sync:" in (p / "scaffold.mk").read_text()
+
+
+def test_the_jobs_workflow_skips_forks_and_dependabot(platform_proj):
+    fork = _jobs_wf(platform_proj)["jobs"]["fork"]
+    assert fork["if"] == (
+        "github.event_name == 'pull_request' && ("
+        "github.event.pull_request.head.repo.full_name != github.repository"
+        " || github.event.pull_request.user.login == 'dependabot[bot]')"
+    )
+    assert fork["steps"][-1]["run"] == (
+        'echo "scaffold-dbt-jobs: plan skipped, because a pull request from a fork'
+        ' or from Dependabot gets no dbt platform token"'
+    )
+
+
+def test_the_read_only_secret_is_the_only_zizmor_ignore(platform_proj):
+    """F3: one named ignore, with its reason on the line before it."""
+    lines = [
+        (wf.name, i, ln)
+        for wf in sorted((platform_proj / ".github/workflows").glob("*.yml"))
+        for i, ln in enumerate(wf.read_text().splitlines())
+        if "zizmor: ignore" in ln
+    ]
+    assert len(lines) == 1, lines
+    name, i, line = lines[0]
+    assert name == "scaffold-dbt-jobs.yml"
+    assert line.strip().startswith(
+        "DBT_API_KEY: ${{ secrets.DBT_API_KEY_READONLY }}"
+    ) and line.endswith("# zizmor: ignore[secrets-outside-env]")
+    text = (platform_proj / ".github/workflows/scaffold-dbt-jobs.yml").read_text()
+    assert "an environment cannot fence a pull request job" in text.splitlines()[i - 1]
+
+
+def test_the_platform_renders_only_with_orchestration_platform(platform_proj, dbt_proj):
+    for rel in (
+        ".github/workflows/scaffold-dbt-jobs.yml",
+        "scripts/scaffold/dbt_jobs.py",
+    ):
+        assert (platform_proj / rel).is_file(), rel
+        assert not (dbt_proj / rel).exists(), rel  # absence sibling
+    mk = (platform_proj / "scaffold.mk").read_text()
+    assert "scaffold-dbt-jobs-plan:" in mk and "scaffold-dbt-jobs-sync:" in mk
+    assert "scaffold-dbt-jobs" not in (dbt_proj / "scaffold.mk").read_text()
+    assert not re.search(
+        r"^SCAFFOLD_[A-Z]+_TARGETS \+= scaffold-dbt-jobs", mk, re.MULTILINE
+    )
+    files = rendered_files(platform_proj)
+    assert files  # zero-input rule
+    for f in files:
+        # hub.getdbt.com is the package hub, another service: only the jobs API
+        # host is retired (D2)
+        assert "cloud.getdbt.com" not in (platform_proj / f).read_text(
+            errors="ignore"
+        ), f
+
+
+def test_every_rule_of_a_platform_render_has_a_real_enforcement(platform_proj):
+    guard = load_module(
+        platform_proj / "scripts/scaffold/guard.py", "guard_platform_render"
+    )
+    assert guard.check_rules(platform_proj) == []
+    rules = (platform_proj / "docs/scaffold/constitution.md").read_text()
+    assert "- **Jobs change only through `jobs/*.yml` and sync.**" in rules
+    assert "- **Every jobs file is valid and declares at least one job.**" in rules
+    self_hosted = render(platform_proj.parent / "self", **DBT_ANSWERS)
+    assert (
+        "Jobs change only"
+        not in (self_hosted / "docs/scaffold/constitution.md").read_text()
+    )  # absence sibling
+
+
 def test_constitution_rules_have_enforcement(proj):
     text = (proj / "docs/scaffold/constitution.md").read_text()
     rules = text.split("## Rules", 1)[1].split("## Deliberate omissions", 1)[0]
@@ -481,6 +639,12 @@ MATRIX = [
                 for k, v in BILLED_ANSWERS.items()
                 if k not in DBT_ANSWERS or k in ("dbt_adapter", "dbt_adapter_version")
             },
+            {
+                k: v
+                for k, v in PLATFORM_ANSWERS.items()
+                if k not in DBT_ANSWERS or k in ("dbt_adapter", "dbt_adapter_version")
+            }
+            | {"orchestration": "platform"},
         )
     ],
 ]
@@ -496,7 +660,7 @@ def _asked(spec: dict, recorded: dict) -> bool:
 
 
 def test_matrix_size():
-    assert len(MATRIX) == 28
+    assert len(MATRIX) == 29
 
 
 @pytest.mark.matrix
@@ -959,7 +1123,7 @@ def test_the_deps_workflow_runs_deps_upgrade_through_the_gate_script(dbt_proj):
     assert not any("uvx --from" in r for r in runs)
 
 
-@pytest.mark.parametrize("which", ["dbt_proj", "billed_proj"])
+@pytest.mark.parametrize("which", ["dbt_proj", "billed_proj", "platform_proj"])
 def test_every_dbt_script_line_pins_the_python(which, request):
     """C7 (v0.4.1, R27): every dbt script runs on the Python of the dbt tools."""
     project = request.getfixturevalue(which)
