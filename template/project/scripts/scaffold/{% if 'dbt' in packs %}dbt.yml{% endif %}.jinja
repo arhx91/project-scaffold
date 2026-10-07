@@ -16,3 +16,10 @@ prod_targets: {{ (dbt_prod_targets | default({})) | tojson }}
 bigquery_location: "{{ bigquery_location | default('') }}"
 bigquery_billing: "{{ bigquery_billing | default('on-demand') }}"
 maximum_bytes_billed: {{ bigquery_maximum_bytes_billed | default(0) }}
+# dbt platform orchestration (v0.4.2). dbt_gates.py (validate) and dbt_jobs.py read these. Change them with
+# scaffold.py update --answers.
+orchestration: {{ (orchestration | default('self-hosted')) | tojson }}
+jobs_as_code_version: "{{ dbt_jobs_as_code_pin }}"
+platform_host: {{ (dbt_platform_host | default('')) | tojson }}
+platform_plan: {{ (dbt_platform_plan | default('')) | tojson }}
+jobs_sync: {{ (dbt_jobs_sync | default('manual')) | tojson }}

@@ -9,9 +9,9 @@ dbt_projects:
     {% set ns = namespace(bad=false, dash=false, seen=[], twice='') %}{% if dbt_projects is string or dbt_projects is mapping or dbt_projects is not iterable or not dbt_projects %}dbt_projects needs at least one folder{% else %}{% for p in dbt_projects %}{% set segments = (p ~ '').split('/') %}{% if p is not string or not (p | regex_search('^[A-Za-z0-9_./-]+\\Z')) or p.startswith('/') or '..' in segments or (p != '.' and ('.' in segments or '' in segments)) %}{% set ns.bad = true %}{% elif p.startswith('-') %}{% set ns.dash = true %}{% elif p in ns.seen and not ns.twice %}{% set ns.twice = p %}{% endif %}{% set ns.seen = ns.seen + [p] %}{% endfor %}{% if ns.bad %}dbt_projects entries are relative folders inside the repo{% elif ns.dash %}dbt_projects entries cannot start with - (a command would read the folder as an option){% elif ns.twice %}dbt_projects lists '{{ ns.twice }}' twice{% endif %}{% endif %}
 orchestration:
   type: str
-  choices: [self-hosted]
+  choices: [self-hosted, platform]
   default: self-hosted
-  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler (dbt platform jobs ship in v0.4.2)"
+  help: "Who runs the dbt jobs. self-hosted: your own CI or scheduler. platform: dbt platform jobs, kept as code in jobs/*.yml (Starter or Enterprise plan)"
   when: "{{ 'dbt' in packs }}"
 engine:
   type: str
@@ -72,7 +72,7 @@ dbt_billed_tier:
   help: "The billed tier: each pull request builds its changed models in the warehouse, in its own schemas (BigQuery, with a CI identity)"
   when: "{{ 'dbt' in packs }}"
   validator: >-
-    {% if dbt_billed_tier and dbt_adapter not in ['bigquery', 'duckdb'] %}the billed tier supports bigquery in this release (duckdb for tests), not {{ dbt_adapter }}{% endif %}
+    {% if dbt_billed_tier and orchestration == 'platform' %}orchestration platform runs the billed build in the dbt platform's own CI job: answer dbt_billed_tier false{% elif dbt_billed_tier and dbt_adapter not in ['bigquery', 'duckdb'] %}the billed tier supports bigquery in this release (duckdb for tests), not {{ dbt_adapter }}{% endif %}
 dbt_ci_database:
   type: str
   default: ""
@@ -107,3 +107,25 @@ bigquery_maximum_bytes_billed:
   when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' }}"
   validator: >-
     {% if dbt_billed_tier and dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' and bigquery_maximum_bytes_billed <= 0 %}bigquery_maximum_bytes_billed must be a positive number of bytes{% endif %}
+# dbt platform orchestration (v0.4.2, decision 0010). The validators mirror scripts/scaffold.py platform_errors
+# (parity tests). Each validator repeats its question's `when` condition, as the billed answers do.
+dbt_platform_plan:
+  type: str
+  default: ""
+  help: "Your dbt platform plan: starter (personal access tokens, one project) or enterprise (service tokens). The Developer plan has no API"
+  when: "{{ 'dbt' in packs and orchestration == 'platform' }}"
+  validator: >-
+    {% if orchestration == 'platform' %}{% if dbt_platform_plan not in ['starter', 'enterprise'] %}dbt_platform_plan must be starter or enterprise (the Developer plan has no API){% elif dbt_platform_plan == 'starter' and (dbt_projects | length) > 1 %}dbt platform Starter allows one project, and dbt_projects lists {{ dbt_projects | length }}: use Enterprise, or one dbt project{% endif %}{% endif %}
+dbt_platform_host:
+  type: str
+  default: ""
+  help: "The host of your dbt platform access URL, from the account settings, for example ab123.us1.dbt.com (no https://)"
+  when: "{{ 'dbt' in packs and orchestration == 'platform' }}"
+  validator: >-
+    {% if orchestration == 'platform' %}{% if not (dbt_platform_host | regex_search('^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\\Z')) %}dbt_platform_host must be a lower-case host name such as ab123.us1.dbt.com, without https:// or a path{% elif dbt_platform_host == 'getdbt.com' or dbt_platform_host.endswith('.getdbt.com') %}dbt_platform_host {{ dbt_platform_host }} is a getdbt.com address, which dbt Labs turns off on 2027-02-03: use the access URL in your account settings, for example ab123.us1.dbt.com{% endif %}{% endif %}
+dbt_jobs_sync:
+  type: str
+  choices: [workflow, manual]
+  default: manual
+  help: "workflow: a push to the base branch runs sync in the GitHub environment scaffold-dbt-jobs (needs a public repository, or GitHub Pro, Team or Enterprise). manual: a person runs make scaffold-dbt-jobs-sync after each merge"
+  when: "{{ 'dbt' in packs and orchestration == 'platform' }}"

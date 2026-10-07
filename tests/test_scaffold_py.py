@@ -12,6 +12,7 @@ from helpers import (
     BASE_ANSWERS,
     BILLED_ANSWERS,
     DBT_ANSWERS,
+    PLATFORM_ANSWERS,
     PRETTIER,
     REPO,
     load_module,
@@ -709,7 +710,13 @@ def test_base_branch_validation_matches_copier(tmp_path, value):
             {"engine": "v2-oss", "dbt_adapter": "fabric", "dbt_version": "2.0.5"},
             "engine v2-oss has no fabric adapter",
         ),
-        ({"orchestration": "platform"}, "orchestration platform ships in v0.4.2"),
+        (
+            {"orchestration": "dbt-platform"},
+            (
+                "Invalid choice for 'orchestration': 'dbt-platform'"
+                " is not in ['self-hosted', 'platform']"
+            ),
+        ),
         (
             {"dbt_projects": ["../x"]},
             "dbt_projects entries are relative folders inside the repo",
@@ -869,9 +876,20 @@ def test_billed_errors_pass_valid_answers_and_an_off_tier():
     assert sc.billed_errors(off) == []  # presence sibling
 
 
-def test_orchestration_message_names_v0_4_2():
-    answers = {**BASE_ANSWERS, **DBT_ANSWERS, "orchestration": "dbt-platform"}
-    assert "orchestration dbt-platform ships in v0.4.2" in sc.validate(answers)
+def test_orchestration_platform_passes_validate():
+    assert sc.validate({**BASE_ANSWERS, **PLATFORM_ANSWERS}) == []
+
+
+def test_platform_errors_skip_a_self_hosted_repo():
+    """D2: the platform answers are asked only under the platform, so they are not checked without it."""
+    hidden = {**DBT_ANSWERS, "dbt_platform_plan": "", "dbt_platform_host": ""}
+    assert sc.platform_errors(hidden) == []
+    assert sc.platform_errors({**hidden, "orchestration": "platform"})  # sibling
+
+
+def test_platform_errors_refuse_an_unknown_sync_mode():
+    answers = {**PLATFORM_ANSWERS, "dbt_jobs_sync": "nightly"}
+    assert SYNC_ERROR in sc.platform_errors(answers)
 
 
 def test_v2_oss_adapters_are_dbt_adapters():
@@ -958,9 +976,12 @@ def _dbt_parity(tmp_path, question: str, change: dict, ok: bool) -> None:
     try:
         render(tmp_path / "p", **answers)
         copier_error = None
-    except ValueError as e:  # copier's non-interactive validator failure
+    except ValueError as e:  # copier's non-interactive validator or choice failure
         copier_error = str(e)
-        assert f"Validation error for question '{question}'" in copier_error
+        assert (
+            f"Validation error for question '{question}'" in copier_error
+            or f"Invalid choice for '{question}'" in copier_error
+        )
     # absolute expectation too: parity alone stays green if both validators drift together
     assert (copier_error is None) == ok
     assert (errors == []) == ok
@@ -1065,6 +1086,108 @@ def test_billed_answer_types_match_copier(tmp_path, question, change, message):
 )
 def test_billed_answers_pass_copier(tmp_path, change):
     _dbt_parity(tmp_path, "dbt_billed_tier", {**BILLED, **change}, True)
+
+
+PLATFORM = {k: v for k, v in PLATFORM_ANSWERS.items()}
+SYNC_ERROR = (
+    "Invalid choice for 'dbt_jobs_sync': 'nightly' is not in ['workflow', 'manual']"
+)
+HOST_ERROR = (
+    "dbt_platform_host must be a lower-case host name such as ab123.us1.dbt.com,"
+    " without https:// or a path"
+)
+PLATFORM_CASES = [
+    # copier checks the choices of a hidden --data answer too, so validate() checks them under self-hosted as well
+    ("dbt_jobs_sync", {"dbt_jobs_sync": "nightly"}, SYNC_ERROR),
+    (
+        "dbt_jobs_sync",
+        {
+            "orchestration": "self-hosted",
+            "dbt_platform_plan": "",
+            "dbt_platform_host": "",
+            "dbt_jobs_sync": "nightly",
+        },
+        SYNC_ERROR,
+    ),
+    (
+        "orchestration",
+        {"orchestration": "dbt-platform"},
+        (
+            "Invalid choice for 'orchestration': 'dbt-platform'"
+            " is not in ['self-hosted', 'platform']"
+        ),
+    ),
+    (
+        "dbt_platform_plan",
+        {"dbt_platform_plan": ""},
+        "dbt_platform_plan must be starter or enterprise (the Developer plan has no API)",
+    ),
+    (
+        "dbt_platform_plan",
+        {"dbt_platform_plan": "developer"},
+        "dbt_platform_plan must be starter or enterprise (the Developer plan has no API)",
+    ),
+    (
+        "dbt_platform_plan",
+        {"dbt_projects": ["core", "mkt"]},
+        (
+            "dbt platform Starter allows one project, and dbt_projects lists 2:"
+            " use Enterprise, or one dbt project"
+        ),
+    ),
+    ("dbt_platform_host", {"dbt_platform_host": ""}, HOST_ERROR),
+    (
+        "dbt_platform_host",
+        {"dbt_platform_host": "https://ab123.us1.dbt.com"},
+        HOST_ERROR,
+    ),
+    ("dbt_platform_host", {"dbt_platform_host": "ab123.us1.dbt.com/"}, HOST_ERROR),
+    ("dbt_platform_host", {"dbt_platform_host": "AB123.us1.dbt.com"}, HOST_ERROR),
+    ("dbt_platform_host", {"dbt_platform_host": "ab123.us1.dbt.com\n"}, HOST_ERROR),
+    ("dbt_platform_host", {"dbt_platform_host": "localhost"}, HOST_ERROR),
+    (
+        "dbt_platform_host",
+        {"dbt_platform_host": "cloud.getdbt.com"},
+        (
+            "dbt_platform_host cloud.getdbt.com is a getdbt.com address, which dbt Labs"
+            " turns off on 2027-02-03: use the access URL in your account settings,"
+            " for example ab123.us1.dbt.com"
+        ),
+    ),
+    (
+        "dbt_billed_tier",
+        {k: v for k, v in BILLED_ANSWERS.items() if k not in DBT_ANSWERS},
+        (
+            "orchestration platform runs the billed build in the dbt platform's own CI"
+            " job: answer dbt_billed_tier false"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("question", "change", "message"), PLATFORM_CASES)
+def test_platform_validation_matches_copier(tmp_path, question, change, message):
+    _dbt_parity(tmp_path, question, {**PLATFORM, **change}, False)
+    assert message in sc.validate({**BASE_ANSWERS, **PLATFORM, **change})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},  # presence sibling: the valid platform answers
+        {"dbt_platform_plan": "enterprise", "dbt_projects": ["core", "mkt"]},
+        {"dbt_jobs_sync": "manual"},
+        {"dbt_platform_host": "emea.dbt.com"},
+        # a hidden answer in --data still meets its validator in copier, so each validator repeats its `when`
+        {
+            "orchestration": "self-hosted",
+            "dbt_platform_plan": "",
+            "dbt_platform_host": "",
+        },
+    ],
+)
+def test_platform_answers_pass_copier(tmp_path, change):
+    _dbt_parity(tmp_path, "dbt_platform_plan", {**PLATFORM, **change}, True)
 
 
 def test_new_refuses_the_dbt_pack(tmp_path, capsys):
@@ -5121,8 +5244,8 @@ def test_update_answers_refuses_an_answer_outside_the_billed_tier(
     answers = {**BILLED_CHANGE, **BIGQUERY, "dbt_projects": [".", "transform"]}
     assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 2
     assert (
-        "dbt_projects: the --answers change mode takes only the billed-tier answers in"
-        " this release (and dbt_adapter, dbt_adapter_version)"
+        "dbt_projects: the --answers change mode takes only the billed-tier and"
+        " platform answers in this release (and dbt_adapter, dbt_adapter_version)"
         in capsys.readouterr().err
     )
     assert _git_out(p, "branch", "--show-current") == "main"
@@ -5173,6 +5296,84 @@ def test_update_answers_previews_the_egress_number_it_writes(
     assert f"framework create  {record.relative_to(p).as_posix()}" in plan
 
 
+# --- v0.4.2: dbt platform orchestration in the change mode and the refusals --------------------------------------
+
+PLATFORM_CHANGE = {
+    "orchestration": "platform",
+    "dbt_platform_plan": "starter",
+    "dbt_platform_host": "ab123.us1.dbt.com",
+    "dbt_jobs_sync": "workflow",
+}
+
+
+def test_dbt_refusal_refuses_platform_with_mesh(tmp_path):
+    """D4: the free gates need a platform token in GitHub to resolve the upstream projects."""
+    for name, deps in (("core", None), ("mkt", {"projects": [{"name": "core"}]})):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "dbt_project.yml").write_text(f"name: {name}\n")
+        if deps:
+            (tmp_path / name / "dependencies.yml").write_text(yaml.safe_dump(deps))
+    answers = {
+        **PLATFORM_ANSWERS,
+        "dbt_projects": ["core", "mkt"],
+        "dbt_platform_plan": "enterprise",
+    }
+    assert sc.dbt_refusal(tmp_path, answers, adding=False) == sc.PLATFORM_MESH
+    self_hosted = {**answers, "orchestration": "self-hosted"}
+    assert sc.dbt_refusal(tmp_path, self_hosted, adding=False) is None  # sibling
+
+
+def test_update_answers_turns_the_platform_on(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    assert (
+        sc.add_pack(p, "dbt", PLATFORM_CHANGE, "HEAD", dry_run=True, change=True) == 0
+    )
+    captured = capsys.readouterr()
+    assert "change mode takes only" not in captured.err
+    assert re.search(
+        r"owned\s+add\s+\.github/workflows/scaffold-dbt-jobs\.yml", captured.out
+    )
+    assert re.search(r"owned\s+add\s+scripts/scaffold/dbt_jobs\.py", captured.out)
+
+
+def test_update_answers_refuses_billed_off_and_platform_on_in_one_run(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """D12: copier deletes the sweep with the billed tier, so its pull request datasets need a sweep first."""
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers_file = p / ".copier-answers.scaffold.yml"
+    recorded = yaml.safe_load(answers_file.read_text())
+    answers_file.write_text(yaml.safe_dump({**recorded, **BIGQUERY, **BILLED_CHANGE}))
+    subprocess.run([*G, "commit", "-qam", "billed on"], cwd=p, check=True)
+    change = {**PLATFORM_CHANGE, "dbt_billed_tier": False}
+    assert sc.add_pack(p, "dbt", change, "HEAD", dry_run=False, change=True) == 2
+    assert sc.BILLED_TO_PLATFORM in capsys.readouterr().err
+    assert _git_out(p, "branch", "--show-current") == "main"
+    # sibling: turning the billed tier off alone is not this refusal
+    off = {"dbt_billed_tier": False}
+    assert sc.add_pack(p, "dbt", off, "HEAD", dry_run=True, change=True) == 0
+
+
+def test_update_answers_gives_billed_to_platform_before_platform_billed(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """D12 comes first: a run that leaves the billed tier on gets the two-run order."""
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers_file = p / ".copier-answers.scaffold.yml"
+    recorded = yaml.safe_load(answers_file.read_text())
+    answers_file.write_text(yaml.safe_dump({**recorded, **BIGQUERY, **BILLED_CHANGE}))
+    subprocess.run([*G, "commit", "-qam", "billed on"], cwd=p, check=True)
+    assert "dbt_billed_tier" not in PLATFORM_CHANGE
+    assert (
+        sc.add_pack(p, "dbt", PLATFORM_CHANGE, "HEAD", dry_run=True, change=True) == 2
+    )
+    err = capsys.readouterr().err
+    assert sc.BILLED_TO_PLATFORM in err
+    assert sc.PLATFORM_BILLED not in err
+
+
 def test_the_egress_record_names_the_ci_identity_and_its_open_decision():
     """R21: the team confirms the CI identity and the required check in this record."""
     answers = {**BILLED_ANSWERS, "base_branch": "main"}
@@ -5196,3 +5397,116 @@ def test_the_egress_record_names_the_ci_identity_and_its_open_decision():
     duckdb = {**answers, "dbt_adapter": "duckdb", "dbt_adapter_version": "1.10.0"}
     neutral = sc.warehouse_record(duckdb, "0007", "2026-10-05")
     assert "principalSet" not in neutral and "- CI identity: none." in neutral
+
+
+# --- v0.4.2 Task 3: the platform egress record and the orchestration line of the adoption record ----------------
+
+
+def test_adopt_with_the_platform_writes_the_egress_record(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, _ = _adopt_with_dbt(tmp_path, monkeypatch, answers=PLATFORM_ANSWERS)
+    assert rc == 0
+    egress = repo / "docs/decisions/0002-scaffold-platform-egress.md"
+    assert f"framework wrote   {egress.relative_to(repo)}" in capsys.readouterr().out
+    text = egress.read_text()
+    assert "# 0002 — GitHub holds dbt platform tokens" in text
+    adoption = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert (
+        "- Orchestration: dbt platform, Starter plan, `ab123.us1.dbt.com`." in adoption
+    )
+    assert (
+        "`scaffold-dbt-jobs` (the plan job) becomes a required status check" in adoption
+    )
+    assert not list(repo.glob("docs/decisions/*-scaffold-warehouse-egress.md"))
+
+
+def test_adopt_dry_run_lists_the_platform_record_after_the_adoption_record(
+    tmp_path, offline_preview, copier_spy, capsys
+):
+    repo = _team_repo(tmp_path, DBT_FILES)
+    assert (
+        sc.adopt({**ADOPT, **PLATFORM_ANSWERS}, repo, "HEAD", str(REPO), dry_run=True)
+        == 0
+    )
+    out = capsys.readouterr().out
+    adoption = re.search(
+        r"framework create  docs/decisions/(\d{4})-adopt-project-scaffold\.md", out
+    )
+    egress = re.search(
+        r"framework create  docs/decisions/(\d{4})-scaffold-platform-egress\.md", out
+    )
+    assert adoption and egress and int(egress[1]) == int(adoption[1]) + 1
+
+
+@pytest.mark.parametrize(
+    ("change", "facts", "absent"),
+    [
+        (
+            {},
+            [
+                "repository secret `DBT_API_KEY_READONLY`",
+                "a personal access token of a user with a Read-only license",
+                "the secret `DBT_API_KEY` of the environment `scaffold-dbt-jobs`",
+                "a personal access token of a user with a Developer license",
+                "stop working when that person leaves",
+                "Restrict the environment `scaffold-dbt-jobs` to the branch `main`",
+                "https://ab123.us1.dbt.com",
+            ],
+            ["service token"],
+        ),
+        (
+            {"dbt_platform_plan": "enterprise", "dbt_jobs_sync": "manual"},
+            [
+                "a service token with the Job Viewer permission set",
+                "a service token with the Job Admin permission set",
+                "make scaffold-dbt-jobs-sync",
+            ],
+            ["personal access token", "Restrict the environment"],
+        ),
+    ],
+)
+def test_the_platform_record_names_the_tokens_of_the_plan(change, facts, absent):
+    answers = {**BASE_ANSWERS, **PLATFORM_ANSWERS, "base_branch": "main", **change}
+    text = sc.platform_record(answers, "0007", "2026-10-07")
+    for fact in facts:
+        assert fact in text, fact
+    for fact in absent:  # absence sibling: each plan names only its own token kinds
+        assert fact not in text, fact
+    assert "**Status:** proposed" in text and "## Open team decisions" in text
+
+
+def test_update_answers_writes_the_platform_record_once(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    assert (
+        sc.add_pack(p, "dbt", PLATFORM_CHANGE, "HEAD", dry_run=True, change=True) == 0
+    )
+    plan = capsys.readouterr().out
+    assert (
+        sc.add_pack(p, "dbt", PLATFORM_CHANGE, "HEAD", dry_run=False, change=True) == 0
+    )
+    [record] = (p / "docs/decisions").glob("*-scaffold-platform-egress.md")
+    rel = record.relative_to(p).as_posix()
+    assert f"framework create  {rel}" in plan  # the preview names the number it writes
+    assert f"framework wrote   {rel}" in capsys.readouterr().out
+
+
+def test_add_pack_with_the_platform_writes_the_record_after_the_add_pack_record(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    answers = {**PACK_ANSWERS, **PLATFORM_CHANGE}
+    assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False) == 0
+    [added] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    [egress] = (p / "docs/decisions").glob("*-scaffold-platform-egress.md")
+    assert int(egress.name[:4]) == int(added.name[:4]) + 1
+    assert "- Orchestration: dbt platform" in added.read_text()
+
+
+def test_a_self_hosted_record_names_no_orchestration():
+    lines = sc.dbt_record_lines(
+        {**BASE_ANSWERS, **DBT_ANSWERS}, {"baselines": {".": 0}}
+    )
+    assert lines and not any("Orchestration" in ln for ln in lines)

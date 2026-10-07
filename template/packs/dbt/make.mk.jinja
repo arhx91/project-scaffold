@@ -13,7 +13,7 @@ scaffold-dbt-typecheck: ## dbt parse per project: every ref and source resolves 
 scaffold-dbt-test: ## dbt-bouncer per project against its baseline, and the baseline ratchet
 	@uv run --script scripts/scaffold/inputs.py dbt-models{% for p in dbt_projects %} ':(glob){{ '' if p == '.' else p ~ '/' }}**/*.sql'{% endfor %}
 	$(SCAFFOLD_DBT) test --before "$$SCAFFOLD_GUARD_BEFORE"
-scaffold-dbt-audit: ## package-lock.yml matches the declared packages
+scaffold-dbt-audit: ## package-lock.yml matches the declared packages{% if (orchestration | default('self-hosted')) == 'platform' %}, and jobs/*.yml is valid (dbt-jobs-as-code validate, offline){% endif %}
 	@uv run --script scripts/scaffold/inputs.py dbt-projects{% for p in dbt_projects %} '{{ '' if p == '.' else p ~ '/' }}dbt_project.yml'{% endfor %}
 	$(SCAFFOLD_DBT) audit
 scaffold-dbt-bouncer-baseline: ## Once, at adopt: write each project's .dbt-bouncer-baseline.json
@@ -31,4 +31,12 @@ scaffold-dbt-cleanup: ## drop the pull request's schemas (needs SCAFFOLD_PR)
 	$(SCAFFOLD_DBT_WAREHOUSE) cleanup --pr "$$SCAFFOLD_PR"
 scaffold-dbt-sweep: ## drop the schemas of closed pull requests (needs SCAFFOLD_OPEN)
 	$(SCAFFOLD_DBT_WAREHOUSE) sweep --open "$$SCAFFOLD_OPEN"
+{%- endif %}
+{%- if (orchestration | default('self-hosted')) == 'platform' %}
+SCAFFOLD_DBT_JOBS := uv run --python 3.12 --script scripts/scaffold/dbt_jobs.py
+.PHONY: scaffold-dbt-jobs-plan scaffold-dbt-jobs-sync
+scaffold-dbt-jobs-plan: ## what sync changes in dbt platform, as markdown in SCAFFOLD_REPORT (needs a read-only DBT_API_KEY)
+	$(SCAFFOLD_DBT_JOBS) plan --report "$$SCAFFOLD_REPORT"
+scaffold-dbt-jobs-sync: ## apply jobs/*.yml to dbt platform (needs a DBT_API_KEY with job admin rights)
+	$(SCAFFOLD_DBT_JOBS) sync
 {%- endif %}

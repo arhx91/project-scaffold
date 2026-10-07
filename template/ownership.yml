@@ -6,6 +6,7 @@ owned:        # rendered by copier; changed only by a template update (3-way mer
   - .github/workflows/scaffold-dbt-deps.yml
   - .github/workflows/scaffold-dbt-warehouse.yml
   - .github/workflows/scaffold-dbt-sweep.yml
+  - .github/workflows/scaffold-dbt-jobs.yml
   - .claude/agents/scaffold-reviewer.md
   - .claude/skills/isolated-review/**
   - .claude/rules/scaffold-*.md
@@ -39,12 +40,13 @@ seed:         # rendered once if missing (copier _skip_if_exists); never merged
 framework:    # created once by scaffold.py (adopt, a pack bootstrap) or by the v0.2.1 migration; never rendered. A pack
               # migration can bump pinned dev tools in pyproject.toml/uv.lock (bump_tools.py). The decision records
               # sit inside the seed folder <decisions_dir>/**: the named two-class exceptions (plan R7, v0.3.0 Task 10,
-              # and the warehouse egress record of the billed tier, v0.4.0).
+              # the warehouse egress record of the billed tier, v0.4.0, and the platform egress record, v0.4.2).
   - .scaffold/guard.baseline
   - "{{ decisions_dir | default('docs/decisions', true) }}/*-adopt-project-scaffold.md"
   - "{{ decisions_dir | default('docs/decisions', true) }}/*-scaffold-migration-record.md"
   - "{{ decisions_dir | default('docs/decisions', true) }}/*-scaffold-add-pack-*.md"
   - "{{ decisions_dir | default('docs/decisions', true) }}/*-scaffold-warehouse-egress.md"
+  - "{{ decisions_dir | default('docs/decisions', true) }}/*-scaffold-platform-egress.md"
   - pyproject.toml
   - uv.lock
   - .python-version

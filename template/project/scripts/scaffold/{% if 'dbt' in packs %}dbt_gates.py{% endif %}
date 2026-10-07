@@ -5,7 +5,8 @@
 """The dbt pack's gates (spec §3.3), one subcommand per make target: typecheck, audit, test, bouncer-baseline, lint,
 and lint-files (the pre-commit entry). deps-upgrade is the weekly deps workflow's step (spec §3.6, decision 0007).
 Each reads scripts/scaffold/dbt.yml, runs the pinned tools through uvx, and prints every error as
-`scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error."""
+`scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error. Under dbt platform orchestration, audit also runs
+dbt-jobs-as-code validate (v0.4.2)."""
 
 from __future__ import annotations
 
@@ -142,6 +143,26 @@ def load_config(root: Path) -> Config:
     return Config(**{k: [str(p) for p in v] if k == "projects" else str(v) for k, v in values.items()})
 
 
+# dbt platform orchestration (v0.4.2): read only by the jobs validate step and dbt_jobs.py, so Config stays as it is
+JKEYS = ("orchestration", "jobs_as_code_version", "platform_host", "platform_plan", "jobs_sync")
+
+
+@dataclass(frozen=True)
+class JConfig:
+    orchestration: str
+    jobs_as_code_version: str
+    platform_host: str
+    platform_plan: str
+    jobs_sync: str
+
+
+def load_jconfig(root: Path) -> JConfig:
+    data = _yaml(root / CONFIG)
+    if missing := [k for k in JKEYS if k not in data]:
+        raise GateError(f"{CONFIG} lacks {', '.join(missing)}: run the scaffold update to render it")
+    return JConfig(*(str(data[k]) for k in JKEYS))
+
+
 Runner = Callable[[list[str], Path, dict[str, str]], subprocess.CompletedProcess]
 
 
@@ -177,6 +198,30 @@ def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
         *loom,
         "dbt",
     ]
+
+
+def jobs_as_code_argv(version: str) -> list[str]:
+    """dbt-jobs-as-code (spec §4.4); scaffold.py dbt_pin_argvs resolves the same argv at adopt (parity test)."""
+    return ["uvx", "--python", TOOL_PYTHON, "--from", f"dbt-jobs-as-code=={version}", "dbt-jobs-as-code"]
+
+
+JOBS_DIR = "jobs"
+SECRET_PREFIX = "DBT_ENV_SECRET_"
+
+
+def _job_secrets(jobs: dict) -> list[str]:
+    """`job <key> sets the secret <names>` per job that overwrites a DBT_ENV_SECRET_ variable, in file order. dbt masks
+    a secret's current value as ********** (probe P3), so plan shows an UPDATE every time and sync writes it every
+    time, and the value sits in git. A malformed entry is left to dbt-jobs-as-code validate."""
+    out = []
+    for key, job in jobs.items():
+        env = job.get("custom_environment_variables") if isinstance(job, dict) else None
+        if not isinstance(env, list):
+            continue
+        names = sorted({str(n) for e in env if isinstance(e, dict) for n in e if str(n).startswith(SECRET_PREFIX)})
+        if names:
+            out.append(f"job {key} sets the secret{'s' if len(names) > 1 else ''} {', '.join(names)}")
+    return out
 
 
 def _rel(f: Path) -> str:
@@ -374,8 +419,68 @@ def typecheck(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
     return errors
 
 
-def audit(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
-    """package-lock.yml matches the declared packages: dbt deps --lock must leave a clean lock unchanged."""
+def jobs_inputs(root: Path, proj: str) -> list[str] | None:
+    """The jobs files of one project (spec §4.4), relative to the project, or None when jobs/ is absent (the project
+    uses no platform jobs). D5: the zero-input rule is the scaffold's, because dbt-jobs-as-code passes `jobs: {}`.
+    A *.yaml file fails: validate reads it, but plan and sync read only *.yml. A job that sets a DBT_ENV_SECRET_
+    variable fails (_job_secrets)."""
+    d = root / proj / JOBS_DIR
+    if not d.is_dir():
+        return None
+    if other := sorted(f.name for f in d.glob("*.yaml")):
+        raise GateError(
+            f"{proj}: {', '.join(f'{JOBS_DIR}/{n}' for n in other)}: rename to .yml: dbt-jobs-as-code plan and sync"
+            " read only *.yml"
+        )
+    files = sorted(d.glob("*.yml"))
+    if not files:
+        raise GateError(
+            f"{proj}: {JOBS_DIR}/ has no *.yml file: add the jobs YAML, or remove the folder if the project uses no"
+            " dbt platform jobs"
+        )
+    declared = 0
+    for f in files:
+        jobs = _yaml(f).get("jobs") or {}
+        if not isinstance(jobs, dict):
+            raise GateError(f"{_rel(f)}: jobs: must map job identifiers to jobs")
+        if secrets := _job_secrets(jobs):
+            raise GateError(
+                f"{proj}: {JOBS_DIR}/{f.name}: {' and '.join(secrets)}: set secret values in the dbt platform, not in"
+                " jobs YAML (the platform masks them, so every plan shows a change)"
+            )
+        declared += len(jobs)
+    if not declared:
+        raise GateError(
+            f"{proj}: {JOBS_DIR}/*.yml declares no job: dbt-jobs-as-code passes an empty file, so the gate fails it"
+        )
+    return [f"{JOBS_DIR}/{f.name}" for f in files]
+
+
+def validate_jobs(root: Path, cfg: Config, jobs: JConfig, run: Runner = RUN) -> list[str]:
+    """dbt-jobs-as-code validate per project, offline (no --online, no token): the jobs YAML is structurally valid."""
+    if jobs.orchestration != "platform":
+        return []
+    errors: list[str] = []
+    for proj in project_order(root, cfg.projects):
+        try:
+            files = jobs_inputs(root, proj)
+        except GateError as e:  # R9 of v0.4.1: one project's broken jobs/ does not stop the others
+            errors.append(str(e))
+            continue
+        if files is None:
+            print(f"scaffold-dbt-audit: {proj}: no {JOBS_DIR}/ folder; jobs validate skipped (no dbt platform jobs)")
+            continue
+        r = run([*jobs_as_code_argv(jobs.jobs_as_code_version), "validate", f"{JOBS_DIR}/*.yml"], root / proj, ENV)
+        if r.returncode:
+            errors.append(f"{proj}: dbt-jobs-as-code validate failed (exit {r.returncode}): {_tail(r, PARSE_TAIL)}")
+        else:
+            print(f"scaffold-dbt-audit: {proj}: {len(files)} jobs file(s) valid (dbt-jobs-as-code validate, offline)")
+    return errors
+
+
+def audit(root: Path, cfg: Config, run: Runner = RUN, jobs: JConfig | None = None) -> list[str]:
+    """package-lock.yml matches the declared packages: dbt deps --lock must leave a clean lock unchanged. Under the
+    platform, every jobs/*.yml is valid too (D5)."""
     profiles = write_profiles(root, cfg)
     errors: list[str] = []
     for proj in project_order(root, cfg.projects):
@@ -406,7 +511,7 @@ def audit(root: Path, cfg: Config, run: Runner = RUN) -> list[str]:
             )
         else:
             print(f"scaffold-dbt-audit: {proj}: package-lock.yml matches the declared packages")
-    return errors
+    return errors + (validate_jobs(root, cfg, jobs, run) if jobs is not None else [])
 
 
 def bouncer_argv(cfg: Config) -> list[str]:
@@ -655,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
     before = getattr(a, "before", "") or None
     gates: dict[str, Callable[[Config], list[str]]] = {
         "typecheck": lambda cfg: typecheck(root, cfg),
-        "audit": lambda cfg: audit(root, cfg),
+        "audit": lambda cfg: audit(root, cfg, jobs=load_jconfig(root)),
         "test": lambda cfg: test(root, cfg, before),
         "bouncer-baseline": lambda cfg: bouncer_baseline(root, cfg),
         "lint": lambda cfg: lint(root, cfg, before),
