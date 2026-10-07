@@ -1,10 +1,12 @@
 # dbt pack
 
-The dbt pack adds four free gates to an existing dbt repository: lint, typecheck, test and audit. In this release you add it with `/scaffold:adopt`, or later with `/scaffold:update-project`. A new dbt project is not supported yet.
+The dbt pack adds four free gates to an existing dbt repository: lint, typecheck, test and audit. A gate is a make target that must pass. `make scaffold-ci` runs all of them. You add the pack with `/scaffold:adopt`, or later with `/scaffold:update-project`. A new dbt project is not supported yet.
 
 ## What the pack checks
 
-Free means no warehouse, no credentials, no platform account and no cost. It does not mean offline. The first run needs network for the tool installs and for `dbt deps`. The free gates still need no warehouse. Under dbt platform orchestration, `scaffold-dbt-audit` also runs `dbt-jobs-as-code validate` on `jobs/*.yml`, offline. The pack also has a billed tier. It is new in v0.4.0, and it is optional. See [The billed tier](#the-billed-tier). Since v0.4.2, the pack can also keep dbt platform jobs as code. See [dbt platform orchestration](#dbt-platform-orchestration).
+Free means no warehouse, no credentials, no platform account and no cost. It does not mean offline: the first run needs network for the tool installs and for `dbt deps`. Under dbt platform orchestration, `scaffold-dbt-audit` also runs `dbt-jobs-as-code validate` on `jobs/*.yml`, offline.
+
+Two optional parts exist. The billed tier (since v0.4.0) builds the changed models in the warehouse. See [The billed tier](#the-billed-tier). dbt platform orchestration (since v0.4.2) keeps dbt platform jobs as code. See [dbt platform orchestration](#dbt-platform-orchestration).
 
 The pack uses these tools:
 
@@ -16,7 +18,7 @@ The pack uses these tools:
 
 Every tool runs through `uvx` with an exact version. The versions are in `scripts/scaffold/dbt.yml`, which copier renders from the answers. The pack adds nothing to your Python environment, your `pyproject.toml` or your requirements files.
 
-Five facts about every gate:
+Every gate works in this way:
 
 - A gate runs once for each folder in `dbt_projects`. It runs an upstream project before its downstream project, in the order of each `dependencies.yml`.
 - Each error starts with `scaffold-dbt-<gate>:`, and most errors name the project. A tool failure adds the last lines of the tool output.
@@ -175,13 +177,15 @@ The last check needs network. Before any write, adopt runs `uvx` with `--version
 
 A repository that you adopted without the dbt pack can get it later. If `detect` finds dbt projects and the answers have no `dbt`, `/scaffold:update-project` offers the pack. It asks the same questions as adopt. The script is `scaffold.py update --dest . --add-pack dbt --answers <file>`, and `--dry-run` prints the plan.
 
-The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. (If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on.) Copier updates the template with `dbt` added to `packs`. Then the script moves the `.sql` suppressions in `.scaffold/guard.baseline` to the pack's rules, and does steps 3 and 4 of adopt. Last, it writes the record `<decisions_dir>/NNNN-scaffold-add-pack-dbt.md`. add-pack also refuses what adopt refuses for dbt, including the pin check. It also refuses a dirty tree and a repository that is not adopted. It refuses a repository that already has the pack, and a project on a newer template than the plugin.
+The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. If that name exists from an earlier run in the same minute, the run adds `-2`, `-3` and so on. Copier updates the template with `dbt` added to `packs`. Then the script moves the `.sql` suppressions in `.scaffold/guard.baseline` to the pack's rules, and does steps 3 and 4 of adopt. Last, it writes the record `<decisions_dir>/NNNN-scaffold-add-pack-dbt.md`.
+
+add-pack refuses what adopt refuses for dbt, including the pin check. It also refuses a dirty tree and a repository that is not adopted. It refuses a repository that already has the pack, and a project on a newer template than the plugin.
 
 Add the pack in a change that does nothing else. The guard ratchet accepts the move of the `.sql` suppressions in the change that adds the pack. So in that one change, new `-- noqa` debt in `.sql` files can also pass.
 
 If adopt wrote the scaffold's pre-commit `exclude`, add-pack adds the pack's owned paths to it, for example `.github/workflows/scaffold-dbt-deps.yml`. Your own alternatives in that line stay. The record names the outcome.
 
-If the repository has no scaffold `exclude`, add-pack makes no edit. Two causes are possible. The team declined the line at adopt. Or the team changed the line, and add-pack does not find the adopt-day pattern in it. Then the record says `not refreshed` and lists the paths. Add these paths to your own `exclude` by hand.
+If the repository has no scaffold `exclude`, add-pack makes no edit. The team declined the line at adopt, or it changed the line so that add-pack does not find the adopt-day pattern. Then the record says `not refreshed` and lists the paths. Add these paths to your own `exclude` by hand.
 
 If you added the pack with v0.3.0, your `exclude` does not hold `.github/workflows/scaffold-dbt-deps.yml`. A plain update does not add it (decision 0007-3). Add this path to the `exclude` by hand.
 
@@ -219,10 +223,10 @@ The source `answer` means that the value came from you, not from a detected sour
 
 Dependabot and Renovate have no dbt ecosystem. So the pack adds the workflow `.github/workflows/scaffold-dbt-deps.yml`. Once a week, it runs `dbt deps --upgrade` in each project that declares packages, with your exact dbt version. The workflow has two outputs:
 
-- A pull request from the branch `scaffold/dbt-deps`, when a `package-lock.yml` changed. dbt changes the lock only inside the versions that `packages.yml` allows. Each run rewrites that branch, so do not push your own commits to it.
-- One issue with the title "scaffold-dbt-deps: newer dbt package releases need a packages.yml change". It lists each package whose newer release your `packages.yml` blocks: an exact pin, or a range with a cap below the latest release. `dbt deps --upgrade` cannot take these releases. Change the version in `packages.yml` by hand, then run `dbt deps` and commit the lock. The workflow rewrites the list every week and closes the issue when the list is empty.
+- If a `package-lock.yml` changed, a pull request from the branch `scaffold/dbt-deps`. dbt changes the lock only inside the versions that `packages.yml` allows. Each run rewrites that branch, so do not push your own commits to it.
+- One issue with the title "scaffold-dbt-deps: newer dbt package releases need a packages.yml change". It lists each package whose newer release your `packages.yml` blocks: an exact pin, or a range with a cap below the latest release. `dbt deps --upgrade` cannot take these releases. Change the version in `packages.yml` by hand, then run `dbt deps` and commit the lock. The workflow rewrites the list every week. If the list is empty, the workflow closes the issue.
 
-The workflow needs two repository settings: "Allow GitHub Actions to create and approve pull requests", and Issues turned on. If Issues are off, the issue step fails after the pull request step, so the lock pull request still opens. The workflow opens the pull request with `GITHUB_TOKEN`. GitHub then starts the CI checks of that pull request only after a maintainer approves the run.
+The workflow needs two repository options in GitHub: "Allow GitHub Actions to create and approve pull requests", and Issues turned on. If Issues are off, the issue step fails after the pull request step, so the lock pull request still opens. The workflow opens the pull request with `GITHUB_TOKEN`. GitHub then starts the CI checks of that pull request only after a maintainer approves the run.
 
 In CI, `scaffold-ci.yml` caches each project's `dbt_packages/`. The cache key holds the dbt version and a hash of `package-lock.yml`, `packages.yml` and `dependencies.yml`.
 
@@ -286,7 +290,7 @@ Here is a file with the six answers, for one dbt project at the repository root:
 
 ### The CI identity
 
-The workflow logs in to Google Cloud without a stored key. GitHub gives the job a short-lived token, and Google's workload identity federation exchanges it for access to BigQuery. The scaffold cannot grant or check these rights from the repository. Your team grants them in Google Cloud. These steps follow the README of `google-github-actions/auth`. The release check of v0.4.0 ran them on a sandbox project. v0.4.1 fixed what it found (decision 0009).
+The workflow logs in to Google Cloud without a stored key. GitHub gives the job a short-lived token, and Google's workload identity federation exchanges it for access to BigQuery. The scaffold cannot grant or check these rights from the repository. Your team grants them in Google Cloud. These steps follow the README of `google-github-actions/auth`. The release check of v0.4.0 ran them on a sandbox project, and v0.4.1 fixed what it found (decision 0009).
 
 1. Create a separate GCP project for CI. This is recommended, because the CI cost and the pull request datasets then stay apart from production. Put its name in `dbt_ci_database`. The nightly sweep of a repository works on the whole CI project. So give each repository its own CI project, or its own production schema names.
 2. Enable the Security Token Service API (`sts.googleapis.com`) in the project that holds the pool. Keyless login needs it.
@@ -298,7 +302,7 @@ The workflow logs in to Google Cloud without a stored key. GitHub gives the job 
 
 The build makes the `principalSet` an OWNER of each pull request dataset. The nightly sweep runs as another member of the same set, so it can drop the dataset. No grant is necessary for this. The workflow passes `SCAFFOLD_WIF_PROVIDER` to the build, and the build makes the `principalSet` from it and from the repository name. A value in another form stops the build before any dbt command, and the message shows the expected form.
 
-The identity reads production and writes only the pull request datasets. The warehouse egress record names the CI identity: the `principalSet` of the pool and the variable `SCAFFOLD_WIF_PROVIDER`. It also names the two grants: BigQuery User on the CI project and BigQuery Data Viewer on each production dataset. The team checks the grants against this record.
+The identity reads production and writes only the pull request datasets. The warehouse egress record names the identity (the `principalSet` of the pool and the variable `SCAFFOLD_WIF_PROVIDER`) and its two grants: BigQuery User on the CI project, and BigQuery Data Viewer on each production dataset. The team checks the grants against this record.
 
 A pull request from a fork or from Dependabot gets no warehouse credentials. For such a pull request, the workflow skips the build and prints `scaffold-dbt-warehouse: skipped, because a pull request from a fork or from Dependabot gets no warehouse credentials`. The free gates in `scaffold-ci.yml` still run.
 
@@ -313,11 +317,17 @@ A pull request from a fork or from Dependabot gets no warehouse credentials. For
 
 `make scaffold-dbt-guard` is a free gate, and `make scaffold-ci` runs it. It parses the base branch and the change, and it runs `dbt ls` with the CI target. It never connects to the warehouse. It uses the pull request number 0, because only the shape of the schema names matters. A relation outside the pull request's schemas fails with `<project>: <type> <node> writes to <database>.<schema>, outside the pull request's schemas`. The guard also fails on on-demand billing without a cost limit. Without a change to a model, it prints `nothing modified` and passes.
 
-`make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request. To run it on your own machine, log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project. A local run creates the pull request datasets under your own account, and the nightly sweep cannot drop them. The build prints a note about this. Drop them with `make scaffold-dbt-cleanup` and the same `SCAFFOLD_PR`. If you run the build locally before CI builds the same pull request, CI cannot use your datasets and fails with a 403. Drop your datasets first.
+`make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request.
+
+To run the build on your own machine, log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project. A local run creates the pull request datasets under your own account, and the nightly sweep cannot drop them. The build prints a note about this. Drop them with `make scaffold-dbt-cleanup` and the same `SCAFFOLD_PR`.
+
+If you run the build locally before CI builds the same pull request, CI cannot use your datasets and fails with a 403. Drop your datasets first.
 
 ### Cleanup and the sweep
 
-When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave datasets, and the nightly sweep drops them. The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete. If the cleanup or the sweep cannot drop a dataset, it names the dataset, drops the others, and fails. A dataset that a person made in a local run is an example.
+When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave datasets, and the nightly sweep drops them.
+
+The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete. If the cleanup or the sweep cannot drop a dataset, it names the dataset, drops the others, and fails. A dataset from a local run is an example.
 
 ### Turn the billed tier on
 
@@ -332,9 +342,13 @@ At adopt, `/scaffold:adopt` asks once whether to turn the billed tier on, and th
 7. Set the repository variable `SCAFFOLD_WIF_PROVIDER`.
 8. For a sqlfluff team only. If the answers change `dbt_adapter`, set `dialect` in your `.sqlfluff` to the new adapter. The update does not change that file, because your team owns it.
 
-The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the files of the billed tier: the two workflows, `scripts/scaffold/dbt_warehouse.py` and the new targets in `scaffold.mk`. Then the script writes the warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`, with the status "proposed". The run does not repeat the one-time steps of the pack: no rebaseline, no seed files, no bouncer baselines and no add-pack record. It refreshes the pre-commit `exclude` as add-pack does. The checks and the rollback are those of add-pack. Exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record was not written. It prints no list of steps left, and the message names how to leave the branch. A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the six answers of the billed tier, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
+The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the files of the billed tier: the two workflows, `scripts/scaffold/dbt_warehouse.py` and the new targets in `scaffold.mk`. Then the script writes the warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`, with the status "proposed". The run does not repeat the one-time steps of the pack: no rebaseline, no seed files, no bouncer baselines and no add-pack record. It refreshes the pre-commit `exclude` as add-pack does.
 
-The egress record names the CI identity and its two grants. It also names the pull request datasets, the cost limit and the data paths for the team to check. It also names the open decision: whether `scaffold-dbt-warehouse` becomes a required status check. One example of such a data path: a warehouse error message in the workflow log can show rows.
+The checks, the rollback and exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record was not written. It prints no list of steps left, and the message names how to leave the branch.
+
+A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the six answers of the billed tier, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
+
+The egress record names the CI identity and its two grants, the pull request datasets and the cost limit. It names the data paths for the team to check, for example a warehouse error message in the workflow log that shows rows. It also names the open decision: whether `scaffold-dbt-warehouse` becomes a required status check.
 
 The billed tier adds three rules to the constitution:
 
@@ -360,16 +374,30 @@ Each dbt project keeps its platform jobs in `jobs/*.yml`, in the project folder.
 
 - On each pull request, the workflow runs `dbt-jobs-as-code plan` for each project with a `jobs/` folder. It writes the result as one comment on the pull request. Each new push changes the same comment.
 - After the merge, `dbt-jobs-as-code sync` applies `jobs/*.yml` to the platform. With `dbt_jobs_sync: workflow`, the sync job of the workflow runs it on the push to the base branch. With `manual`, a person runs `make scaffold-dbt-jobs-sync`.
-- Every `plan` and `sync` call has `-l` (`--limit-projects-envs-to-yml`). So a run changes only the projects and the environments that the YAML names.
+- Every `plan` and `sync` call has `-l` (`--limit-projects-envs-to-yml`). So a run changes only the dbt projects and the environments that the YAML names. See [One jobs source for each environment](#one-jobs-source-for-each-environment).
 - The tools call `https://<dbt_platform_host>`, never the default `cloud.getdbt.com`.
 
 sync changes only the jobs whose name on the platform ends in `[[identifier]]`. A job that a person made in the platform UI, without `[[…]]` in its name, never changes.
 
 The scaffold renders no job. The billed build runs in the platform's own CI job, and your team defines that job in `jobs/*.yml`. See [An example `jobs/jobs.yml`](#an-example-jobsjobsyml).
 
-The comment has one row for each change. The row shows the action: DELETE, CREATE or UPDATE. It shows the type: a job or an environment variable overwrite. It also shows the identifier, the project id and the environment id. For a job update, it also shows the changed field paths, for example `settings.threads`. Deletions come first. The comment never shows a value: not for jobs, and never for environment variables. dbt masks the value of a `DBT_ENV_SECRET_` variable as `**********` in the API (tested on 2026-10-07). So a read-only token cannot read a secret through the plan.
+The comment has one row for each change, with deletions first. A row shows these items:
 
-If the plan fails, the comment has the title `dbt platform jobs: the plan failed`, and it shows no changes. So an older plan does not stay on the pull request. Two cases are different. If the checkout or the setup of uv fails, no new report exists. If the plan job times out, a failure report exists, because the plan script writes it first. But GitHub cancels a job that times out, and the comment step runs only `if: !cancelled()`, so it does not run. (This is an inference from GitHub's documented behaviour. It is not tested.) In both cases the old comment stays, and the plan job is red. Read the red job, not the old comment. When no dbt project has a `jobs/` folder, the comment says "No dbt project has a `jobs/` folder.", and the plan needs no token.
+- The action: DELETE, CREATE or UPDATE.
+- The type: a job or an environment variable overwrite.
+- The identifier, the project id and the environment id.
+- For a job update, the changed field paths, for example `settings.threads`.
+
+The comment never shows a value, for jobs or for environment variables. dbt masks the value of a `DBT_ENV_SECRET_` variable as `**********` in the API (tested on 2026-10-07). So a read-only token cannot read a secret through the plan.
+
+If the plan fails, the comment has the title `dbt platform jobs: the plan failed`, and it shows no changes. So an older plan does not stay on the pull request. Two cases are different:
+
+- If the checkout or the setup of uv fails, no new report exists.
+- If the plan job times out, the plan script wrote a failure report first. But GitHub cancels a job that times out, and the comment step runs only `if: !cancelled()`. So the comment step does not run. This is an inference from GitHub's documented behavior, not a test.
+
+In both cases the old comment stays, and the plan job is red. Read the red job, not the old comment.
+
+If no dbt project has a `jobs/` folder, the comment says "No dbt project has a `jobs/` folder.", and the plan needs no token.
 
 A pull request from a fork or from Dependabot gets no token. For such a pull request, the workflow skips the plan and prints `scaffold-dbt-jobs: plan skipped, because a pull request from a fork or from Dependabot gets no dbt platform token`. The free gates in `scaffold-ci.yml` still run.
 
@@ -377,6 +405,10 @@ The platform adds two rules to the constitution:
 
 - Jobs change only through `jobs/*.yml` and sync. A job that someone edits in the dbt platform UI changes back on the next sync. Review enforces it.
 - Every jobs file is valid and declares at least one job. No job sets a `DBT_ENV_SECRET_` variable. `make scaffold-dbt-audit` enforces it.
+
+### One jobs source for each environment
+
+`-l` limits a run by dbt project and environment, not by repository. A jobs source is one `jobs/` folder in one repository. Give each dbt environment exactly one jobs source. If two repositories, or two `jobs/` folders, sync to the same dbt environment, each sync deletes the jobs of the other source. The plan of each source shows the jobs of the other source as DELETE rows. If both sources use the same job identifier, the plan shows an UPDATE row instead.
 
 ### The answers
 
@@ -418,7 +450,7 @@ The workflow uses two tokens. The plan token reads. The sync token changes jobs.
 
 On Starter, both tokens are personal, because Starter service tokens serve only the Semantic Layer.
 
-A personal access token runs the plan and the sync on Enterprise (tested on 2026-10-07 on a partner account). The two read-only tokens in the table are not tested yet: the Job Viewer service token and the Starter token of a Read-only license. They come from the permission tables in the dbt docs. This is an inference, not a test. If a read-only token fails the plan, the plan comment says that the plan failed.
+A personal access token runs the plan and the sync on Enterprise (tested on 2026-10-07 on a partner account). Two tokens in the table are not tested: the Job Viewer service token, and the Starter token of a Read-only license. The Starter plan path as a whole is not tested. These rows come from the permission tables in the dbt docs, so they are inferences. If a read-only token fails the plan, the plan comment says that the plan failed.
 
 Where each token lives:
 
@@ -436,8 +468,15 @@ The run that turns the platform on writes the egress record `<decisions_dir>/NNN
 
 1. Run `/scaffold:update-project` with the four platform answers. This is the change mode, `scaffold.py update --dest . --answers <file>`. At adopt, `/scaffold:adopt` takes the same answers. Review the branch, and commit it.
 2. Add the repository secret `DBT_API_KEY_READONLY` with the plan token.
-3. With `dbt_jobs_sync: workflow`, create the environment `scaffold-dbt-jobs` before the first push to the base branch (Settings, Environments). It is not tested whether GitHub creates the environment on its own at the first run. Restrict it to the base branch: under Deployment branches, choose Selected branches, and add the base branch. Then add its secret `DBT_API_KEY` with the sync token. Without the branch rule, a branch author can add a job that reads the sync token.
-4. In each dbt project with platform jobs, add `jobs/jobs.yml`. Start from the example below, with your own ids. The key of each job under `jobs:` is its identifier. sync adds ` [[identifier]]` to the job's name on the platform. If you also end the name in the YAML with `[[identifier]]`, as the example does, use the same identifier as the key. A `[[…]]` in the name replaces the key as the identifier. If the two differ, the plan sees a new job under the key and a deletion of the other identifier. So each sync can delete the job and create it again, with a new job id. This is an inference from the source of dbt-jobs-as-code 1.21.0, not a test.
+3. If `dbt_jobs_sync` is `workflow`, set up the GitHub environment `scaffold-dbt-jobs` before the first push to the base branch. Do these steps in this order:
+   1. Create the environment on the Environments page of the repository in GitHub.
+   2. Add a deployment branch rule for the base branch, for example `main`. Under Deployment branches, choose Selected branches, and add the base branch.
+   3. Then add the environment secret `DBT_API_KEY` with the sync token.
+
+   Do not skip the first two steps. If the environment does not exist, GitHub creates it on the first workflow run that names it. That environment has no branch rule and no protection rules (tested on 2026-10-07). A workflow on any branch can read a secret in an environment without a branch rule. So a branch author can then add a job that reads the sync token.
+4. In each dbt project with platform jobs, add `jobs/jobs.yml`. Start from the example below, with your own ids.
+
+   The key of each job under `jobs:` is its identifier. sync adds ` [[identifier]]` to the job's name on the platform. If you also end the name in the YAML with `[[identifier]]`, as the example does, use the same identifier as the key. A `[[…]]` in the name replaces the key as the identifier. If the two differ, the plan sees a new job under the key and a deletion of the other identifier. So each sync can delete the job and create it again, with a new job id. This is an inference from the source of dbt-jobs-as-code 1.21.0, not a test.
 5. Open a pull request. `scaffold-ci` runs the jobs step of the audit. The plan comment shows each new job as a CREATE row.
 6. Merge. With `workflow`, the sync job applies the jobs. With `manual`, run `make scaffold-dbt-jobs-sync` on the base branch, with `DBT_API_KEY` set to a token with job admin rights.
 
@@ -498,7 +537,7 @@ Two facts of the platform apply to the CI job:
 
 Two facts of the platform apply to every job:
 
-- A job with every trigger off must state `job_type: other`. dbt stores such a job as `other`, and the tool fills in `scheduled` when the YAML has no `job_type`. Without `job_type: other`, every plan shows a false UPDATE of `job_type`, and every sync writes it again (tested on 2026-10-07).
+- A job with every trigger off must state `job_type: other`. dbt stores such a job as `other`. If the YAML has no `job_type`, the tool fills in `scheduled`. Without `job_type: other`, every plan shows a false UPDATE of `job_type`, and every sync writes it again (tested on 2026-10-07).
 - A job never sets a `DBT_ENV_SECRET_` variable in `custom_environment_variables`. dbt masks the current value as `**********`, so the tool never sees a match. Every plan then shows an UPDATE, every sync writes the variable again, and the value sits in git (tested on 2026-10-07). The audit refuses such a job, for example `.: jobs/jobs.yml: job nightly sets the secret DBT_ENV_SECRET_KEY: set secret values in the dbt platform, not in jobs YAML (the platform masks them, so every plan shows a change)`. Set the secret value in the platform UI, at project or environment level.
 
 ### Targets of the platform
@@ -537,7 +576,9 @@ The gate uses the team's pin so that the checks and the team's own runs agree. C
 
 ### Why does the first run need network?
 
-`uvx` downloads each pinned tool on its first use. If declared packages are not installed, `dbt parse` refuses to run. `dbt deps` contacts `hub.getdbt.com`, also with a lock. Later runs use the uv cache and `dbt_packages/`. The billed tier's guard and build parse the base branch in a git worktree. When the package files there are the same as in your branch, they reuse your `dbt_packages/` and run no `dbt deps`. A project without packages runs offline after the tools are cached. If `dbt deps` fails, the gate says so: `dbt deps failed (exit <code>); the first run needs network (hub.getdbt.com)`.
+`uvx` downloads each pinned tool on its first use. If declared packages are not installed, `dbt parse` refuses to run. `dbt deps` contacts `hub.getdbt.com`, also with a lock. Later runs use the uv cache and `dbt_packages/`.
+
+The billed tier's guard and build parse the base branch in a git worktree. When the package files there are the same as in your branch, they reuse your `dbt_packages/` and run no `dbt deps`. A project without packages runs offline after the tools are cached. If `dbt deps` fails, the gate says so: `dbt deps failed (exit <code>); the first run needs network (hub.getdbt.com)`.
 
 ### Why are package macros not linted under sqlfluff?
 
@@ -549,11 +590,11 @@ Not yet. `scaffold.py new` with the dbt pack exits with `new dbt projects: not y
 
 ### Does it work with Bitbucket Pipelines?
 
-`make scaffold-ci` runs in any CI system that has `uv`, `git` and `make`. The scaffold renders GitHub Actions workflows only: `scaffold-ci.yml` and `scaffold-dbt-deps.yml`. With the billed tier, it renders four workflows: `scaffold-ci.yml`, `scaffold-dbt-deps.yml`, `scaffold-dbt-warehouse.yml` and `scaffold-dbt-sweep.yml`. With dbt platform orchestration, it renders three workflows: `scaffold-ci.yml`, `scaffold-dbt-deps.yml` and `scaffold-dbt-jobs.yml`. For another CI system, call `make scaffold-ci` from your own pipeline. The weekly package upgrade and the `dbt_packages/` cache are then yours to set up. The billed build, the cleanup and the sweep are also yours to set up. So are the plan comment and the sync of the platform jobs.
+`make scaffold-ci` runs in any CI system that has `uv`, `git` and `make`. The scaffold renders GitHub Actions workflows only: `scaffold-ci.yml` and `scaffold-dbt-deps.yml`. The billed tier adds `scaffold-dbt-warehouse.yml` and `scaffold-dbt-sweep.yml`. dbt platform orchestration adds `scaffold-dbt-jobs.yml`. For another CI system, call `make scaffold-ci` from your own pipeline. You then set up the rest yourself. This includes the weekly package upgrade and the `dbt_packages/` cache. It also includes the billed build, the cleanup, the sweep, the plan comment and the sync of the platform jobs.
 
 ### What do the free gates not prove?
 
-They do not prove that the data is correct. No free gate runs a model or reads a row. A dbt test, a column type and an empty table all need the warehouse. The free gates still need no warehouse. The billed tier is new in v0.4.0, and it is optional. It builds the changed models in the warehouse for each pull request. See [The billed tier](#the-billed-tier).
+They do not prove that the data is correct. No free gate runs a model or reads a row. A dbt test, a column type and an empty table all need the warehouse. The optional billed tier builds the changed models in the warehouse for each pull request. See [The billed tier](#the-billed-tier).
 
 ### A dbt-core upgrade fails to resolve. Why?
 
@@ -596,7 +637,9 @@ Yes, since v0.4.1. Change the answers `engine`, `dbt_version` and `dbt_adapter_v
 copier update -a .copier-answers.scaffold.yml --trust --defaults --vcs-ref v<version> -d engine=v2-oss -d dbt_version=2.0.5 -d dbt_adapter_version=
 ```
 
-`v<version>` is the template release of your project, the `_commit` value in `.copier-answers.scaffold.yml`. `--vcs-ref` keeps that template version, so the pull request holds only the engine switch. This run has no preview and no rollback (decision 0008, A36). Copier refuses a tree with uncommitted changes, so commit your work first. The engine keys in `dbt.yml` then change with the answers. Then run `dbt deps` with the new engine, and commit the lock that it writes, in the same pull request. dbt-core and dbt-oss write the lock in different forms for the same package versions. The guard and the build parse the base branch with the engine of your branch. In that worktree, they accept the lock that the new engine writes, because the worktree is thrown away after the parse. The lock checks of your branch stay as they are.
+`v<version>` is the template release of your project, the `_commit` value in `.copier-answers.scaffold.yml`. `--vcs-ref` keeps that template version, so the pull request holds only the engine switch. This run has no preview and no rollback (decision 0008, A36). Copier refuses a tree with uncommitted changes, so commit your work first. The engine keys in `dbt.yml` then change with the answers.
+
+Then run `dbt deps` with the new engine, and commit the lock that it writes, in the same pull request. dbt-core and dbt-oss write the lock in different forms for the same package versions. The guard and the build parse the base branch with the engine of your branch. In that worktree, they accept the lock that the new engine writes, because the worktree is thrown away after the parse. The lock checks of your branch stay as they are.
 
 ### Can I use Databricks, Snowflake or Fabric?
 
@@ -604,7 +647,9 @@ Not yet for the billed tier. The free gates work on these adapters. The billed t
 
 ### Can I use the billed tier with dbt Mesh?
 
-Not in v0.4.0, v0.4.1 or v0.4.2. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run. If a project gets cross-project refs after the billed tier is on, the guard skips with the note `scaffold-dbt-guard: <project>: skipped: the billed tier does not support dbt mesh (cross-project refs) in this release`. The guard prints one line for each project. Each other project gets the line `scaffold-dbt-guard: <project>: skipped, because another project in this repository uses dbt mesh`. So `make scaffold-ci` still passes. The build refuses with `<project>: the billed tier does not support dbt mesh (cross-project refs) in this release: the free gates still run`.
+Not in v0.4.0, v0.4.1 or v0.4.2. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run.
+
+If a project gets cross-project refs after the billed tier is on, the guard skips with the note `scaffold-dbt-guard: <project>: skipped: the billed tier does not support dbt mesh (cross-project refs) in this release`. The guard prints one line for each project. Each other project gets the line `scaffold-dbt-guard: <project>: skipped, because another project in this repository uses dbt mesh`. So `make scaffold-ci` still passes. The build refuses with `<project>: the billed tier does not support dbt mesh (cross-project refs) in this release: the free gates still run`.
 
 ### `uvx` fails to install dbt on my machine. Why?
 
@@ -612,7 +657,9 @@ Without a pin, `uvx` takes the first Python that it finds. On some machines that
 
 ### Can I use dbt platform orchestration with dbt Mesh?
 
-No, not in v0.4.2. Adopt, add-pack and `update --answers` refuse the platform for a project with cross-project refs. Under the platform, dbt-loom reads the upstream manifests from the dbt platform API. So the free gates in `scaffold-ci.yml` need a dbt platform token in GitHub. A pull request from a fork gets no secrets, so its free gates turn red. Also, the Starter plan allows one project, and cross-project refs need the Enterprise plan. A later release can solve this. Until then, use `orchestration: self-hosted`, engine v1 and dbt-loom.
+No, not in v0.4.2. Adopt, add-pack and `update --answers` refuse the platform for a project with cross-project refs. Under the platform, dbt-loom reads the upstream manifests from the dbt platform API. So the free gates in `scaffold-ci.yml` need a dbt platform token in GitHub. A pull request from a fork gets no secrets, so its free gates turn red.
+
+Also, the Starter plan allows one project, and cross-project refs need the Enterprise plan. A later release can solve this. Until then, use `orchestration: self-hosted`, engine v1 and dbt-loom.
 
 ### My repository is private on GitHub Free. Can sync run in a workflow?
 
