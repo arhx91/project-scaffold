@@ -5021,6 +5021,32 @@ def test_add_pack_records_an_exclude_it_did_not_find(
     )
 
 
+@pytest.mark.parametrize(
+    ("outcome", "new_owned", "has", "lacks"),
+    [
+        (
+            "not found",
+            [".github/workflows/scaffold-dbt-deps.yml"],
+            "Add `.github/workflows/scaffold-dbt-deps.yml`",
+            "adds no owned path",
+        ),
+        (
+            "not found",
+            [],
+            "This run adds no owned path, so nothing is needed by hand",
+            "``",
+        ),
+        ("refreshed", [], "refreshed with the owned paths of the dbt pack", "``"),
+        ("unchanged", [], "unchanged", "``"),
+    ],
+)
+def test_exclude_outcome_line_names_no_empty_path(outcome, new_owned, has, lacks):
+    # the v0.4.2 release check: billed tier off printed "Add `` to it by hand"
+    line = sc.exclude_outcome_line(outcome, "dbt", new_owned)
+    assert has in line
+    assert lacks not in line
+
+
 # --- v0.4.0 Task 5: the change mode (update --answers), the egress record and the adoption record ---------------
 
 
@@ -5115,6 +5141,21 @@ def test_update_answers_writes_no_record_when_the_tier_was_on_already(
     change = {"bigquery_maximum_bytes_billed": 20_000_000_000}
     assert sc.add_pack(p, "dbt", change, "HEAD", dry_run=False, change=True) == 0
     assert list((p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")) == []
+
+
+def test_update_answers_billed_off_without_an_exclude_needs_nothing_by_hand(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers_file = p / ".copier-answers.scaffold.yml"
+    recorded = yaml.safe_load(answers_file.read_text())
+    answers_file.write_text(yaml.safe_dump({**recorded, **BIGQUERY, **BILLED_CHANGE}))
+    subprocess.run([*G, "commit", "-qam", "billed on"], cwd=p, check=True)
+    change = {"dbt_billed_tier": False}
+    assert sc.add_pack(p, "dbt", change, "HEAD", dry_run=False, change=True) == 0
+    out = capsys.readouterr().out
+    assert "pre-commit exclude: " in out  # presence sibling: the line is printed
+    assert "Add `` " not in out
 
 
 def test_update_answers_rolls_back_a_failed_copier_update(
@@ -5452,6 +5493,10 @@ def test_adopt_dry_run_lists_the_platform_record_after_the_adoption_record(
                 "stop working when that person leaves",
                 "Restrict the environment `scaffold-dbt-jobs` to the branch `main`",
                 "https://ab123.us1.dbt.com",
+                "except the values of `DBT_ENV_SECRET_` variables, which dbt masks",
+                "before you add its secret",
+                "GitHub creates a missing environment at the first run that names it, with no branch rule",
+                "One jobs source for each dbt environment",
             ],
             ["service token"],
         ),
@@ -5461,6 +5506,8 @@ def test_adopt_dry_run_lists_the_platform_record_after_the_adoption_record(
                 "a service token with the Job Viewer permission set",
                 "a service token with the Job Admin permission set",
                 "make scaffold-dbt-jobs-sync",
+                "except the values of `DBT_ENV_SECRET_` variables, which dbt masks",
+                "One jobs source for each dbt environment",
             ],
             ["personal access token", "Restrict the environment"],
         ),
