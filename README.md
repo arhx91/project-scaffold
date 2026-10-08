@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.4.2) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.4.3) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 

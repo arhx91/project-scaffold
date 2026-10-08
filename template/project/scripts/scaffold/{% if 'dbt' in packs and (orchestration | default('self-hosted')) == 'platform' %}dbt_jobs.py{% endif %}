@@ -131,7 +131,7 @@ def render_plan(results: list[tuple[str, list[dict]]], sync: str, base: str) -> 
         if sync == "workflow"
         else f"Sync is manual in this repository: run `make scaffold-dbt-jobs-sync` after the merge into `{base}`."
     )
-    lines.append(f"This plan ran with a read-only token. {when} The comment shows no values.")
+    lines.append(f"The plan only reads from dbt platform. {when} The comment shows no values.")
     return "\n".join(lines) + "\n"
 
 

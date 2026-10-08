@@ -1634,7 +1634,19 @@ EXCLUDE_OUTCOMES = {  # add-pack record lines (plan Task 4)
     "unchanged": "unchanged",
     "not found": "not refreshed: the top-level exclude does not hold the adopt-day pattern (declined at adopt, or"
     " changed by the team). Add `{paths}` to it by hand if the team's hooks rewrite those files",
+    "not found, none new": "not refreshed: the top-level exclude does not hold the adopt-day pattern (declined at"
+    " adopt, or changed by the team). This run adds no owned path, so nothing is needed by hand",
 }
+
+
+def exclude_outcome_line(outcome: str, pack: str, new_owned: list[str]) -> str:
+    """The record and console line of an exclude outcome. A run that adds no owned path (the billed tier off) names
+    no path to add by hand (v0.4.2 release check)."""
+    if outcome == "not found" and not new_owned:
+        outcome = "not found, none new"
+    return EXCLUDE_OUTCOMES[outcome].format(pack=pack, paths="`, `".join(new_owned))
+
+
 TOP_REPOS = re.compile(r"^repos:", re.MULTILINE)
 TOP_EXCLUDE = re.compile(r"^exclude:(?P<value>[^\r\n]*)", re.MULTILINE)
 GLOBAL_FLAGS = re.compile(
@@ -2758,7 +2770,8 @@ def platform_record(answers: dict, number: str, date: str) -> str:
         (
             f"- Plan token: the repository secret `DBT_API_KEY_READONLY`: {tokens['plan']}. Every pull request"
             " job of this repository can read it, because an environment cannot fence a pull request job. It reads"
-            " job settings, runs and environment variable values in its scope."
+            " job settings, runs and environment variable values in its scope, except the values of"
+            " `DBT_ENV_SECRET_` variables, which dbt masks."
         ),
         sync,
     ]
@@ -2772,12 +2785,19 @@ def platform_record(answers: dict, number: str, date: str) -> str:
             [
                 (
                     f"- Restrict the environment `scaffold-dbt-jobs` to the branch `{base}` (Settings, Environments,"
-                    " Deployment branches). Without the rule, a branch author can add a job that reads the sync token."
-                    " Open."
+                    " Deployment branches) before you add its secret. GitHub creates a missing environment at the"
+                    " first run that names it, with no branch rule. Without the rule, a branch author can add a job"
+                    " that reads the sync token. Open."
                 )
             ]
             if workflow
             else []
+        ),
+        (
+            "- One jobs source for each dbt environment: only the `jobs/` folders of this repository sync to the"
+            " dbt environments that `jobs/*.yml` names. A second repository or folder that syncs to the same"
+            " environment deletes these jobs at its next sync, because `-l` limits by environment, not by"
+            " repository. Open."
         ),
         "- Rotate the tokens on a team calendar: dbt platform documents no expiry. Open.",
         # R21 of v0.4.0: the change mode writes no other record that holds this decision
@@ -3126,9 +3146,7 @@ def add_pack(
             )
     elif exclude_old != exclude_new:
         exclude = "not found"
-    exclude_line = EXCLUDE_OUTCOMES[exclude].format(
-        pack=pack, paths="`, `".join(new_owned)
-    )
+    exclude_line = exclude_outcome_line(exclude, pack, new_owned)
     leave = (
         f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
     )

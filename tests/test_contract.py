@@ -927,3 +927,11 @@ def test_the_adopt_skill_describes_the_dbt_pack():
         "sql_formatter",
     ):
         assert fact in text, fact
+
+
+def test_platform_skills_name_the_branch_rule_order_and_one_jobs_source():
+    # v0.4.2 release check findings 1 and 2: an agent tells the user both
+    for name in ("adopt", "update-project"):
+        text = (SKILLS_DIR / name / "SKILL.md").read_text()
+        assert "before the secret" in text, name
+        assert "one jobs source" in text, name

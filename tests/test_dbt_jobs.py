@@ -233,6 +233,15 @@ def test_render_plan_says_no_change_and_names_the_manual_sync(repo):
     assert m.field_paths("root['execute_steps'][1]") == "execute_steps[1]"
 
 
+@pytest.mark.parametrize("sync", ["workflow", "manual"])
+def test_render_plan_makes_no_claim_about_the_token(repo, sync):
+    # the v0.4.2 release check: the secret held a write token, and the comment said "read-only token"
+    m = jobs_mod(repo)
+    text = m.render_plan([(".", [])], sync, "main")
+    assert "The plan only reads from dbt platform." in text  # presence sibling
+    assert "read-only token" not in text
+
+
 def test_plan_without_a_report_file_prints_the_report_once(repo, capsys):
     m = jobs_mod(repo)
     assert m.plan(repo, *config(m, repo), None, run=Fake(), environ={}) == []
