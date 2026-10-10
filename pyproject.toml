@@ -17,7 +17,7 @@ dev = [
   # actionlint runs shellcheck on `run:` scripts only when shellcheck is on PATH: the GitHub runner has it, so pin it here too
   "shellcheck-py>=0.11",
   "duckdb>=1.1",
-  "ruff>=0.14",
+  "ruff>=0.16.10",
   "packaging>=24",
 ]
 
