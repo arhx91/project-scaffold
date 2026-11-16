@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -1100,3 +1101,49 @@ def test_a_marker_already_at_the_base_does_not_pass_growth(proj):
     assert (
         "outside the files" not in msg
     )  # no exemption: the full totals, the default message
+
+
+# v0.5.0 Task 5 fix round 1: the scaffold's own Python must pass the guard's core suppression rule, in every
+# render. A template script renders into scripts/scaffold/, and the guard scans it there (no exemption).
+JINJA_IF = re.compile(r"\{%[^%]*%\}")
+
+
+def _rendered_path(src: Path) -> str:
+    """The path a template file renders to: the Jinja conditions in its name drop out, and so does .jinja."""
+    rel = JINJA_IF.sub("", src.relative_to(REPO / "template/project").as_posix())
+    return rel.removesuffix(".jinja")
+
+
+def _pack_exemptions() -> tuple[str, ...]:
+    """Every pack's guard-exempt prefixes: the guard skips them in a project with that pack."""
+    lines = (
+        ln.strip()
+        for f in (REPO / "template/packs").glob("*/guard-exempt.lines")
+        for ln in f.read_text().splitlines()
+    )
+    return tuple(ln for ln in lines if ln and not ln.startswith("#"))
+
+
+def test_template_python_carries_no_suppression_without_why_and_until():
+    guard = load_module(REPO / "template/project" / GUARD, "guard_source")
+    rule, exempt = guard.CORE_RULE, _pack_exemptions()
+    files = [
+        (src, rel)
+        for src in sorted((REPO / "template/project").rglob("*"))
+        if src.is_file()
+        and (rel := _rendered_path(src)).endswith((".py", ".pyi"))
+        and "__pycache__" not in rel
+    ]
+    assert len(files) >= 10  # the zero-input rule: the scan saw the template scripts
+    assert any(rel == "scripts/scaffold/dbt_warehouse.py" for _, rel in files)
+    assert not "scripts/scaffold/dbt_warehouse.py".startswith(
+        exempt
+    )  # scanned, and not skipped
+    hits = [
+        f"{rel}:{n}: {line.strip()}"
+        for src, rel in files
+        if not rel.startswith(exempt)
+        for n, line in enumerate(src.read_text().splitlines(), 1)
+        if rule.match.search(line) and not (rule.unless and rule.unless.search(line))
+    ]
+    assert hits == []

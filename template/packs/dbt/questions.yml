@@ -69,14 +69,14 @@ sql_formatter_version:
 dbt_billed_tier:
   type: bool
   default: false
-  help: "The billed tier: each pull request builds its changed models in the warehouse, in its own schemas (BigQuery, with a CI identity)"
+  help: "The billed tier: each pull request builds its changed models in the warehouse, in its own schemas (BigQuery or Fabric, with a CI identity)"
   when: "{{ 'dbt' in packs }}"
   validator: >-
-    {% if dbt_billed_tier and orchestration == 'platform' %}orchestration platform runs the billed build in the dbt platform's own CI job: answer dbt_billed_tier false{% elif dbt_billed_tier and dbt_adapter not in ['bigquery', 'duckdb'] %}the billed tier supports bigquery in this release (duckdb for tests), not {{ dbt_adapter }}{% endif %}
+    {% if dbt_billed_tier and orchestration == 'platform' %}orchestration platform runs the billed build in the dbt platform's own CI job: answer dbt_billed_tier false{% elif dbt_billed_tier and dbt_adapter not in ['bigquery', 'fabric', 'duckdb'] %}the billed tier supports bigquery and fabric in this release (duckdb for tests), not {{ dbt_adapter }}{% elif dbt_billed_tier and dbt_adapter == 'fabric' and (dbt_adapter_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) and (dbt_adapter_version.split('.') | map('int') | list) < [1, 12, 0] %}the billed tier on fabric needs dbt_adapter_version 1.12.0 or later{% endif %}
 dbt_ci_database:
   type: str
   default: ""
-  help: "BigQuery: the GCP project that holds the pull request datasets. DuckDB (tests only): the database file"
+  help: "BigQuery: the GCP project that holds the pull request datasets. Fabric: the CI warehouse that holds the pull request schemas. It must not be a production warehouse. DuckDB (tests only): the database file"
   when: "{{ 'dbt' in packs and dbt_billed_tier }}"
   validator: >-
     {% if dbt_billed_tier and not dbt_ci_database %}dbt_ci_database is needed for the billed tier{% endif %}
@@ -86,7 +86,7 @@ dbt_prod_targets:
   help: "Each dbt project's production database and schema, as {project: {database: ..., schema: ...}}. The build defers to them"
   when: "{{ 'dbt' in packs and dbt_billed_tier }}"
   validator: >-
-    {% set ns = namespace(err='') %}{% if not dbt_billed_tier %}{% elif dbt_prod_targets is not mapping %}{% set ns.err = 'dbt_prod_targets must map each dbt project to its database and schema' %}{% else %}{% for p in dbt_projects %}{% if not ns.err and p not in dbt_prod_targets %}{% set ns.err = 'dbt_prod_targets has no entry for ' ~ p %}{% endif %}{% endfor %}{% for p, t in dbt_prod_targets.items() %}{% if not ns.err %}{% if p not in dbt_projects %}{% set ns.err = 'dbt_prod_targets names ' ~ p ~ ', which is not in dbt_projects' %}{% elif t is not mapping or not ((t.database | default('', true) ~ '') | regex_search('^[A-Za-z0-9_.-]+\\Z')) or not ((t.schema | default('', true) ~ '') | regex_search('^[A-Za-z0-9_]+\\Z')) %}{% set ns.err = 'dbt_prod_targets.' ~ p ~ ' needs a database (letters, digits, _ . -) and a schema (letters, digits, _)' %}{% endif %}{% endif %}{% endfor %}{% endif %}{{ ns.err }}
+    {% set ns = namespace(err='') %}{% if not dbt_billed_tier %}{% elif dbt_prod_targets is not mapping %}{% set ns.err = 'dbt_prod_targets must map each dbt project to its database and schema' %}{% else %}{% for p in dbt_projects %}{% if not ns.err and p not in dbt_prod_targets %}{% set ns.err = 'dbt_prod_targets has no entry for ' ~ p %}{% endif %}{% endfor %}{% for p, t in dbt_prod_targets.items() %}{% if not ns.err %}{% if p not in dbt_projects %}{% set ns.err = 'dbt_prod_targets names ' ~ p ~ ', which is not in dbt_projects' %}{% elif t is not mapping or not ((t.database | default('', true) ~ '') | regex_search('^[A-Za-z0-9_.-]+\\Z')) or not ((t.schema | default('', true) ~ '') | regex_search('^[A-Za-z0-9_]+\\Z')) %}{% set ns.err = 'dbt_prod_targets.' ~ p ~ ' needs a database (letters, digits, _ . -) and a schema (letters, digits, _)' %}{% elif dbt_adapter == 'fabric' and (t.database ~ '') == (dbt_ci_database ~ '') %}{% set ns.err = 'on fabric, dbt_ci_database must not be a production warehouse of dbt_prod_targets' %}{% endif %}{% endif %}{% endfor %}{% endif %}{{ ns.err }}
 bigquery_location:
   type: str
   default: ""
@@ -107,6 +107,21 @@ bigquery_maximum_bytes_billed:
   when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' }}"
   validator: >-
     {% if dbt_billed_tier and dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' and bigquery_maximum_bytes_billed <= 0 %}bigquery_maximum_bytes_billed must be a positive number of bytes{% endif %}
+# The billed tier on fabric (v0.5.0). The values mirror scripts/scaffold.py FABRIC_HOST and MAX_QUERY_TIMEOUT.
+fabric_sql_host:
+  type: str
+  default: ""
+  help: "The SQL endpoint of the Fabric workspace, for example abc-def.datawarehouse.fabric.microsoft.com (no https://)"
+  when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'fabric' }}"
+  validator: >-
+    {% if dbt_billed_tier and dbt_adapter == 'fabric' and not (fabric_sql_host | regex_search('^[a-z0-9-]+\\.datawarehouse\\.fabric\\.microsoft\\.com\\Z')) %}fabric_sql_host must be the SQL endpoint of the workspace, <name>.datawarehouse.fabric.microsoft.com{% endif %}
+fabric_query_timeout:
+  type: int
+  default: 1200
+  help: "The most seconds one CI statement can run (default 1200, at most 1200). A longer statement stops"
+  when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'fabric' }}"
+  validator: >-
+    {% if dbt_billed_tier and dbt_adapter == 'fabric' and (fabric_query_timeout < 1 or fabric_query_timeout > 1200) %}fabric_query_timeout must be between 1 and 1200 seconds{% endif %}
 # dbt platform orchestration (v0.4.2, decision 0010). The validators mirror scripts/scaffold.py platform_errors
 # (parity tests). Each validator repeats its question's `when` condition, as the billed answers do.
 dbt_platform_plan:

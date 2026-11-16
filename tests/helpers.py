@@ -58,6 +58,18 @@ BILLED_ANSWERS: dict = {
     "bigquery_billing": "on-demand",
     "bigquery_maximum_bytes_billed": 10_000_000_000,
 }
+# the billed tier on fabric (v0.5.0): a valid set of answers, for one dbt project at the root
+FABRIC_BILLED_ANSWERS: dict = {
+    **DBT_ANSWERS,
+    "dbt_adapter": "fabric",
+    "dbt_adapter_version": "1.12.0",
+    "engine": "v1",
+    "dbt_billed_tier": True,
+    "dbt_ci_database": "acme_ci_wh",
+    "dbt_prod_targets": {".": {"database": "acme_prod_wh", "schema": "analytics"}},
+    "fabric_sql_host": "abc-def.datawarehouse.fabric.microsoft.com",
+    "fabric_query_timeout": 1200,
+}
 # dbt platform orchestration (v0.4.2): a valid set of answers for one dbt project at the root, sync in a workflow
 PLATFORM_ANSWERS: dict = {
     **DBT_ANSWERS,

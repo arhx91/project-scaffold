@@ -209,7 +209,7 @@ def dbt_errors(answers: dict) -> list[str]:
     return errors
 
 
-BILLED_ADAPTERS = ("bigquery", "duckdb")  # decision B4: duckdb for tests only
+BILLED_ADAPTERS = ("bigquery", "fabric", "duckdb")  # decision B4: duckdb for tests only
 DATABASE_NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 SCHEMA_NAME = re.compile(r"[A-Za-z0-9_]+\Z")
 LOCATION = re.compile(r"[A-Za-z0-9-]+\Z")
@@ -221,6 +221,29 @@ PROD_TARGET = (
 
 CAP_ERROR = "bigquery_maximum_bytes_billed must be a positive number of bytes"
 DEFAULT_MAXIMUM_BYTES_BILLED = 10_000_000_000  # questions.yml's default (R18)
+# the billed tier on fabric (v0.5.0, design §6.3)
+FABRIC_HOST = re.compile(r"[a-z0-9-]+\.datawarehouse\.fabric\.microsoft\.com\Z")
+FABRIC_HOST_ERROR = (
+    "fabric_sql_host must be the SQL endpoint of the workspace,"
+    " <name>.datawarehouse.fabric.microsoft.com"
+)
+# three run_query attempts of 1200 seconds fit the build job's timeout-minutes: 60
+MAX_QUERY_TIMEOUT = 1200
+DEFAULT_QUERY_TIMEOUT = 1200  # questions.yml's default (R18)
+TIMEOUT_ERROR = (
+    f"fabric_query_timeout must be between 1 and {MAX_QUERY_TIMEOUT} seconds"
+)
+FABRIC_MIN_ADAPTER = (
+    1,
+    12,
+    0,
+)  # older dbt-fabric versions use ODBC, which the runner lacks
+FABRIC_VERSION_ERROR = (
+    "the billed tier on fabric needs dbt_adapter_version 1.12.0 or later"
+)
+FABRIC_CI_IS_PROD = (
+    "on fabric, dbt_ci_database must not be a production warehouse of dbt_prod_targets"
+)
 
 
 def copier_bool(value: object) -> bool:
@@ -256,7 +279,15 @@ def maximum_bytes_billed(answers: dict) -> int | None:
     )
 
 
-def prod_target_errors(targets, projects: list[str]) -> list[str]:
+def query_timeout(answers: dict) -> int | None:
+    """The Fabric statement timeout as copier records it: its default when the answer is left out (R18)."""
+    return copier_int(answers.get("fabric_query_timeout", DEFAULT_QUERY_TIMEOUT))
+
+
+def prod_target_errors(
+    targets, projects: list[str], fabric_ci: str | None = None
+) -> list[str]:
+    """fabric_ci: on fabric, the CI warehouse, which no production target can name (D1)."""
     if not isinstance(targets, dict):
         return ["dbt_prod_targets must map each dbt project to its database and schema"]
     for p in projects:
@@ -271,6 +302,8 @@ def prod_target_errors(targets, projects: list[str]) -> list[str]:
             or not SCHEMA_NAME.match(str(t.get("schema") or ""))
         ):
             return [PROD_TARGET.format(p=p)]
+        if fabric_ci is not None and str(t.get("database") or "") == fabric_ci:
+            return [FABRIC_CI_IS_PROD]
     return []
 
 
@@ -283,18 +316,33 @@ def billed_errors(answers: dict) -> list[str]:
     cap = maximum_bytes_billed(answers)
     if cap is None:
         return [CAP_ERROR]
+    timeout = query_timeout(answers)
+    if timeout is None:
+        return [TIMEOUT_ERROR]
     if not copier_bool(answers.get("dbt_billed_tier", False)):
         return []
     adapter = answers.get("dbt_adapter")
     if adapter not in BILLED_ADAPTERS:
         return [
-            f"the billed tier supports bigquery in this release (duckdb for tests), not {adapter}"
+            f"the billed tier supports bigquery and fabric in this release (duckdb for tests), not {adapter}"
         ]
     errors = []
+    version = answers.get("dbt_adapter_version", "")
+    if (
+        adapter == "fabric"
+        and isinstance(version, str)
+        and EXACT_VERSION.fullmatch(version)
+        and tuple(int(n) for n in version.split(".")) < FABRIC_MIN_ADAPTER
+    ):
+        errors.append(FABRIC_VERSION_ERROR)
     if not answers.get("dbt_ci_database"):
         errors.append("dbt_ci_database is needed for the billed tier")
     errors += prod_target_errors(
-        answers.get("dbt_prod_targets", {}), answers.get("dbt_projects", ["."])
+        answers.get("dbt_prod_targets", {}),
+        answers.get("dbt_projects", ["."]),
+        fabric_ci=str(answers.get("dbt_ci_database") or "")
+        if adapter == "fabric"
+        else None,
     )
     if adapter == "bigquery":
         if not LOCATION.match(str(answers.get("bigquery_location", ""))):
@@ -303,6 +351,11 @@ def billed_errors(answers: dict) -> list[str]:
             )
         if answers.get("bigquery_billing", "on-demand") == "on-demand" and cap <= 0:
             errors.append(CAP_ERROR)
+    if adapter == "fabric":
+        if not FABRIC_HOST.match(str(answers.get("fabric_sql_host", ""))):
+            errors.append(FABRIC_HOST_ERROR)
+        if not 1 <= timeout <= MAX_QUERY_TIMEOUT:
+            errors.append(TIMEOUT_ERROR)
     return errors
 
 
@@ -336,6 +389,14 @@ def choice_error(name: str, value: object, choices: tuple[str, ...]) -> str:
 
 def is_platform(answers: dict) -> bool:
     return answers.get("orchestration", "self-hosted") == "platform"
+
+
+def is_fabric_billed(answers: dict) -> bool:
+    """The billed tier on fabric: the answers that get the Fabric CI risk record (design §6.5)."""
+    return (
+        copier_bool(answers.get("dbt_billed_tier", False))
+        and answers.get("dbt_adapter") == "fabric"
+    )
 
 
 def platform_errors(answers: dict) -> list[str]:
@@ -643,6 +704,20 @@ ADD_PACK_RECORD = "scaffold-add-pack"  # <decisions_dir>/NNNN-scaffold-add-pack-
 WAREHOUSE_RECORD = "scaffold-warehouse-egress"
 # <decisions_dir>/NNNN-scaffold-platform-egress.md: the platform's egress record (D11), framework too
 PLATFORM_RECORD = "scaffold-platform-egress"
+# <decisions_dir>/NNNN-scaffold-fabric-ci-risk.md: the Fabric CI risk record (v0.5.0, design §6.5), framework too.
+# The warehouse script's self-check reads its status (RISK_SUFFIX in dbt_warehouse.py).
+RISK_RECORD = "scaffold-fabric-ci-risk"
+# P3: the warehouse script's DENY_SET, in the same order (parity test in tests/test_dbt_warehouse.py).
+# R-AA: EXECUTE is left out on purpose. A database-wide DENY EXECUTE is untested on Fabric. The risk record names it.
+DENY_SET: tuple[str, ...] = (
+    "ALTER",
+    "CREATE SCHEMA",
+    "CREATE TABLE",
+    "CREATE VIEW",
+    "DELETE",
+    "INSERT",
+    "UPDATE",
+)
 RECORD_NUMBER = re.compile(r"^(\d{3,})-")
 
 
@@ -667,6 +742,14 @@ def baseline_entries(path: Path) -> int:
     )
 
 
+# final review I2: a required check is red on every pull request while the risk record is proposed, also on the
+# pull request that accepts it
+FABRIC_REQUIRED_CHECK = (
+    " Make it required only after the team accepts the Fabric CI risk record. While that record is `proposed`,"
+    " the check fails on every pull request."
+)
+
+
 def open_decisions(answers: dict) -> list[str]:
     """The team decisions the scaffold cannot take (spec §2.2 practices 3 and 6)."""
     base = answers["base_branch"]
@@ -676,6 +759,15 @@ def open_decisions(answers: dict) -> list[str]:
     if copier_bool(answers.get("dbt_billed_tier", False)):
         decisions.append(
             f"Whether `scaffold-dbt-warehouse` becomes a required status check on `{base}`. Open."
+            + (FABRIC_REQUIRED_CHECK if is_fabric_billed(answers) else "")
+        )
+    if is_fabric_billed(
+        answers
+    ):  # design §6.5: a fixed line, the record's number is not known here
+        folder = answers.get("decisions_dir", DEFAULT_DECISIONS_DIR)
+        decisions.append(
+            f"Whether the team accepts the Fabric CI risk ({folder}/NNNN-{RISK_RECORD}.md)."
+            " Open: the billed build waits for it."
         )
     if is_platform(answers):
         decisions.append(
@@ -856,6 +948,11 @@ def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
         loom = (
             ["--with", f"dbt-loom=={PINS['dbt_loom_pin']['default']}"] if mesh else []
         )
+        duck = (  # R-AC: dbt_gates.dbt_argv pins DuckDB on the duckdb adapter
+            ["--with", f"duckdb=={PINS['duckdb_pin']['default']}"]
+            if answers.get("dbt_adapter") == "duckdb"
+            else []
+        )
         dbt = [
             "uvx",
             "--python",
@@ -865,6 +962,7 @@ def dbt_pin_argvs(answers: dict, mesh: bool = False) -> list[list[str]]:
             "--with",
             f"dbt-{answers['dbt_adapter']}=={answers['dbt_adapter_version']}",
             *loom,
+            *duck,
             "dbt",
         ]
     bouncer = [
@@ -1171,6 +1269,10 @@ def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
     if copier_bool(answers.get("dbt_billed_tier", False)):
         if adapter == "duckdb":
             lines.append("- Billed tier: on (duckdb, tests only).")
+        elif adapter == "fabric":
+            lines.append(
+                f"- Billed tier: on (Fabric, CI warehouse `{answers['dbt_ci_database']}`, workload identity)."
+            )
         elif answers.get("bigquery_billing", "on-demand") == "on-demand":
             cap = maximum_bytes_billed(answers)
             lines.append(
@@ -1241,6 +1343,13 @@ def framework_plan(
         ),
         *(
             [
+                f"framework create  {_record_path(dest, answers, rendered, RISK_RECORD, later=2)}"
+            ]
+            if is_fabric_billed(answers)
+            else []
+        ),
+        *(
+            [
                 f"framework create  {_record_path(dest, answers, rendered, PLATFORM_RECORD, later=1)}"
             ]
             if is_platform(answers)
@@ -1303,6 +1412,8 @@ def write_framework(
     # A35: the egress record, after the adoption record
     if copier_bool(answers.get("dbt_billed_tier", False)):
         written.append(write_warehouse_record(dest, answers))
+    if is_fabric_billed(answers):  # design §6.5, after the egress record
+        written.append(write_risk_record(dest, answers))
     if is_platform(answers):  # D11, after the adoption record
         written.append(write_platform_record(dest, answers))
     if failed is not None:
@@ -2537,6 +2648,8 @@ CHANGE_ANSWERS = frozenset(
         "bigquery_location",
         "bigquery_billing",
         "bigquery_maximum_bytes_billed",
+        "fabric_sql_host",
+        "fabric_query_timeout",
         "dbt_adapter",
         "dbt_adapter_version",
     }
@@ -2545,6 +2658,12 @@ PLATFORM_MESH = (
     "orchestration platform does not support dbt mesh (cross-project refs) in this"
     " release: the free gates need a dbt platform token in GitHub to resolve the"
     " upstream projects. Use orchestration self-hosted, engine v1 and dbt-loom"
+)
+# design §6.5: the sweep keeps the schemas of open pull requests, and the new adapter's records need a turn-on
+ADAPTER_SWITCH = (
+    "this run changes dbt_adapter while the billed tier is on: run make scaffold-dbt-cleanup for each open"
+    " pull request, turn the billed tier off with dbt_billed_tier false, change dbt_adapter, then turn the"
+    " tier on in a second run"
 )
 BILLED_TO_PLATFORM = (
     "this run turns the billed tier off and the platform on: copier then deletes the"
@@ -2630,18 +2749,61 @@ def _turns_billed_on(old: dict, merged: dict) -> bool:
     )
 
 
+def _newest_record(dest: Path, answers: dict, name: str) -> str | None:
+    """The file name of the record of this kind with the highest number, or None: what a new one supersedes."""
+    folder = dest / answers.get("decisions_dir", DEFAULT_DECISIONS_DIR)
+    found = [
+        (int(m[1]), f.name)
+        for f in (folder.glob(f"*-{name}.md") if folder.is_dir() else [])
+        if (m := RECORD_NUMBER.match(f.name))
+    ]
+    return max(found)[1] if found else None
+
+
 def write_warehouse_record(dest: Path, answers: dict) -> str:
-    """Write the egress record with the next number; returns its path."""
+    """Write the egress record with the next number; returns its path. A second turn-on supersedes the newest
+    earlier egress record (design §6.5)."""
+    old = _newest_record(dest, answers, WAREHOUSE_RECORD)
     rel = _record_path(dest, answers, name=WAREHOUSE_RECORD)
     (dest / rel).parent.mkdir(parents=True, exist_ok=True)
     (dest / rel).write_text(
-        warehouse_record(answers, Path(rel).name.split("-", 1)[0], today())
+        warehouse_record(
+            answers, Path(rel).name.split("-", 1)[0], today(), supersedes=old
+        )
     )
     return rel
 
 
-def warehouse_record(answers: dict, number: str, date: str) -> str:
-    """A35: the egress ADR of the billed tier (spec §4.6), a framework record numbered with the team's records."""
+def write_risk_record(dest: Path, answers: dict) -> str:
+    """Write the Fabric CI risk record with the next number, after the egress record; returns its path."""
+    old = _newest_record(dest, answers, RISK_RECORD)
+    rel = _record_path(dest, answers, name=RISK_RECORD)
+    (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+    (dest / rel).write_text(
+        risk_record(answers, Path(rel).name.split("-", 1)[0], today(), supersedes=old)
+    )
+    return rel
+
+
+def _deny_names() -> str:
+    """P3: the DENY of the risk and egress records, built from the mirror of the warehouse script's DENY_SET."""
+    return ", ".join(DENY_SET)
+
+
+def _prod_warehouses(answers: dict) -> str:
+    return ", ".join(
+        f"`{d}`"
+        for d in sorted({t["database"] for t in answers["dbt_prod_targets"].values()})
+    )
+
+
+def warehouse_record(
+    answers: dict, number: str, date: str, *, supersedes: str | None = None
+) -> str:
+    """A35: the egress ADR of the billed tier (spec §4.6), a framework record numbered with the team's records.
+    P5: the **Adapter:** line under **Status:** tells the warehouse script's guard which adapter it is for."""
+    adapter = answers.get("dbt_adapter")
+    fabric = adapter == "fabric"
     ci = answers["dbt_ci_database"]
     schemas = ", ".join(
         f"`{t['schema']}_pr_<number>`" for t in answers["dbt_prod_targets"].values()
@@ -2651,6 +2813,12 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
         and answers.get("bigquery_billing", "on-demand") == "on-demand"
     ):
         cost = f"`maximum_bytes_billed` {maximum_bytes_billed(answers)} caps each CI query."
+    elif fabric:  # design §6.5: the timeout, and the shared capacity as a review item
+        cost = (
+            f"Fabric stops each CI statement after `fabric_query_timeout` {query_timeout(answers)} seconds. The"
+            " capacity caps cost. CI and production share one Fabric capacity, so CI load can slow production."
+            " Review item: the team checks the capacity load after the first pull requests."
+        )
     else:  # R12
         cost = (
             "No byte cap applies: the warehouse capacity caps cost, and the cost rule is enforced by review."
@@ -2669,27 +2837,50 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
             " dataset, so the nightly sweep, which runs as another member of the set, can drop it. This needs no"
             " other grant."
         )
+    elif (
+        fabric
+    ):  # design §6.5: the CI app, its workspace role and the DENY on production
+        identity = (
+            "- CI identity: the Entra app in the repository variable `SCAFFOLD_FABRIC_CLIENT_ID`, in the tenant"
+            " `SCAFFOLD_FABRIC_TENANT_ID`. It logs in with two federated credentials for this repository: one for"
+            " pull requests, and one for the default branch of the repository, where GitHub runs the nightly sweep."
+            f" Give it the Contributor role on the workspace of `{ci}`. Give it a DENY of {_deny_names()} on each production warehouse"
+            f" ({_prod_warehouses(answers)}), as docs/packs/dbt.md shows (section 'The CI identity on Fabric')."
+            f" Give it the same DENY on every other warehouse in the workspace, except `{ci}`."
+            " Production deploys must use another service principal, because the DENY blocks every identity that"
+            " shares this app. The team grants this in the workspace: the scaffold cannot enforce it from the"
+            " repository. Each build checks the DENY on the production warehouses before it builds. It does not"
+            " check the other warehouses. The Fabric CI risk record names what the DENY does not stop."
+        )
     else:
         identity = "- CI identity: none. DuckDB runs on the runner itself (tests only)."
+    login = (
+        "a federated credential on an Entra app"
+        if fabric
+        else "workload identity federation"
+    )
+    kind = "schemas" if fabric else "datasets"
+    where = f"the CI warehouse `{ci}`" if fabric else f"`{ci}`"
     return "\n".join(
         [
             f"# {number} — The billed tier queries the warehouse from GitHub ({date}, scaffold.py)",
             "",
             "**Status:** proposed — the team confirms the CI identity and the data paths below",
-            "**Supersedes:** —",
+            f"**Adapter:** {adapter}",
+            f"**Supersedes:** {f'`{supersedes}`' if supersedes else '—'}",
             "**Spec:** project-scaffold, `docs/scaffold/about.md`",
             "",
             "## Context",
             "",
             (
                 "The billed tier builds each pull request's changed dbt models in the warehouse. GitHub-hosted runners"
-                " query the warehouse with a short-lived token from keyless login (workload identity federation)."
+                f" query the warehouse with a short-lived token from keyless login ({login})."
             ),
             "",
             "## Choice",
             "",
             (
-                f"- Pull request datasets: {schemas} in `{ci}`, dropped when the pull request closes and by a daily"
+                f"- Pull request {kind}: {schemas} in {where}, dropped when the pull request closes and by a nightly"
                 " sweep."
             ),
             f"- Cost: {cost}",
@@ -2703,7 +2894,7 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
             "",
             (
                 "- dbt data tests log failure counts, not rows. Rows can appear in unit-test diffs and in warehouse error"
-                " messages in the workflow log (inference). Keep failing rows in the pull request datasets with"
+                f" messages in the workflow log (inference). Keep failing rows in the pull request {kind} with"
                 " `store_failures`, not in the log."
             ),
             "- A pull request from a fork gets no warehouse credentials, and the build skips it.",
@@ -2711,11 +2902,91 @@ def warehouse_record(answers: dict, number: str, date: str) -> str:
             "## Open team decisions",
             "",
             # R21: the change mode writes no other record that holds this decision
-            f"- Whether `scaffold-dbt-warehouse` becomes a required status check on `{answers['base_branch']}`. Open.",
+            f"- Whether `scaffold-dbt-warehouse` becomes a required status check on `{answers['base_branch']}`. Open."
+            + (FABRIC_REQUIRED_CHECK if fabric else ""),
             "",
             "## Consequences accepted",
             "",
             "- Each pull request that changes a model costs warehouse time.",
+            "",
+        ]
+    )
+
+
+def risk_record(
+    answers: dict, number: str, date: str, *, supersedes: str | None = None
+) -> str:
+    """Design §6.5: the Fabric CI risk record, written with the status proposed. The warehouse script's self-check
+    blocks the Fabric build until the newest one has the status accepted on the base branch (D7). R-Z (Ruben
+    2026-11-16, amends D8): one text. The evidence is probe F9 and findings R4. The bypass paths were not probed."""
+    base = answers["base_branch"]
+    return "\n".join(
+        [
+            f"# {number} — Pull request code can change the production warehouse on Fabric ({date}, scaffold.py)",
+            "",
+            "**Status:** proposed",
+            f"**Supersedes:** {f'`{supersedes}`' if supersedes else '—'}",
+            "**Spec:** project-scaffold, `docs/scaffold/about.md`",
+            "",
+            "## Context",
+            "",
+            (
+                "The billed tier builds each pull request in the CI warehouse"
+                f" `{answers['dbt_ci_database']}`. Its CI identity is an Entra app with the Contributor role on the"
+                " workspace. That role gives the app CONTROL on each warehouse in the workspace, production too. To"
+                f" stop mistakes, the app has a DENY of {_deny_names()} on each production warehouse"
+                f" ({_prod_warehouses(answers)}). Each build checks that this DENY is in place before it builds."
+                " The team applies the same DENY on every other warehouse in the workspace, except the CI warehouse."
+                " Other warehouses in the workspace have no DENY unless the team adds one, and the build does not"
+                " check them."
+            ),
+            "",
+            "## Risk",
+            "",
+            (
+                "Treat unreviewed pull request code as able to get past the DENY and then write to or drop"
+                " production. The DENY stops mistakes, not this."
+            ),
+            "",
+            "- In testing, the CI app removed a schema-level DENY by taking ownership of the schema.",
+            "- Under the database-wide DENY, the app keeps CONTROL, TAKE OWNERSHIP and EXECUTE.",
+            "- The ways around the database-wide DENY were not tested.",
+            "",
+            (
+                "The DENY binds T-SQL only. A workspace Contributor can likely change or delete Fabric items, such as"
+                " a warehouse, through the Fabric portal or the REST API. No T-SQL DENY binds that."
+            ),
+            "",
+            "## Ways to close the gap",
+            "",
+            (
+                "- A reviewer gate. A GitHub environment with required reviewers holds each billed job until a"
+                " person approves it. The federated credential then uses the subject of that environment. When the"
+                " billed jobs move into the environment, delete the federated credential with the subject that ends"
+                " in `:pull_request`. Cost: a private repository needs GitHub Enterprise for required reviewers, and"
+                " each billed build waits for a reviewer. docs/packs/dbt.md shows the setup (section 'Hardening on"
+                " GitHub Enterprise')."
+            ),
+            (
+                "- A CI identity with no production role. Cost: Fabric cannot query across workspaces. So the CI"
+                " identity cannot read production, the build cannot defer to it, and CI needs its own workspace with"
+                " its own copy of the source data. The billed tier in this release does not support that setup."
+            ),
+            "",
+            "## Decision for the team",
+            "",
+            (
+                "- Set the status to `accepted` to accept this risk, or to `rejected`. Then merge this record into"
+                f" `{base}`. The Fabric billed build runs only when the newest risk record on `{base}` has the"
+                " status `accepted`. With `rejected`, the build stays blocked. Turn the billed tier off, or close the"
+                " gap and then set the status to `accepted`."
+            ),
+            (
+                "- Make `scaffold-dbt-warehouse` a required status check only after the team accepts this record."
+                " While a risk record is `proposed`, the check fails on every pull request, also on the pull request"
+                " that accepts it. If the check is already required, an admin merges that pull request, or the team"
+                " lifts the rule for it."
+            ),
             "",
         ]
     )
@@ -2958,6 +3229,14 @@ def add_pack(
     ):
         print(BILLED_TO_PLATFORM, file=sys.stderr)
         return 2
+    if (
+        change
+        and copier_bool(old.get("dbt_billed_tier", False))
+        and copier_bool(merged.get("dbt_billed_tier", False))
+        and merged.get("dbt_adapter") != old.get("dbt_adapter")
+    ):
+        print(ADAPTER_SWITCH, file=sys.stderr)
+        return 2
     if errors := validate(merged):
         print("\n".join(errors), file=sys.stderr)
         return 2
@@ -3066,6 +3345,20 @@ def add_pack(
                         dest,
                         merged,
                         rendered,
+                        RISK_RECORD,
+                        later=1 if change else 2,
+                    )
+                ]
+                if _turns_billed_on(old, merged) and is_fabric_billed(merged)
+                else []
+            ),
+            *(
+                [
+                    "framework create  "
+                    + _record_path(
+                        dest,
+                        merged,
+                        rendered,
                         PLATFORM_RECORD,
                         later=0 if change else 1,
                     )
@@ -3161,6 +3454,16 @@ def add_pack(
                 )
                 return COPIER_FAILED
             print(f"framework wrote   {rel}")
+            if is_fabric_billed(merged):  # design §6.5, after the egress record
+                try:
+                    rel = write_risk_record(dest, merged)
+                except OSError as e:
+                    print(
+                        f"writing the risk record failed on branch {branch}: {e}.{leave}",
+                        file=sys.stderr,
+                    )
+                    return COPIER_FAILED
+                print(f"framework wrote   {rel}")
         if _turns_platform_on(old, merged):
             try:
                 rel = write_platform_record(dest, merged)
@@ -3219,18 +3522,23 @@ def add_pack(
     except (OSError, ValueError) as e:
         failures.append(e)
         rel = None
-    egress = None
+    egress = risk = None
     if _turns_billed_on(old, merged):  # A35, after the add-pack record
         try:
             egress = write_warehouse_record(dest, merged)
         except OSError as e:
             failures.append(e)
+        if is_fabric_billed(merged):  # design §6.5, after the egress record
+            try:
+                risk = write_risk_record(dest, merged)
+            except OSError as e:
+                failures.append(e)
     if _turns_platform_on(old, merged):  # D11, after the add-pack record
         try:
             egress = write_platform_record(dest, merged)
         except OSError as e:
             failures.append(e)
-    for path in [*written, *([rel] if rel else []), *([egress] if egress else [])]:
+    for path in [*written, *([rel] if rel else []), *(p for p in (egress, risk) if p)]:
         print(f"framework wrote   {path}")
     if failures:
         details = []

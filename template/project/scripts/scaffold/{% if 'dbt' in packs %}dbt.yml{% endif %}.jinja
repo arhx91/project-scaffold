@@ -8,6 +8,7 @@ bouncer_version: "{{ dbt_bouncer_version }}"
 sql_formatter: {{ sql_formatter }}
 sql_formatter_version: "{{ sql_formatter_version }}"
 dbt_loom_version: "{{ dbt_loom_pin }}"
+duckdb_version: "{{ duckdb_pin }}"
 base_branch: "{{ base_branch }}"
 # The billed tier (v0.4.0). dbt_warehouse.py reads these. Change them with scaffold.py update --answers.
 billed_tier: {{ (dbt_billed_tier | default(false)) | tojson }}
@@ -16,6 +17,10 @@ prod_targets: {{ (dbt_prod_targets | default({})) | tojson }}
 bigquery_location: "{{ bigquery_location | default('') }}"
 bigquery_billing: "{{ bigquery_billing | default('on-demand') }}"
 maximum_bytes_billed: {{ bigquery_maximum_bytes_billed | default(0) }}
+# The billed tier on fabric (v0.5.0). Every adapter gets these keys, with defaults off fabric.
+fabric_sql_host: "{{ fabric_sql_host | default('') }}"
+fabric_query_timeout: {{ fabric_query_timeout | default(1200) }}
+decisions_dir: "{{ decisions_dir | default('docs/decisions', true) }}"
 # dbt platform orchestration (v0.4.2). dbt_gates.py (validate) and dbt_jobs.py read these. Change them with
 # scaffold.py update --answers.
 orchestration: {{ (orchestration | default('self-hosted')) | tojson }}

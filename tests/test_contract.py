@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import textwrap
+import tomllib
 from pathlib import Path, PureWindowsPath
 
 import jinja2
@@ -15,6 +16,7 @@ from helpers import (
     BASE_ANSWERS,
     BILLED_ANSWERS,
     DBT_ANSWERS,
+    FABRIC_BILLED_ANSWERS,
     PERSONAL_MARKERS,
     PLATFORM_ANSWERS,
     REPO,
@@ -40,7 +42,12 @@ for _pack_yml in PACKS_DIR.glob("*/pack.yml"):
     for _pat in yaml.safe_load(_pack_yml.read_text())["framework_owned"]:
         PACK_FRAMEWORK.setdefault(_pat, set()).add(_pack_yml.parent.name)
 # framework patterns that scaffold.py writes only for the billed tier of the dbt pack (v0.4.0)
-BILLED_FRAMEWORK = {"docs/decisions/*-scaffold-warehouse-egress.md"}
+BILLED_FRAMEWORK = {
+    "docs/decisions/*-scaffold-warehouse-egress.md",
+    "docs/decisions/*-scaffold-fabric-ci-risk.md",
+}
+# of these, the patterns that scaffold.py writes only for the billed tier on fabric (v0.5.0)
+FABRIC_FRAMEWORK = {"docs/decisions/*-scaffold-fabric-ci-risk.md"}
 # the platform's egress record (v0.4.2)
 PLATFORM_FRAMEWORK = {"docs/decisions/*-scaffold-platform-egress.md"}
 
@@ -200,6 +207,7 @@ def test_replay_guard_expression(dst, real):
         {"audience": "client", "agent_layer": False},
         DBT_ANSWERS,
         BILLED_ANSWERS,
+        FABRIC_BILLED_ANSWERS,
         PLATFORM_ANSWERS,
     ],
 )
@@ -221,7 +229,10 @@ def test_about_names_every_path_class(tmp_path, answers):
                 owners = PACK_FRAMEWORK.get(pat)
                 applies = bool(owners & set(full["packs"])) if owners else True
                 if pat in BILLED_FRAMEWORK:
-                    applies = bool(full.get("dbt_billed_tier"))
+                    applies = bool(full.get("dbt_billed_tier")) and (
+                        pat not in FABRIC_FRAMEWORK
+                        or full.get("dbt_adapter") == "fabric"
+                    )
                     # absence sibling: the record is named only with the billed tier
                     assert (f"`{pat}`" in about) == applies, (cls, pat)
                 if pat in PLATFORM_FRAMEWORK:
@@ -855,6 +866,7 @@ def test_the_decision_records_are_framework_inside_the_seed_folder():
         "docs/decisions/0005-scaffold-add-pack-dbt.md",  # v0.3.0 Task 10
         "docs/decisions/0009-scaffold-warehouse-egress.md",  # v0.4.0, the billed tier
         "docs/decisions/0010-scaffold-platform-egress.md",  # v0.4.2, the platform
+        "docs/decisions/0011-scaffold-fabric-ci-risk.md",  # v0.5.0, the billed tier on fabric
     ):
         assert [k for k, s in classes.items() if s.match_file(rel)] == [
             "seed",
@@ -935,3 +947,54 @@ def test_platform_skills_name_the_branch_rule_order_and_one_jobs_source():
         text = (SKILLS_DIR / name / "SKILL.md").read_text()
         assert "before the secret" in text, name
         assert "one jobs source" in text, name
+
+
+DBT_GUIDE = REPO / "docs/packs/dbt.md"
+# v0.5.0 Task 7, design §6.6: the warehouse script's stop messages and the rendered records name these sections
+FABRIC_SECTIONS = (
+    "The CI identity on Fabric",
+    "Hardening on GitHub Enterprise",
+    "The Fabric CI risk record",
+)
+
+
+def _guide_section(title: str) -> str:
+    """The text under one heading of the dbt guide, up to the next heading of the same or a higher level."""
+    text = DBT_GUIDE.read_text()
+    m = re.search(rf"^(#+) {re.escape(title)}\n", text, re.MULTILINE)
+    assert m, title
+    rest = text[m.end() :]
+    end = re.search(rf"^#{{1,{len(m[1])}}} ", rest, re.MULTILINE)
+    return rest[: end.start()] if end else rest
+
+
+@pytest.mark.parametrize("title", FABRIC_SECTIONS)
+def test_the_dbt_guide_has_the_fabric_sections(title):
+    assert _guide_section(title).strip()
+
+
+def test_the_dbt_guide_deny_lists_every_name_of_the_deny_set():
+    """P3: the DENY statement in the guide comes from the scaffold.py mirror of the warehouse script's DENY_SET."""
+    deny_set = _load_scaffold_py().DENY_SET
+    assert len(deny_set) >= 7  # presence sibling: the F10 set
+    blocks = re.findall(
+        r"^```sql\n(.*?)^```",
+        _guide_section("The CI identity on Fabric"),
+        re.MULTILINE | re.DOTALL,
+    )
+    [deny] = [
+        b for b in blocks if re.search(r"^deny ", b, re.MULTILINE | re.IGNORECASE)
+    ]
+    names = deny.lower().split(" on database::", 1)[0].removeprefix("deny ")
+    assert [n.strip().upper() for n in names.split(",")] == [n for n in deny_set]
+
+
+def test_the_duckdb_pin_matches_the_lock():
+    """R-AC: every rendered DuckDB run installs pins.yml's duckdb_pin. The e2e harness reads the warehouse files
+    with the DuckDB of this repository's uv.lock. So the two must be the same version."""
+    pin = yaml.safe_load((REPO / "template/pins.yml").read_text())["duckdb_pin"][
+        "default"
+    ]
+    lock = tomllib.loads((REPO / "uv.lock").read_text())
+    [locked] = [p["version"] for p in lock["package"] if p["name"] == "duckdb"]
+    assert pin == locked

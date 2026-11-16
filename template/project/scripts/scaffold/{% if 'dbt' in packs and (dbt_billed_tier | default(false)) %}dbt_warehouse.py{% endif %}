@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml>=6", "pathspec>=0.12", "google-cloud-bigquery>=3,<4"]
+# dependencies = ["pyyaml>=6", "pathspec>=0.12"]
 # ///
 """The dbt pack's billed tier (spec §4.2, v0.4.0): build a pull request's changed models in the warehouse, in its
 own schemas. Subcommands: guard (free, parse only, part of make scaffold-ci), build (needs warehouse credentials
@@ -17,10 +17,12 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -38,7 +40,17 @@ RELATION_TYPES = frozenset({"model", "seed", "snapshot"})
 TEST_TYPES = frozenset({"test", "unit_test"})
 GUARD_PR = "0"  # the guard runs before any pull request number exists: the schema shape is what it checks
 THREADS = 4
-WKEYS = ("billed_tier", "ci_database", "prod_targets", "bigquery_location", "bigquery_billing", "maximum_bytes_billed")
+WKEYS = (
+    "billed_tier",
+    "ci_database",
+    "prod_targets",
+    "bigquery_location",
+    "bigquery_billing",
+    "maximum_bytes_billed",
+    "fabric_sql_host",
+    "fabric_query_timeout",
+    "decisions_dir",
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +60,9 @@ class WConfig:
     location: str
     billing: str
     maximum_bytes_billed: int
+    sql_host: str
+    query_timeout: int
+    decisions_dir: str
 
 
 def load_wconfig(root: Path) -> WConfig:
@@ -74,6 +89,9 @@ def load_wconfig(root: Path) -> WConfig:
         str(data["bigquery_location"]),
         str(data["bigquery_billing"]),
         int(data["maximum_bytes_billed"] or 0),
+        str(data["fabric_sql_host"] or ""),
+        int(data["fabric_query_timeout"]),
+        str(data["decisions_dir"]),
     )
 
 
@@ -97,32 +115,234 @@ def _duckdb_output(w: WConfig, database: str, schema: str) -> dict:
     return {"type": "duckdb", "path": w.ci_database, "schema": schema, "threads": 1}
 
 
+FABRIC_VARS = ("SCAFFOLD_FABRIC_TENANT_ID", "SCAFFOLD_FABRIC_CLIENT_ID")  # repository variables, not secrets
+FABRIC_AUDIENCE = "api://AzureADTokenExchange"
+
+
+def fabric_login(env: Mapping[str, str]) -> str:
+    """The login of the profile and of the client, one rule for both (design §6.3). A GitHub job with an OIDC token
+    (ACTIONS_ID_TOKEN_REQUEST_URL) logs in as the CI app: workload_identity. Every other run uses the az session:
+    CLI. That covers the scaffold-ci job, which sets GITHUB_ACTIONS but has no token. A job with a token never falls
+    back to CLI: without the Fabric variables it stops."""
+    if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip():
+        return "CLI"
+    if missing := [v for v in FABRIC_VARS if not env.get(v, "").strip()]:
+        verb = "is" if len(missing) == 1 else "are"
+        raise gates.GateError(
+            f"this job has a GitHub OIDC token, but {' and '.join(missing)} {verb} empty: set the repository"
+            f" variables {' and '.join(FABRIC_VARS)} (the Entra tenant and the CI app)"
+        )
+    return "workload_identity"
+
+
+def _fabric_output(w: WConfig, database: str, schema: str) -> dict:
+    # findings R8: always set host. Without it, dbt-fabric looks up the workspace and takes its first warehouse
+    out = {
+        "type": "fabric",
+        "host": w.sql_host,
+        "database": database,
+        "schema": schema,
+        "threads": THREADS,
+        "query_timeout": w.query_timeout,  # the cost limit: each CI statement stops after this many seconds
+        "authentication": fabric_login(os.environ),
+    }
+    if out["authentication"] == "workload_identity":
+        # vendor facts §2: env_var() calls, resolved by dbt at run time. The file never holds a token or an id
+        out |= {
+            "tenant_id": "{{ env_var('SCAFFOLD_FABRIC_TENANT_ID') }}",
+            "client_id": "{{ env_var('SCAFFOLD_FABRIC_CLIENT_ID') }}",
+            "federated_token_url": "{{ env_var('ACTIONS_ID_TOKEN_REQUEST_URL') }}&audience=" + FABRIC_AUDIENCE,
+            "federated_token_header": "bearer {{ env_var('ACTIONS_ID_TOKEN_REQUEST_TOKEN') }}",
+        }
+    return out
+
+
 @dataclass(frozen=True)
 class Adapter:
-    """The five parts of the billed tier that differ per warehouse (decision B4). A later adapter adds one entry."""
+    """The parts of the billed tier that differ per warehouse (decision B4). A later adapter adds one entry."""
 
     output: Callable[[WConfig, str, str], dict]  # one profile output for (database, schema)
     ci_database: Callable[[WConfig], str]  # the database name dbt reports for the CI relations
     connect: Callable[[WConfig], object]  # the warehouse client of Task 2
+    cost_errors: Callable[[Any, WConfig, str, Path], list[str]]  # (cfg, w, proj, profiles): the cost limit check
+    member: Callable[[Mapping[str, str] | None], str | None]  # the CI identity that owns the pull request schemas
+    member_note: bool  # print NO_MEMBER when member is None
+    self_check: Callable[[Path, Any, WConfig, object], list[str]]  # (root, cfg, w, client): runs before any dbt call
+    clone: bool  # dbt clone works on this adapter (engine v1 only)
 
 
 ADAPTERS: dict[str, Adapter] = {
     # the lambdas look the functions up at call time, so a test can replace one
     "bigquery": Adapter(
-        lambda w, d, s: _bigquery_output(w, d, s), lambda w: w.ci_database, lambda w: BigQueryWarehouse(w)
+        output=lambda w, d, s: _bigquery_output(w, d, s),
+        ci_database=lambda w: w.ci_database,
+        connect=lambda w: BigQueryWarehouse(w),
+        cost_errors=lambda cfg, w, proj, profiles: _bigquery_cost_errors(cfg, w, proj, profiles),
+        member=lambda env: ci_member(env),
+        member_note=True,
+        self_check=lambda root, cfg, w, client: _no_check(root, cfg, w, client),
+        clone=True,
     ),
     "duckdb": Adapter(
-        lambda w, d, s: _duckdb_output(w, d, s),
-        lambda w: Path(w.ci_database).stem,
-        lambda w: DuckDBWarehouse(w.ci_database),
+        output=lambda w, d, s: _duckdb_output(w, d, s),
+        ci_database=lambda w: Path(w.ci_database).stem,
+        connect=lambda w: DuckDBWarehouse(w.ci_database),
+        cost_errors=lambda cfg, w, proj, profiles: [],
+        member=lambda env: None,
+        member_note=False,
+        self_check=lambda root, cfg, w, client: _no_check(root, cfg, w, client),
+        clone=True,
+    ),
+    "fabric": Adapter(
+        output=lambda w, d, s: _fabric_output(w, d, s),
+        ci_database=lambda w: w.ci_database,
+        connect=lambda w: FabricWarehouse(w),
+        cost_errors=lambda cfg, w, proj, profiles: _fabric_cost_errors(cfg, w, proj, profiles),
+        member=lambda env: None,  # the CI app owns its schemas: no owner entry to add
+        member_note=False,
+        self_check=lambda root, cfg, w, client: fabric_self_check(root, cfg, w, client),
+        clone=False,  # dbt clone works inside one warehouse only, and production is another warehouse
     ),
 }
+
+
+def _no_check(root: Path, cfg, w: WConfig, client) -> list[str]:
+    """The self-check of an adapter that needs none."""
+    return []
+
+
+# the F10 set: the writes that the CI identity must not do in production.
+# EXECUTE is left out on purpose: a database-wide DENY EXECUTE is untested on Fabric. The risk record names it.
+DENY_SET: tuple[str, ...] = ("ALTER", "CREATE SCHEMA", "CREATE TABLE", "CREATE VIEW", "DELETE", "INSERT", "UPDATE")
+RISK_SUFFIX = "-scaffold-fabric-ci-risk.md"
+RECORD_NUMBER = re.compile(r"^([0-9]+)-")
+STATUS_LINE = re.compile(r"^\*\*Status:\*\* (\w+)", re.MULTILINE)
+# findings R4: the CI identity's own rows, its identity and its principal count, on one connection per warehouse.
+# Fabric does not support DATABASE_PRINCIPAL_ID() or USER_ID().
+OWN_ROWS = (
+    "select pe.class_desc, pe.state_desc, pe.permission_name from sys.database_permissions as pe"
+    " join sys.database_principals as pr on pe.grantee_principal_id = pr.principal_id"
+    " where pr.name = USER_NAME()"
+)
+IDENTITY = "select DB_NAME(), USER_NAME(), SUSER_SNAME()"
+PRINCIPALS = "select count(*) from sys.database_principals where name = USER_NAME()"
+DENY_DOC = "apply the DENY in docs/packs/dbt.md (section 'The CI identity on Fabric') before this tier builds"
+CI_ONLY = "The Fabric build runs only in CI: a developer login has no DENY."
+
+
+def _risk_records(root: Path, commit: str, folder: str) -> list[tuple[int, str]]:
+    """(number, path) of each Fabric CI risk record at the commit `commit`. A git error or a record without a number
+    stops the run."""
+    r = _git(root, "ls-tree", "-z", "--name-only", commit, "--", f"{folder}/" if folder else ".")
+    if r.returncode:
+        raise gates.GateError(f"cannot list the risk records at {commit[:12]}: {r.stderr.strip()}")
+    numbered = []
+    for path in (n for n in r.stdout.split("\0") if n.rsplit("/", 1)[-1].endswith(RISK_SUFFIX)):
+        if not (m := RECORD_NUMBER.match(path.rsplit("/", 1)[-1])):
+            raise gates.GateError(f"the risk record {path} has no record number: name it NNNN{RISK_SUFFIX}")
+        numbered.append((int(m[1]), path))
+    return numbered
+
+
+def risk_record_status(root: Path, base: str, decisions_dir: str) -> tuple[str, str]:
+    """D7: (status, path) of the newest Fabric CI risk record at the commit `base`, never at HEAD or in the working
+    tree. The newest record has the highest number. A git error, no record or an odd status line stops the run.
+    HEAD only picks the stop message: on the pull request that turns the tier on, the record is at HEAD only."""
+    folder = decisions_dir.strip().strip("/")
+    numbered = _risk_records(root, base, folder)
+    if not numbered:
+        if at_head := _risk_records(root, "HEAD", folder):
+            raise gates.GateError(
+                f"the risk record {max(at_head)[1]} is not on the base branch yet: merge this pull request, then"
+                " accept the record in a reviewed pull request"
+            )
+        raise gates.GateError(
+            f"found no Fabric CI risk record (NNNN{RISK_SUFFIX}) in {folder or '.'} on the base branch: turn the"
+            " billed tier off and on again to write it, and merge it after review"
+        )
+    newest = max(numbered)[1]
+    shown = _git(root, "show", f"{base}:{newest}")
+    if shown.returncode:
+        raise gates.GateError(f"cannot read the risk record {newest} at {base[:12]}: {shown.stderr.strip()}")
+    if not (status := STATUS_LINE.search(shown.stdout)):
+        raise gates.GateError(f"the risk record {newest} has no status line in the form **Status:** <word>")
+    return status[1], newest
+
+
+def _risk_errors(root: Path, cfg, w: WConfig) -> list[str]:
+    """Step 1 of the self-check. It reads no warehouse."""
+    try:
+        status, path = risk_record_status(root, base_commit(root, cfg.base_branch), w.decisions_dir)
+    except gates.GateError as e:
+        return [str(e)]
+    if status == "accepted":
+        return []
+    if status == "proposed":
+        return [f"accept or reject {path} first: the Fabric billed tier waits for the team's decision on its CI risk"]
+    if status == "rejected":
+        return [f"the team rejected the Fabric CI risk ({path}): turn the billed tier off or close the gap first"]
+    return [f"the risk record {path} has the status {status}: the team must set it to accepted or rejected"]
+
+
+def _control_errors(database: str, client, client_id: str) -> list[str]:
+    """The positive control (findings R4): the reads below see the CI app's own user in this warehouse."""
+    where = f"in the production warehouse {database}"
+    if not client_id:
+        return [f"SCAFFOLD_FABRIC_CLIENT_ID is empty or missing: the self-check cannot prove its identity {where}"]
+    identity = client.rows(database, IDENTITY)
+    if len(identity) != 1 or len(identity[0]) != 3:
+        return [f"the identity read returned {len(identity)} row(s) {where}, not 1"]
+    db, user, login = (str(v or "") for v in identity[0])
+    if db != database:
+        return [f"the self-check reached the warehouse {db or '(none)'}, not the production warehouse {database}"]
+    if not user or user.lower() == "dbo":
+        return [f"the CI identity reads as {user or '(none)'} {where}: it must be its own database user, not dbo"]
+    count = client.rows(database, PRINCIPALS)
+    if len(count) != 1 or len(count[0]) != 1:
+        return [f"the principal count read returned {len(count)} row(s) {where}, not 1"]
+    if (principals := int(count[0][0])) != 1:
+        return [f"the CI identity {user} has {principals} database principal(s) {where}, not 1"]
+    if not login.lower().startswith(client_id.lower() + "@"):
+        return [f"the self-check logged in as {login or '(none)'} {where}, not as the CI app {client_id}"]
+    return []
+
+
+def _deny_errors(database: str, client, client_id: str) -> list[str]:
+    """Step 2 of the self-check for one production warehouse. Every DENY_SET name needs a DENY row at DATABASE class.
+    Every read error stops: an empty or failed read never passes."""
+    try:
+        if control := _control_errors(database, client, client_id):
+            return control
+        rows = client.rows(database, OWN_ROWS)
+        denied = {str(p) for c, s, p in rows if str(c) == "DATABASE" and str(s) == "DENY"}
+    # every driver and login error of the client is a GateError (_fabric_errors), an odd row a ValueError or a
+    # TypeError: each one stops. Any other exception stops the run with a traceback and exit 1.
+    except (gates.GateError, ValueError, TypeError) as e:
+        text = str(e).strip() or type(e).__name__
+        return [f"cannot read the permissions of the CI identity in the production warehouse {database}: {text}"]
+    if missing := [p for p in DENY_SET if p not in denied]:
+        return [f"the CI identity can still {', '.join(missing)} in the production warehouse {database}: {DENY_DOC}"]
+    return []
+
+
+def fabric_self_check(root: Path, cfg, w: WConfig, client) -> list[str]:
+    """Design §6.4: first the risk-record block (D7), then the DENY check (D6) once per production warehouse."""
+    if risk := _risk_errors(root, cfg, w):
+        return risk
+    databases = sorted({t["database"] for t in w.prod_targets.values()})
+    if not databases:
+        return ["the Fabric self-check found no production warehouse in prod_targets: set dbt_prod_targets"]
+    client_id = os.environ.get("SCAFFOLD_FABRIC_CLIENT_ID", "").strip()
+    errors = [e for database in databases for e in _deny_errors(database, client, client_id)]
+    if errors and not os.environ.get("GITHUB_ACTIONS"):
+        errors.append(CI_ONLY)
+    return errors
 
 
 def adapter_for(cfg) -> Adapter:
     if cfg.adapter not in ADAPTERS:
         raise gates.GateError(
-            f"the billed tier supports bigquery in this release (duckdb for tests), not {cfg.adapter}"
+            f"the billed tier supports bigquery and fabric in this release (duckdb for tests), not {cfg.adapter}"
         )
     return ADAPTERS[cfg.adapter]
 
@@ -382,12 +602,19 @@ def outside(nodes: list[Node], database: str, ci: str) -> list[Node]:
     ]
 
 
-def _cost_errors(cfg, w: WConfig, proj: str, profiles: Path) -> list[str]:
-    if cfg.adapter != "bigquery" or w.billing != "on-demand":
+def _bigquery_cost_errors(cfg, w: WConfig, proj: str, profiles: Path) -> list[str]:
+    if w.billing != "on-demand":
         return []  # B2: on editions the cost rule is enforced by review
     outputs = next(iter(gates._yaml(profiles / "profiles.yml").values()))["outputs"]
     if not int(outputs["ci"].get("maximum_bytes_billed") or 0) > 0:
         return [f"{proj}: the CI profile has no maximum_bytes_billed: every billed run needs a cost limit"]
+    return []
+
+
+def _fabric_cost_errors(cfg, w: WConfig, proj: str, profiles: Path) -> list[str]:
+    outputs = next(iter(gates._yaml(profiles / "profiles.yml").values()))["outputs"]
+    if not int(outputs["ci"].get("query_timeout") or 0) > 0:
+        return [f"{proj}: the CI profile has no query_timeout: every billed run needs a cost limit"]
     return []
 
 
@@ -448,7 +675,7 @@ def _prepare(root: Path, cfg, w: WConfig, pr: str, errors: list[str]) -> dict[st
         except gates.GateError as e:
             errors.append(_project_error(proj, e))
             continue
-        if cost := _cost_errors(cfg, w, proj, folder):
+        if cost := adapter_for(cfg).cost_errors(cfg, w, proj, folder):
             errors += cost
             continue
         profiles[proj] = folder
@@ -456,6 +683,50 @@ def _prepare(root: Path, cfg, w: WConfig, pr: str, errors: list[str]) -> dict[st
 
 
 MESH_MESSAGE = "the billed tier does not support dbt mesh (cross-project refs) in this release"
+EGRESS_SUFFIX = "-scaffold-warehouse-egress.md"
+ADAPTER_LINE = re.compile(r"^\*\*Adapter:\*\*[ \t]*`?([A-Za-z0-9_-]+)`?[ \t]*$", re.MULTILINE)
+# R-N: the identity line that v0.4.0 to v0.4.3 wrote in the record of a DuckDB billed tier, the same in every release
+DUCKDB_RECORD = "DuckDB runs on the runner itself"
+
+
+def _record_adapter(text: str) -> str:
+    """The adapter an egress record is for. A record without an **Adapter:** line is from before v0.5.0. Its tier
+    was DuckDB when it holds the DuckDB identity line, and BigQuery in every other case."""
+    if m := ADAPTER_LINE.search(text):
+        return m[1]
+    return "duckdb" if DUCKDB_RECORD in text else "bigquery"
+
+
+def _egress_errors(root: Path, cfg, w: WConfig) -> list[str]:
+    """P5: the newest egress record at HEAD must be for the current adapter. copier update can change dbt_adapter
+    without scaffold.py, so no new record names the new warehouse. No record at HEAD passes: scaffold.py writes one
+    when the tier turns on. A repository without a commit (an unborn HEAD) passes too. Every other git error stops
+    the run, also a HEAD that names a missing object: rev-parse does not peel HEAD, so ls-tree reports that."""
+    if _git(root, "rev-parse", "--verify", "--quiet", "HEAD").returncode:
+        repo = _git(root, "rev-parse", "--git-dir")
+        if repo.returncode:
+            raise gates.GateError(f"cannot list the egress records at HEAD: {repo.stderr.strip()}")
+        return []  # no commit yet: nothing is recorded at HEAD
+    folder = w.decisions_dir.strip().strip("/")
+    r = _git(root, "ls-tree", "-z", "--name-only", "HEAD", "--", f"{folder}/" if folder else ".")
+    if r.returncode:
+        raise gates.GateError(f"cannot list the egress records at HEAD: {r.stderr.strip()}")
+    records = sorted(n for n in r.stdout.split("\0") if n.rsplit("/", 1)[-1].endswith(EGRESS_SUFFIX))
+    if not records:
+        return []
+    newest = records[-1]
+    shown = _git(root, "show", f"HEAD:{newest}")
+    if shown.returncode:
+        raise gates.GateError(f"cannot read the egress record {newest} at HEAD: {shown.stderr.strip()}")
+    old = _record_adapter(shown.stdout)
+    if old != cfg.adapter:
+        return [
+            (
+                f"the newest egress record ({newest}) is for {old}, not {cfg.adapter}: turn the billed tier off and"
+                f" on again to write the records for {cfg.adapter}"
+            )
+        ]
+    return []
 
 
 def _mesh_projects(root: Path, cfg) -> list[str]:
@@ -484,6 +755,9 @@ def guard(root: Path, cfg, w: WConfig, run=gates.RUN) -> list[str]:
     """A30, spec §4.2 step 2: every selected relation lands in the pull request's own schemas. Free: parse only.
     A GateError in one project stops that project only."""
     adapter = adapter_for(cfg)
+    errors: list[str] = _egress_errors(root, cfg, w)
+    if errors:
+        return errors  # P5: before any dbt call
     if mesh := _mesh_projects(root, cfg):
         # R17: the guard is one of the free gates in make scaffold-ci, so a mesh skips it with a note per project
         for proj in cfg.projects:
@@ -492,7 +766,6 @@ def guard(root: Path, cfg, w: WConfig, run=gates.RUN) -> list[str]:
             else:
                 print(f"scaffold-dbt-guard: {proj}: skipped, because another project in this repository uses dbt mesh")
         return []
-    errors: list[str] = []
     profiles = _head_deps(root, cfg, _prepare(root, cfg, w, GUARD_PR, errors), run, errors)
     states = base_states(root, cfg, profiles, "prod", run)
     for proj, folder in profiles.items():
@@ -619,6 +892,132 @@ class DuckDBWarehouse:
         self._query(f'create schema if not exists "{schema}"')
 
 
+AADSTS = re.compile(r"AADSTS[0-9]+")
+
+
+def _fabric_line(e: Exception) -> str:
+    """One line for a driver or Entra error. Entra puts its AADSTS code on a later line: the line keeps it."""
+    text = str(e).strip()
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), type(e).__name__)
+    code = AADSTS.search(text)
+    return f"Fabric: {first}" + (f" ({code[0]})" if code and code[0] not in first else "")
+
+
+@contextmanager
+def _fabric_errors() -> Iterator[None]:
+    """A driver error or an Entra error (no az session, a federated login that fails) is one error line. At
+    mssql-python 1.17.0, Warning and ConnectionStringParseError are not subclasses of Error, and the driver wraps a
+    failed get_token in OperationalError."""
+    import mssql_python
+    from azure.core.exceptions import (
+        ClientAuthenticationError,  # CredentialUnavailableError is a subclass
+    )
+
+    driver = (mssql_python.Error, mssql_python.Warning, mssql_python.ConnectionStringParseError)
+    try:
+        yield
+    except (*driver, ClientAuthenticationError) as e:
+        raise gates.GateError(_fabric_line(e)) from None
+
+
+def github_oidc_token() -> str:
+    """Ask GitHub for a fresh OIDC token, the same request that dbt-fabric's workload_identity makes (findings R8)."""
+    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + FABRIC_AUDIENCE
+    headers = {"Authorization": "bearer " + os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+            return json.load(resp)["value"]
+    except (OSError, ValueError, KeyError) as e:
+        raise gates.GateError(f"Fabric: GitHub gave no OIDC token: {e}") from None
+
+
+def _fabric_credential(env: Mapping[str, str]):
+    """The CI app's federated credential in a job with an OIDC token, the az session everywhere else (fabric_login)."""
+    login = fabric_login(env)
+    from azure.identity import AzureCliCredential, ClientAssertionCredential
+
+    if login == "workload_identity":
+        tenant, client = (env[v].strip() for v in FABRIC_VARS)
+        return ClientAssertionCredential(tenant, client, github_oidc_token)
+    return AzureCliCredential()
+
+
+def _fabric_connect(host: str, database: str, token):
+    """One connection to one warehouse (findings R8). mssql-python asks `token` for a token with the scope
+    https://database.windows.net/.default."""
+    import mssql_python
+
+    return mssql_python.connect(
+        f"Server=tcp:{host},1433;Database={database};Encrypt=yes;TrustServerCertificate=no",
+        token_provider=token,
+        autocommit=True,
+        timeout=30,
+    )
+
+
+def _bracket(name: str) -> str:
+    """A T-SQL quoted name: a ] in the name doubles."""
+    return "[" + name.replace("]", "]]") + "]"
+
+
+class FabricWarehouse:
+    """The same five methods as the other clients. One connection per warehouse, opened on first use and kept for
+    the run, so every catalog read is a one-part read in that warehouse. Names go in as ? parameters with =, never
+    LIKE (findings R10). Schemas match by name, never by owner: in the CI warehouse the app's schemas read
+    SCHEMA_OWNER = dbo."""
+
+    def __init__(self, w: WConfig, credential: object | None = None, connector: Callable | None = None):
+        self.host = w.sql_host
+        self.credential = _fabric_credential(os.environ) if credential is None else credential
+        self.connector = connector or _fabric_connect
+        self._connections: dict[str, Any] = {}
+
+    def _connection(self, database: str):
+        if database not in self._connections:
+            self._connections[database] = self.connector(self.host, database, self.credential)
+        return self._connections[database]
+
+    def _execute(self, database: str, sql: str, params: tuple, fetch: bool) -> list[tuple]:
+        with _fabric_errors():
+            cursor = self._connection(database).cursor()
+            try:
+                cursor.execute(sql, *params)
+                return [tuple(r) for r in cursor.fetchall()] if fetch else []
+            finally:
+                cursor.close()
+
+    def rows(self, database: str, sql: str, params: tuple = ()) -> list[tuple]:
+        return self._execute(database, sql, params, fetch=True)
+
+    def exists(self, database: str, schema: str, name: str) -> bool:
+        sql = "select count(*) from INFORMATION_SCHEMA.TABLES where TABLE_SCHEMA = ? and TABLE_NAME = ?"
+        return int(self.rows(database, sql, (schema, name))[0][0]) > 0
+
+    def row_count(self, database: str, schema: str, name: str) -> int | None:
+        # findings R5: no catalog read gives a free count, so a count runs, as on DuckDB. presence counts tables only
+        if not self.exists(database, schema, name):
+            return None
+        return int(self.rows(database, f"select count_big(*) as n from {_bracket(schema)}.{_bracket(name)}")[0][0])
+
+    def schemas(self, database: str) -> list[str]:
+        return sorted({str(r[0]) for r in self.rows(database, "select SCHEMA_NAME from INFORMATION_SCHEMA.SCHEMATA")})
+
+    def drop_schema(self, database: str, schema: str) -> None:
+        """Views first, then tables, then the schema, each by its exact name. A missing schema drops nothing."""
+        found = "select count(*) from INFORMATION_SCHEMA.SCHEMATA where SCHEMA_NAME = ?"
+        if not int(self.rows(database, found, (schema,))[0][0]):
+            return
+        listing = "select TABLE_NAME from INFORMATION_SCHEMA.TABLES where TABLE_SCHEMA = ? and TABLE_TYPE = '{}'"
+        for kind, table_type in (("view", "VIEW"), ("table", "BASE TABLE")):
+            for (name,) in self.rows(database, listing.format(table_type), (schema,)):
+                self._execute(database, f"drop {kind} {_bracket(schema)}.{_bracket(str(name))}", (), fetch=False)
+        self._execute(database, f"drop schema {_bracket(schema)}", (), fetch=False)
+
+    def share(self, database: str, schema: str, member: str) -> None:
+        # Fabric's member is None, so build never calls this
+        return None
+
+
 COUNTED = frozenset({"table", "incremental", "snapshot", "seed"})
 ALLOW_EMPTY = "scaffold_allow_empty"
 
@@ -674,12 +1073,16 @@ def build(root: Path, cfg, w: WConfig, pr: str, run=gates.RUN, connect=None, liv
     """Spec §4.2 steps 1 to 6, per project in dependency order: cost limit, base state, selection, guard, pre-check,
     clone (engine v1 only, A33), build with --defer --favor-state, presence. A failed step stops that project only."""
     adapter = adapter_for(cfg)
+    if egress := _egress_errors(root, cfg, w):
+        return egress  # P5: before the warehouse login and any dbt call
     if mesh := _mesh_projects(root, cfg):
         return [f"{proj}: {MESH_MESSAGE}: the free gates still run" for proj in mesh]
     client = (connect or adapter.connect)(w)
-    errors: list[str] = []
-    member = ci_member() if cfg.adapter == "bigquery" else None
-    if member is None and cfg.adapter == "bigquery":
+    errors: list[str] = list(adapter.self_check(root, cfg, w, client))
+    if errors:
+        return errors  # a failed self-check stops the build before any dbt call
+    member = adapter.member(None)
+    if member is None and adapter.member_note:
         print(f"scaffold-dbt-build: {NO_MEMBER}")
     profiles = _head_deps(root, cfg, _prepare(root, cfg, w, pr, errors), run, errors)
     states = base_states(root, cfg, profiles, "prod", run)
@@ -736,11 +1139,13 @@ def _build_project(
             print(
                 f"scaffold-dbt-build: {proj}: no model changed: running {len(tests)} changed test(s) against production"
             )
-        elif cfg.engine == "v1":
+        elif cfg.engine == "v1" and adapter.clone:
             sel = "state:modified+,config.materialized:incremental,state:old"  # A25
             steps.append([*dbt, "clone", "--select", sel, "--state", str(state), *common])
-        else:
+        elif cfg.engine != "v1":
             print(f"scaffold-dbt-build: {proj}: engine v2-oss has no dbt clone: incremental models build in full")
+        else:
+            print(f"scaffold-dbt-build: {proj}: {FABRIC_NO_CLONE}")
         steps.append(
             [*dbt, "build", "--select", "state:modified+", "--defer", "--favor-state", "--state", str(state), *common]
         )
@@ -763,13 +1168,16 @@ def _build_project(
     return failed or presence(proj, nodes, client)
 
 
+FABRIC_NO_CLONE = "Fabric cannot clone across warehouses: incremental models build in full"
+
+
 def pr_schemas(names: list[str], ci: str) -> list[str]:
     return sorted(s for s in names if s == ci or s.startswith(ci + "_"))  # A32: never a LIKE prefix
 
 
 LOCAL_RUN_HINT = (
-    "If this is a dataset made in a local run, the person who ran it drops it with make scaffold-dbt-cleanup and"
-    " SCAFFOLD_PR=<number>. The cleanup drops a dataset from v0.4.0 when its pull request closes"
+    "If this is a schema made in a local run, the person who ran it drops it with make scaffold-dbt-cleanup and"
+    " SCAFFOLD_PR=<number>. The cleanup drops a schema from v0.4.0 when its pull request closes"
 )
 
 

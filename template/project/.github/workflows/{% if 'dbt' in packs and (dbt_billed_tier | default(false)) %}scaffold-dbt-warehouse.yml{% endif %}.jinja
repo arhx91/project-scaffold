@@ -1,7 +1,13 @@
 # Owned by project-scaffold (spec §4.2, v0.4.0). Builds the changed dbt models of a pull request in the warehouse,
 # in the pull request's own schemas, and drops those schemas when the pull request closes.
+{%- if dbt_adapter == 'bigquery' %}
 # It needs the repository variable SCAFFOLD_WIF_PROVIDER and a CI identity that reads production and writes only
 # the pull request datasets (see the warehouse egress ADR in the decisions folder).
+{%- elif dbt_adapter == 'fabric' %}
+# It needs the repository variables SCAFFOLD_FABRIC_TENANT_ID and SCAFFOLD_FABRIC_CLIENT_ID, and a CI app with a DENY
+# on each production warehouse. The DENY stops mistakes. Treat unreviewed pull request code as able to get past it
+# and change production. See the warehouse egress ADR and the Fabric CI risk ADR in the decisions folder.
+{%- endif %}
 name: scaffold-dbt-warehouse
 on:
   pull_request:
@@ -34,8 +40,13 @@ jobs:
       - name: Build the changed models in the pull request's schemas
         env:
           SCAFFOLD_PR: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
+{%- if dbt_adapter == 'bigquery' %}
           # the build makes the repository's principalSet an owner of each pull request dataset, so the sweep can drop it
           SCAFFOLD_WIF_PROVIDER: {% raw %}${{ vars.SCAFFOLD_WIF_PROVIDER }}{% endraw %}
+{%- elif dbt_adapter == 'fabric' %}
+          SCAFFOLD_FABRIC_TENANT_ID: {% raw %}${{ vars.SCAFFOLD_FABRIC_TENANT_ID }}{% endraw %}
+          SCAFFOLD_FABRIC_CLIENT_ID: {% raw %}${{ vars.SCAFFOLD_FABRIC_CLIENT_ID }}{% endraw %}
+{%- endif %}
         run: make scaffold-dbt-warehouse
   cleanup:
     if: {% raw %}github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'{% endraw %}
@@ -43,7 +54,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write  # keyless login: drop the pull request datasets
+      id-token: write  # keyless login: drop the pull request {{ 'schemas' if dbt_adapter == 'fabric' else 'datasets' }}
     steps:
       - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
         with:
@@ -59,6 +70,10 @@ jobs:
       - name: Drop the pull request's schemas
         env:
           SCAFFOLD_PR: {% raw %}${{ github.event.pull_request.number }}{% endraw %}
+{%- if dbt_adapter == 'fabric' %}
+          SCAFFOLD_FABRIC_TENANT_ID: {% raw %}${{ vars.SCAFFOLD_FABRIC_TENANT_ID }}{% endraw %}
+          SCAFFOLD_FABRIC_CLIENT_ID: {% raw %}${{ vars.SCAFFOLD_FABRIC_CLIENT_ID }}{% endraw %}
+{%- endif %}
         run: make scaffold-dbt-cleanup
   fork:
     # GitHub gives a Dependabot pull request read-only permissions, so keyless login fails there too

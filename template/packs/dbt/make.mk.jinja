@@ -20,7 +20,7 @@ scaffold-dbt-bouncer-baseline: ## Once, at adopt: write each project's .dbt-boun
 	$(SCAFFOLD_DBT) bouncer-baseline
 {%- if dbt_billed_tier | default(false) %}
 SCAFFOLD_TEST_TARGETS += scaffold-dbt-guard
-SCAFFOLD_DBT_WAREHOUSE := uv run --python 3.12{% if dbt_adapter == 'duckdb' %} --with duckdb{% endif %} --script scripts/scaffold/dbt_warehouse.py
+SCAFFOLD_DBT_WAREHOUSE := uv run --python 3.12{% if dbt_adapter == 'duckdb' %} --with 'duckdb=={{ duckdb_pin }}'{% elif dbt_adapter == 'bigquery' %} --with 'google-cloud-bigquery>=3,<4'{% elif dbt_adapter == 'fabric' %} --with 'mssql-python==1.17.0' --with 'azure-identity==1.26.0'{% endif %} --script scripts/scaffold/dbt_warehouse.py
 .PHONY: scaffold-dbt-guard scaffold-dbt-warehouse scaffold-dbt-cleanup scaffold-dbt-sweep
 scaffold-dbt-guard: ## the billed build writes only into the pull request's schemas (free: parse only)
 	@uv run --script scripts/scaffold/inputs.py dbt-projects{% for p in dbt_projects %} '{{ '' if p == '.' else p ~ '/' }}dbt_project.yml'{% endfor %}
