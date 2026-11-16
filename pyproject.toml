@@ -11,7 +11,7 @@ dev = [
   "pyyaml>=6",
   "pathspec>=0.12",
   "yamllint>=1.35",
-  "pre-commit>=4",
+  "pre-commit>=4.7.0",
   "zizmor>=1.31.1",
   "actionlint-py>=1.7",
   # actionlint runs shellcheck on `run:` scripts only when shellcheck is on PATH: the GitHub runner has it, so pin it here too
