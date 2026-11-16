@@ -15,6 +15,7 @@ from helpers import (
     BILLED_ANSWERS,
     DBT_ANSWERS,
     DBT_TOKENS,
+    FABRIC_BILLED_ANSWERS,
     MANAGED,
     MANAGED_PRETTIER,
     PERSONAL_MARKERS,
@@ -80,6 +81,15 @@ def billed_proj(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
+def fabric_billed_proj(tmp_path_factory):
+    return render(
+        tmp_path_factory.mktemp("fabric_billed") / "p",
+        sync=True,
+        **FABRIC_BILLED_ANSWERS,
+    )
+
+
+@pytest.fixture(scope="module")
 def platform_proj(tmp_path_factory):
     return render(
         tmp_path_factory.mktemp("platform") / "p", sync=True, **PLATFORM_ANSWERS
@@ -129,6 +139,8 @@ def test_yaml_files_parse_and_lint(which, request):
         ("dbt_proj", "scaffold-dbt-deps.yml"),
         ("billed_proj", "scaffold-dbt-warehouse.yml"),
         ("billed_proj", "scaffold-dbt-sweep.yml"),
+        ("fabric_billed_proj", "scaffold-dbt-warehouse.yml"),
+        ("fabric_billed_proj", "scaffold-dbt-sweep.yml"),
         ("platform_proj", "scaffold-dbt-jobs.yml"),
     ],
 )
@@ -296,7 +308,55 @@ def test_a_billed_duckdb_render_has_no_google_login(tmp_path):
     workflows = p / ".github/workflows"
     for w in BILLED_WORKFLOWS:
         assert "google-github-actions/auth" not in (workflows / w).read_text(), w
-    assert "--with duckdb" in (p / "scaffold.mk").read_text()
+    # R-AC: the make line and the dbt env both pin DuckDB to pins.yml's duckdb_pin
+    pin = yaml.safe_load((REPO / "template/pins.yml").read_text())["duckdb_pin"][
+        "default"
+    ]
+    [line] = [
+        ln
+        for ln in (p / "scaffold.mk").read_text().splitlines()
+        if ln.startswith("SCAFFOLD_DBT_WAREHOUSE :=")
+    ]
+    assert f"--with 'duckdb=={pin}'" in line
+    dbt_yml = yaml.safe_load((p / "scripts/scaffold/dbt.yml").read_text())
+    assert dbt_yml["duckdb_version"] == pin
+
+
+def test_a_billed_fabric_render_has_no_google_login(fabric_billed_proj):
+    """v0.5.0 Task 4: Fabric logs in inside the script (workload identity), so no login step and no Google text."""
+    workflows = fabric_billed_proj / ".github/workflows"
+    for w in BILLED_WORKFLOWS:
+        text = (workflows / w).read_text()
+        assert "google-github-actions/auth" not in text, w
+        assert "SCAFFOLD_WIF_PROVIDER" not in text, w
+        assert "bigquery" not in text.lower() and "dataset" not in text.lower(), w
+    fabric_env = {
+        "SCAFFOLD_FABRIC_TENANT_ID": "${{ vars.SCAFFOLD_FABRIC_TENANT_ID }}",
+        "SCAFFOLD_FABRIC_CLIENT_ID": "${{ vars.SCAFFOLD_FABRIC_CLIENT_ID }}",
+    }
+    wf = yaml.safe_load((workflows / "scaffold-dbt-warehouse.yml").read_text())
+    sweep = yaml.safe_load((workflows / "scaffold-dbt-sweep.yml").read_text())
+    jobs = {
+        "build": wf["jobs"]["build"],
+        "cleanup": wf["jobs"]["cleanup"],
+        "sweep": sweep["jobs"]["sweep"],
+    }
+    for name, job in jobs.items():
+        assert job["permissions"]["id-token"] == "write", name
+        step = job["steps"][-1]
+        assert fabric_env.items() <= step["env"].items(), name
+    assert jobs["build"]["steps"][-1]["env"] == {
+        "SCAFFOLD_PR": "${{ github.event.pull_request.number }}",
+        **fabric_env,
+    }
+    [line] = [
+        ln
+        for ln in (fabric_billed_proj / "scaffold.mk").read_text().splitlines()
+        if ln.startswith("SCAFFOLD_DBT_WAREHOUSE :=")
+    ]
+    assert "--with 'mssql-python==1.17.0'" in line
+    assert "--with 'azure-identity==1.26.0'" in line
+    assert "google-cloud-bigquery" not in line and "--with duckdb" not in line
 
 
 def test_the_billed_tier_renders_only_when_it_is_on(billed_proj, dbt_proj):
@@ -317,6 +377,21 @@ def test_the_billed_tier_renders_only_when_it_is_on(billed_proj, dbt_proj):
     assert "a check that the table is not empty" in dbt_doc
 
 
+def test_the_bigquery_client_comes_from_the_make_line(billed_proj):
+    """v0.5.0 Task 2: the warehouse script declares no warehouse client. The make line adds the one its adapter
+    needs, as it does for DuckDB."""
+    [line] = [
+        ln
+        for ln in (billed_proj / "scaffold.mk").read_text().splitlines()
+        if ln.startswith("SCAFFOLD_DBT_WAREHOUSE :=")
+    ]
+    assert "--with 'google-cloud-bigquery>=3,<4'" in line
+    assert "--with duckdb" not in line
+    script = (billed_proj / "scripts/scaffold/dbt_warehouse.py").read_text()
+    header = script.split("# ///", 2)[1]
+    assert "google-cloud-bigquery" not in header
+
+
 @pytest.mark.parametrize(
     ("billing", "ref"),
     [("on-demand", "gate(make scaffold-dbt-guard)"), ("editions", "review")],
@@ -332,6 +407,84 @@ def test_the_cost_rule_follows_the_billing_model(tmp_path, billing, ref):
         if ln.startswith("- **Every billed CI run has a cost limit.**")
     ]
     assert cost.endswith(f"Enforced by: {ref}.")
+
+
+def test_the_fabric_cost_rule_names_the_timeout_and_the_guard(fabric_billed_proj):
+    """v0.5.0 Task 7: on Fabric, the statement timeout is the cost limit, and the guard checks the CI profile."""
+    rules = (fabric_billed_proj / "docs/scaffold/constitution.md").read_text()
+    [rule] = [
+        ln
+        for ln in rules.splitlines()
+        if ln.startswith("- **Every billed CI run has a cost limit.**")
+    ]
+    assert "fabric_query_timeout" in rule and "gate(make scaffold-dbt-guard)" in rule
+    guard = load_module(
+        fabric_billed_proj / "scripts/scaffold/guard.py", "guard_fabric_render"
+    )
+    assert guard.check_rules(fabric_billed_proj) == []  # the rule's gate is real
+
+
+# design §2 anti-goals 1 and 3: a rendered Fabric file holds no BigQuery text, no Google login and no BigQuery claim
+FABRIC_BANNED = (
+    "BigQuery",
+    "bigquery",
+    "dataset",
+    "principalSet",
+    "SCAFFOLD_WIF_PROVIDER",
+    "google-github-actions",
+    "workload identity federation",
+)
+# the shared files serve every adapter, so they are out of scope (design §2)
+FABRIC_SHARED = (
+    "scripts/scaffold/dbt_warehouse.py",
+    "scripts/scaffold/dbt_gates.py",
+    "scripts/scaffold/dbt.yml",
+)
+
+
+def test_a_fabric_render_names_no_bigquery_term(fabric_billed_proj):
+    files = [f for f in rendered_files(fabric_billed_proj) if f not in FABRIC_SHARED]
+    assert len(files) > 30  # the zero-input rule: the scan saw the render
+    assert "docs/scaffold/constitution.md" in files  # presence sibling
+    hits = [
+        f"{f}: {word}"
+        for f in files
+        for word in FABRIC_BANNED
+        if word in (fabric_billed_proj / f).read_text(errors="ignore")
+    ]
+    assert hits == []
+
+
+# anti-goal 1: on BigQuery the CI identity reads production and writes only the pull request datasets. On Fabric
+# the CI app holds CONTROL on production, so no rendered Fabric file may say that it writes only there.
+FABRIC_BANNED_CLAIMS = (
+    "writes only the pull request",
+    "reads production and writes only",
+)
+
+
+def test_a_fabric_render_makes_no_bigquery_claim(fabric_billed_proj, billed_proj):
+    files = [f for f in rendered_files(fabric_billed_proj) if f not in FABRIC_SHARED]
+    assert len(files) > 30  # the zero-input rule: the scan saw the render
+    bigquery = (
+        billed_proj / ".github/workflows/scaffold-dbt-warehouse.yml"
+    ).read_text()
+    assert (
+        "reads production and writes only" in bigquery
+    )  # presence sibling: the claim is real on BigQuery
+    hits = [
+        f"{f}: {claim}"
+        for f in files
+        for claim in FABRIC_BANNED_CLAIMS
+        if claim in (fabric_billed_proj / f).read_text(errors="ignore")
+    ]
+    assert hits == []
+    header = (
+        fabric_billed_proj / ".github/workflows/scaffold-dbt-warehouse.yml"
+    ).read_text()
+    assert (
+        "DENY" in header and "Fabric CI risk" in header
+    )  # the Fabric header names both
 
 
 def test_every_rule_of_a_billed_render_has_a_real_enforcement(billed_proj):
@@ -641,6 +794,11 @@ MATRIX = [
             },
             {
                 k: v
+                for k, v in FABRIC_BILLED_ANSWERS.items()
+                if k not in DBT_ANSWERS or k in ("dbt_adapter", "dbt_adapter_version")
+            },
+            {
+                k: v
                 for k, v in PLATFORM_ANSWERS.items()
                 if k not in DBT_ANSWERS or k in ("dbt_adapter", "dbt_adapter_version")
             }
@@ -660,7 +818,7 @@ def _asked(spec: dict, recorded: dict) -> bool:
 
 
 def test_matrix_size():
-    assert len(MATRIX) == 29
+    assert len(MATRIX) == 30
 
 
 @pytest.mark.matrix

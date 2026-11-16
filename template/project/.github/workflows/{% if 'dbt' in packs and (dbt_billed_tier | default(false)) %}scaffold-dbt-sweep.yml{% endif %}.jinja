@@ -15,8 +15,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write  # keyless login: drop the datasets of closed pull requests
-      pull-requests: read  # list the open pull requests, whose datasets stay
+      id-token: write  # keyless login: drop the {{ 'schemas' if dbt_adapter == 'fabric' else 'datasets' }} of closed pull requests
+      pull-requests: read  # list the open pull requests, whose {{ 'schemas' if dbt_adapter == 'fabric' else 'datasets' }} stay
     steps:
       - uses: actions/checkout@{{ checkout_sha }}  # {{ checkout_version }}
         with:
@@ -32,6 +32,10 @@ jobs:
       - name: Drop the schemas of closed pull requests
         env:
           GH_TOKEN: {% raw %}${{ github.token }}{% endraw %}
+{%- if dbt_adapter == 'fabric' %}
+          SCAFFOLD_FABRIC_TENANT_ID: {% raw %}${{ vars.SCAFFOLD_FABRIC_TENANT_ID }}{% endraw %}
+          SCAFFOLD_FABRIC_CLIENT_ID: {% raw %}${{ vars.SCAFFOLD_FABRIC_CLIENT_ID }}{% endraw %}
+{%- endif %}
         run: |
           set -eu
           SCAFFOLD_OPEN="$(gh pr list --state open --limit 1000 --json number --jq 'map(.number | tostring) | join(",")')"

@@ -142,7 +142,7 @@ A `-- noqa: enable=...` line needs no reason.
 | `sql_formatter` | `sqlfmt` or `sqlfluff`. |
 | `sql_formatter_version` | The exact version of that formatter. |
 
-The billed tier adds six questions. See [The answers of the billed tier](#the-answers-of-the-billed-tier). The rules of the three platform answers are in [The answers](#the-answers).
+The billed tier adds eight questions. A BigQuery team answers up to six of them, and a Fabric team answers five. See [The answers of the billed tier](#the-answers-of-the-billed-tier). The rules of the three platform answers are in [The answers](#the-answers).
 
 ## Adopt with the dbt pack
 
@@ -214,7 +214,8 @@ The adoption record, or the add-pack record, names the dbt setup:
 - the dbt projects, the engine and the adapter
 - each tool version with its source, for example `team uv.lock`, `scaffold pin` or `answer`
 - the number of baselined failures in each bouncer baseline
-- with the billed tier, one line such as `Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)`, and one open decision: whether `scaffold-dbt-warehouse` becomes a required status check
+- with the billed tier, one line such as `Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)` or ``Billed tier: on (Fabric, CI warehouse `acme_ci_wh`, workload identity)``, and one open decision: whether `scaffold-dbt-warehouse` becomes a required status check
+- with the billed tier on Fabric, a second open decision: whether the team accepts the Fabric CI risk. The billed build waits for it
 - with dbt platform orchestration, one `Orchestration: dbt platform` line. It names the plan, the host and the sync path. It also says that the free gates parse with the answered engine, and that the platform's environments choose their own dbt version
 
 The source `answer` means that the value came from you, not from a detected source.
@@ -232,7 +233,7 @@ In CI, `scaffold-ci.yml` caches each project's `dbt_packages/`. The cache key ho
 
 ## The billed tier
 
-The billed tier is optional, and it is off by default. When you turn it on, each pull request builds its changed models in BigQuery, in the pull request's own schemas. BigQuery bills these builds to your CI project. In this release, the billed tier supports BigQuery only. DuckDB serves the scaffold's own tests. The decisions behind the billed tier are in [decision 0008](../decisions/0008-v0.4.0-billed-tier.md).
+The billed tier is optional, and it is off by default. When you turn it on, each pull request builds its changed models in the warehouse, in the pull request's own schemas. In this release, the billed tier supports BigQuery and Microsoft Fabric Data Warehouse. DuckDB serves the scaffold's own tests. BigQuery bills these builds to your CI project. Fabric runs them on the capacity of the workspace, and production uses the same capacity. The decisions behind the billed tier are in [decision 0008](../decisions/0008-v0.4.0-billed-tier.md). The Fabric decisions are in [decision 0012](../decisions/0012-v0.5.0-fabric-billed-tier.md).
 
 The billed tier adds these parts:
 
@@ -241,41 +242,46 @@ The billed tier adds these parts:
 - The free gate `scaffold-dbt-guard`. It is part of `make scaffold-ci`.
 - The script `scripts/scaffold/dbt_warehouse.py`, and three rules in the constitution.
 - The warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`.
+- On Fabric only, the Fabric CI risk record `<decisions_dir>/NNNN-scaffold-fabric-ci-risk.md`. The build waits until the team accepts it. See [The Fabric CI risk record](#the-fabric-ci-risk-record).
 
 ### The pull request's schemas
 
-The CI schema of a project is `<production schema>_pr_<number>`, in the CI database (`dbt_ci_database`). For example, the production schema `analytics` and pull request 7 give `analytics_pr_7`. Under dbt's default `generate_schema_name`, a custom schema `finance` becomes `analytics_pr_7_finance`. Each schema that is `analytics_pr_7` or starts with `analytics_pr_7_` belongs to pull request 7. The schema `analytics_pr_70` belongs to pull request 70. Cleanup and the sweep match the names exactly, so they never drop the schemas of another pull request.
+The CI schema of a project is `<production schema>_pr_<number>`, in the CI database (`dbt_ci_database`). On BigQuery, the CI database is a GCP project, and each schema is a dataset. On Fabric, the CI database is the CI warehouse. For example, the production schema `analytics` and pull request 7 give `analytics_pr_7`. Under dbt's default `generate_schema_name`, a custom schema `finance` becomes `analytics_pr_7_finance`. Each schema that is `analytics_pr_7` or starts with `analytics_pr_7_` belongs to pull request 7. The schema `analytics_pr_70` belongs to pull request 70. Cleanup and the sweep match the names exactly, so they never drop the schemas of another pull request.
 
 ### What the billed tier proves
 
-The build runs these steps for each dbt project, in the order of each `dependencies.yml`:
+On Fabric, the build first runs the self-check, once for the whole run. It checks the risk record and the DENY on production. See [The CI identity on Fabric](#the-ci-identity-on-fabric). Then the build runs these steps for each dbt project, in the order of each `dependencies.yml`:
 
-1. The cost limit. On on-demand billing, the CI profile must set `maximum_bytes_billed`. Without it, the project fails before any dbt command.
+1. The cost limit. On BigQuery on-demand billing, the CI profile must set `maximum_bytes_billed`. On Fabric, the CI profile must set `query_timeout`. Without it, the project fails before any dbt command.
 2. The production state. The build checks out the merge base with the base branch in a git worktree. It parses each project there against the production target. No artifact storage is necessary.
 3. The selection. `dbt ls --select state:modified+` selects the changed nodes and their children. A project that does not exist on the base branch selects every node.
 4. The relation guard. Each selected relation must land in the pull request's schemas.
 5. The production check. Each parent outside the selection must exist in production. A missing parent fails with `production relation <name> does not exist: deploy the base branch first (the build defers to production)`.
-6. The clone, on engine v1 only. `dbt clone` copies the selected incremental models that production already has.
+6. The clone, on engine v1 only. `dbt clone` copies the selected incremental models that production already has. Fabric cannot clone across warehouses, so on Fabric the build skips the clone. It prints `Fabric cannot clone across warehouses: incremental models build in full`.
 7. The build. `dbt build --select state:modified+ --defer --favor-state` builds and tests the selection. A project that is new on the branch builds every node without `--defer`. The workflow log shows dbt's output of the clone and the build.
-8. The presence check. Each table, incremental model, snapshot and seed in the selection must have rows. On BigQuery, the check reads the row count from the table metadata, so it runs no query.
+8. The presence check. Each table, incremental model, snapshot and seed in the selection must have rows. On BigQuery, the check reads the row count from the table metadata, so it runs no query. Fabric gives no row count in its catalog, so the check counts the rows of each of these tables with `count_big(*)`.
 
 - Proves: each changed model and each model downstream of it builds against the production state. Its dbt tests pass. Each relation lands only in the pull request's schemas, and a built table is not empty.
 - Does not prove: the run time or the cost of the production run at full data volume. It also does not prove the result on another adapter, or the models that the change does not select.
 
-A pull request that changes no model and no test passes. The build then prints `scaffold-dbt-build: <project>: nothing modified`, and it sends no query. A pull request that changes only tests or unit tests runs them against production, with `--defer --favor-state`. The build then prints `scaffold-dbt-build: <project>: no model changed: running <n> changed test(s) against production`, and it builds no model. A failed step in the build of one project stops that project, and the other projects still build. Some failures come before the projects, and they stop the whole run. These are the parse of the production state, the mesh refusal and the connection to the warehouse.
+A pull request that changes no model and no test passes. The build then prints `scaffold-dbt-build: <project>: nothing modified`, and it sends no query. A pull request that changes only tests or unit tests runs them against production, with `--defer --favor-state`. The build then prints `scaffold-dbt-build: <project>: no model changed: running <n> changed test(s) against production`, and it builds no model. A failed step in the build of one project stops that project, and the other projects still build. Some failures come before the projects, and they stop the whole run. These are the parse of the production state, the mesh refusal, the connection to the warehouse and, on Fabric, the self-check.
 
 ### The answers of the billed tier
 
 | Question | What it decides |
 |---|---|
 | `dbt_billed_tier` | `true` turns the billed tier on. The default is `false`. |
-| `dbt_ci_database` | The GCP project that holds the pull request datasets. |
-| `dbt_prod_targets` | The production database and schema of each dbt project, as `{project: {database: ..., schema: ...}}`. The build defers to them. |
-| `bigquery_location` | The location of the production datasets, for example `EU` or `us-east1`. The pull request datasets use it too. |
-| `bigquery_billing` | `on-demand` or `editions`. On on-demand, the CI profile caps the bytes of each query. On editions, your reservation caps the cost, and the cost rule is enforced by review. |
-| `bigquery_maximum_bytes_billed` | On on-demand only: the most bytes that one CI query can bill. The default is 10 GB. A larger query fails. |
+| `dbt_ci_database` | BigQuery: the GCP project that holds the pull request datasets. Fabric: the CI warehouse that holds the pull request schemas. It must be in the workspace of production, and it must not be a production warehouse. |
+| `dbt_prod_targets` | The production database and schema of each dbt project, as `{project: {database: ..., schema: ...}}`. The build defers to them. On Fabric, `database` is the production warehouse. |
+| `bigquery_location` | BigQuery only. The location of the production datasets, for example `EU` or `us-east1`. The pull request datasets use it too. |
+| `bigquery_billing` | BigQuery only. `on-demand` or `editions`. On on-demand, the CI profile caps the bytes of each query. On editions, your reservation caps the cost, and the cost rule is enforced by review. |
+| `bigquery_maximum_bytes_billed` | BigQuery on-demand only: the most bytes that one CI query can bill. The default is 10 GB. A larger query fails. |
+| `fabric_sql_host` | Fabric only. The SQL endpoint of the workspace, for example `abc-def.datawarehouse.fabric.microsoft.com`, without `https://`. It is the SQL connection string of a warehouse in the workspace. All warehouses of one workspace have the same endpoint. The CI profile always sets it as `host`. |
+| `fabric_query_timeout` | Fabric only. The most seconds that one CI statement can run. The default is 1200, and the maximum is 1200. A longer statement stops, and the server cancels it. dbt can try a query three times, and three times 1200 seconds fits the 60 minutes of the build job. |
 
-Here is a file with the six answers, for one dbt project at the repository root:
+On Fabric, the billed tier needs engine `v1` and a `dbt_adapter_version` of 1.12.0 or later. Older dbt-fabric versions connect through ODBC, which the runner does not have. The billed tier on Fabric builds in a warehouse, not in a lakehouse.
+
+Here is a file with the six BigQuery answers, for one dbt project at the repository root:
 
 ```json
 {
@@ -288,7 +294,19 @@ Here is a file with the six answers, for one dbt project at the repository root:
 }
 ```
 
-### The CI identity
+Here is a file with the five Fabric answers, for the same project:
+
+```json
+{
+  "dbt_billed_tier": true,
+  "dbt_ci_database": "acme_ci_wh",
+  "dbt_prod_targets": {".": {"database": "acme_prod_wh", "schema": "analytics"}},
+  "fabric_sql_host": "abc-def.datawarehouse.fabric.microsoft.com",
+  "fabric_query_timeout": 1200
+}
+```
+
+### The CI identity on BigQuery
 
 The workflow logs in to Google Cloud without a stored key. GitHub gives the job a short-lived token, and Google's workload identity federation exchanges it for access to BigQuery. The scaffold cannot grant or check these rights from the repository. Your team grants them in Google Cloud. These steps follow the README of `google-github-actions/auth`. The release check of v0.4.0 ran them on a sandbox project, and v0.4.1 fixed what it found (decision 0009).
 
@@ -304,56 +322,158 @@ The build makes the `principalSet` an OWNER of each pull request dataset. The ni
 
 The identity reads production and writes only the pull request datasets. The warehouse egress record names the identity (the `principalSet` of the pool and the variable `SCAFFOLD_WIF_PROVIDER`) and its two grants: BigQuery User on the CI project, and BigQuery Data Viewer on each production dataset. The team checks the grants against this record.
 
-A pull request from a fork or from Dependabot gets no warehouse credentials. For such a pull request, the workflow skips the build and prints `scaffold-dbt-warehouse: skipped, because a pull request from a fork or from Dependabot gets no warehouse credentials`. The free gates in `scaffold-ci.yml` still run.
+A pull request from a fork or from Dependabot gets no warehouse credentials. For such a pull request, the workflow skips the build and prints `scaffold-dbt-warehouse: skipped, because a pull request from a fork or from Dependabot gets no warehouse credentials`. The free gates in `scaffold-ci.yml` still run. The same applies on Fabric.
+
+### The CI identity on Fabric
+
+The workflow logs in to Fabric without a stored secret. GitHub gives each job a short-lived token. A federated credential on an Entra app exchanges it for an Entra token. dbt-fabric and the warehouse script request that token themselves, so the workflow has no login step. The scaffold cannot grant these rights from the repository. A workspace Admin grants them in Entra and in Fabric. Each build checks one of them, the DENY, before it builds.
+
+Use two service principals: one Entra app for CI (the CI app), and another one for the production deploys. The DENY below blocks every identity that uses the CI app, so the production deploys must not use it.
+
+1. Create a CI warehouse in the workspace of production. Put its name in `dbt_ci_database`. Fabric cannot query across workspaces, so the build reads production only from the same workspace.
+2. Register the CI app in Entra. Note its client ID and the tenant ID.
+3. Give the CI app the Contributor role on the workspace. With this role, it builds in the CI warehouse and reads production.
+4. Read how GitHub forms the subject of the repository: `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`. If the answer holds `sub_claim_prefix`, use that prefix. Some repositories have an immutable subject, with the numeric IDs of the owner and the repository, for example `repo:acme@1234/dbt-models@5678`. GitHub uses it for a repository created after 2026-07-15, for a repository renamed or transferred after that date, and for a repository that opted in. A subject made from the names fails for such a repository with `AADSTS700213`.
+   - The GitHub REST docs list `sub_claim_prefix` and `use_immutable_subject`, but they do not mark them as required. Without `sub_claim_prefix`, check three things. First, `use_default` is `true`. Second, `use_immutable_subject` is not `true`, so the repository did not opt in. Third, the repository was created on or before 2026-07-15, and it was not renamed or transferred after that date. Use the name form of the default subject only when all three are true. That prefix is `repo:<owner>/<repo>`, so the pull request subject is `repo:<owner>/<repo>:pull_request`.
+   - If `use_default` is `true` and the second or the third check fails, use the ID form: `repo:<owner>@<owner ID>/<repo>@<repository ID>`. `gh api repos/<owner>/<repo> --jq '.owner.id, .id'` prints the two IDs.
+   - The third check is there because the GitHub docs do not say whether `use_immutable_subject` reads `true` after a rename or a transfer. The scaffold did not test a repository without `sub_claim_prefix`.
+   - If `use_default` is `false`, the repository or its organization uses a custom subject template. Then the subject follows `include_claim_keys`, and the steps below do not apply as written.
+5. Add two federated credentials to the CI app. Each one has the issuer `https://token.actions.githubusercontent.com` and the audience `api://AzureADTokenExchange`.
+   - For pull requests, the subject `<prefix>:pull_request`. The build and the cleanup use it.
+   - For the sweep, the subject `<prefix>:ref:refs/heads/<default branch>`. GitHub runs the scheduled sweep on the default branch.
+6. Wait a few minutes after a change to a credential, before the first run. In testing, logins failed for about two minutes after a change.
+7. Apply the DENY on every warehouse in the workspace, except the CI warehouse. See below.
+8. Set the repository variables `SCAFFOLD_FABRIC_TENANT_ID` (the tenant ID) and `SCAFFOLD_FABRIC_CLIENT_ID` (the client ID of the CI app). They are variables, not secrets, because an ID gives no access.
+
+A workspace Admin applies the DENY. The Contributor role gives the CI app CONTROL on every warehouse in the workspace, not only on production. So connect to each warehouse of the workspace, except the CI warehouse, and run this statement once. Replace `<warehouse>` with the name of the warehouse, and `<CI app>` with the display name of the CI app.
+
+```sql
+DENY ALTER, CREATE SCHEMA, CREATE TABLE, CREATE VIEW, DELETE, INSERT, UPDATE ON DATABASE::<warehouse> TO [<CI app>];
+```
+
+The DENY covers the whole warehouse, also the schemas that someone makes later. SELECT stays, so the build can defer to production. Three rules apply:
+
+- The DENY must name the CI app directly. The self-check reads only the rows that name the app. It cannot see a DENY through an Entra group or a database role, so it stops the build.
+- Keep the display name of the CI app. Fabric finds the app by that name. A rename after the DENY can make the self-check find no rows, and it then stops the build.
+- Apply the DENY on every warehouse in the workspace, except the CI warehouse. The self-check reads only the warehouses in `dbt_prod_targets`. It does not check the other warehouses, for example a warehouse that holds source data. Such a warehouse has no DENY unless the team adds one.
+
+The self-check runs before any dbt command, in this order:
+
+1. The risk record. The newest Fabric CI risk record on the base branch must have the status `accepted`. See [The Fabric CI risk record](#the-fabric-ci-risk-record).
+2. The identity, on each production warehouse. The check must reach that warehouse, as its own database user, not as `dbo`. Its login must be the CI app of `SCAFFOLD_FABRIC_CLIENT_ID`.
+3. The DENY, on each production warehouse. Each permission of the DENY above needs a DENY row at the database level.
+
+A read that fails or returns nothing stops the build. It never counts as a pass. A missing permission stops the build with `the CI identity can still <permissions> in the production warehouse <name>: apply the DENY in docs/packs/dbt.md (section 'The CI identity on Fabric') before this tier builds`.
+
+The DENY stops mistakes in honest code that the guard cannot see, for example a hook, a macro or a `run_query` that writes to production. The guard already stops a model with a fixed production schema, before any build. The DENY does not make production safe from pull request code. The CI app keeps CONTROL on the production warehouse and the Contributor role on the workspace. The risk record names what this means for your team. To close the gap, see [Hardening on GitHub Enterprise](#hardening-on-github-enterprise).
+
+The Fabric build runs only in CI. A local build stops at the self-check, because a developer login has no DENY. The message then ends with `The Fabric build runs only in CI: a developer login has no DENY.` Cleanup and the sweep can run on your machine. Log in with `az login` first. Without a GitHub token, the script and dbt-fabric use your `az` session.
+
+The egress record names the CI app, its Contributor role on the workspace, and the DENY on the warehouses of the workspace. It also names the shared capacity as a review item, because CI load can slow production. The team checks the grants against this record.
+
+### Hardening on GitHub Enterprise
+
+The scaffold did not test this setup, and this release does not render it. This section is an inference from the GitHub docs. A GitHub environment with required reviewers holds each billed job until a person approves it. With the steps below, pull request code reaches the warehouse only after that approval. Required reviewers need a public repository or GitHub Enterprise. On GitHub Free, Pro and Team, the GitHub docs offer them for public repositories only.
+
+1. Create an environment in the repository, for example `scaffold-dbt-warehouse`, and add the required reviewers.
+2. Add `environment: scaffold-dbt-warehouse` to the jobs `build` and `cleanup` in `.github/workflows/scaffold-dbt-warehouse.yml`. This file is owned. A later template update merges its changes with yours, and it can stop on a conflict there.
+3. A job in the environment gets the subject `<prefix>:environment:scaffold-dbt-warehouse`. Add a federated credential with that subject to the CI app.
+4. Delete the federated credential with the subject `<prefix>:pull_request`. A pull request can change the workflow file and remove the `environment:` line. Without that credential, such a job cannot log in.
+
+Keep the credential of the sweep. The sweep runs only the code of the default branch.
+
+The gate is only as good as the review. Approve a run only after you read the diff of the pull request, also the changes to workflow files.
+
+The cost: each billed build waits for a reviewer. Each cleanup also waits. The nightly sweep drops the schemas that a cleanup without approval leaves.
+
+### The Fabric CI risk record
+
+When the billed tier turns on for Fabric, the scaffold writes the record `<decisions_dir>/NNNN-scaffold-fabric-ci-risk.md`, with the status `proposed`. It writes the record after the egress record, at adopt, at add-pack and in a run of `update --answers` that turns the tier on. The adoption record lists the decision as open.
+
+The record says these things:
+
+- The CI app has the Contributor role on the workspace, and so CONTROL on each warehouse in it, production too. The DENY stops mistakes.
+- What the DENY does not stop. The record tells the team to assume that unreviewed pull request code can get past the DENY and then write to or drop production. It gives the test results behind this, and it says that the ways around the database-wide DENY were not tested.
+- The DENY binds T-SQL only. A workspace Contributor can likely change or delete Fabric items, such as a warehouse, through the Fabric portal or the REST API.
+- Two ways to close the gap, each with its cost: the reviewer gate of [Hardening on GitHub Enterprise](#hardening-on-github-enterprise), and a CI identity with no production role. The second way needs a CI workspace with its own copy of the source data, because Fabric cannot query across workspaces. The billed tier in this release does not support that setup.
+
+The scaffold cannot judge this risk for your team. So `scaffold-dbt-warehouse` refuses to build until the team accepts the record. The free gates still run.
+
+To accept the record:
+
+1. Read the record with the people who own production.
+2. Change its status line to `**Status:** accepted`.
+3. Merge the change into the base branch through a reviewed pull request.
+
+The build reads the record on the base branch, at the merge base of the pull request. So the pull request that accepts the record still fails its own build. A pull request branch that started before the merge also reads the old status. Update it from the base branch. If the folder holds several risk records, the record with the highest number counts.
+
+Make `scaffold-dbt-warehouse` a required status check only after the team accepts the risk record. While a risk record is `proposed`, the check fails on every pull request, also on the pull request that accepts it. If the check is already required, an admin merges that pull request, or the team lifts the rule for it. The same applies at each later turn-on of the tier, for example after a switch of the adapter.
+
+The pull request that turns the tier on holds the new risk record, and the base branch does not hold it yet. So the build of that pull request stops too. Merge that pull request first. Then accept the record in a second, reviewed pull request. A turn of the tier off and on again does not help. It writes a second egress record and a second risk record, and the build stays red.
+
+| On the base branch | Message |
+|---|---|
+| The status is `proposed` | `accept or reject <path> first: the Fabric billed tier waits for the team's decision on its CI risk` |
+| The status is `rejected` | `the team rejected the Fabric CI risk (<path>): turn the billed tier off or close the gap first` |
+| No risk record, but the pull request holds one | `the risk record <path> is not on the base branch yet: merge this pull request, then accept the record in a reviewed pull request` |
+| No risk record, and the pull request holds none | `found no Fabric CI risk record (NNNN-scaffold-fabric-ci-risk.md) in <folder> on the base branch: turn the billed tier off and on again to write it, and merge it after review` |
+| Another status | `the risk record <path> has the status <word>: the team must set it to accepted or rejected` |
+
+With `rejected`, the build stays blocked. Turn the billed tier off, or close the gap and then set the status to `accepted`.
 
 ### Targets of the billed tier
 
 | Target | What it does |
 |---|---|
 | `scaffold-dbt-guard` | Free. Checks that each selected relation lands in the pull request's schemas. It needs no credentials. |
-| `scaffold-dbt-warehouse` | Billed. Builds the changed models in the pull request's schemas. It needs warehouse credentials and `SCAFFOLD_PR`. |
+| `scaffold-dbt-warehouse` | Billed. Builds the changed models in the pull request's schemas. It needs warehouse credentials and `SCAFFOLD_PR`. On Fabric, it runs only in CI. |
 | `scaffold-dbt-cleanup` | Drops the pull request's schemas. It needs `SCAFFOLD_PR`. |
 | `scaffold-dbt-sweep` | Drops the schemas of closed pull requests. It needs `SCAFFOLD_OPEN`, the open pull request numbers. |
 
-`make scaffold-dbt-guard` is a free gate, and `make scaffold-ci` runs it. It parses the base branch and the change, and it runs `dbt ls` with the CI target. It never connects to the warehouse. It uses the pull request number 0, because only the shape of the schema names matters. A relation outside the pull request's schemas fails with `<project>: <type> <node> writes to <database>.<schema>, outside the pull request's schemas`. The guard also fails on on-demand billing without a cost limit. Without a change to a model, it prints `nothing modified` and passes.
+`make scaffold-dbt-guard` is a free gate, and `make scaffold-ci` runs it. It parses the base branch and the change, and it runs `dbt ls` with the CI target. It never connects to the warehouse. It uses the pull request number 0, because only the shape of the schema names matters. A relation outside the pull request's schemas fails with `<project>: <type> <node> writes to <database>.<schema>, outside the pull request's schemas`. The guard also fails without a cost limit, on BigQuery on-demand billing and on Fabric. Without a change to a model, it prints `nothing modified` and passes.
 
 `make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request.
 
-To run the build on your own machine, log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project. A local run creates the pull request datasets under your own account, and the nightly sweep cannot drop them. The build prints a note about this. Drop them with `make scaffold-dbt-cleanup` and the same `SCAFFOLD_PR`.
+The make targets add the warehouse client to the script with `uv run --with`. To run the script directly with `uv run --script`, add the same packages. On BigQuery, that is `--with 'google-cloud-bigquery>=3,<4'`. On Fabric, it is `--with 'mssql-python==1.17.0' --with 'azure-identity==1.26.0'`.
 
-If you run the build locally before CI builds the same pull request, CI cannot use your datasets and fails with a 403. Drop your datasets first.
+On BigQuery, you can run the build on your own machine. Log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project. A local run creates the pull request datasets under your own account, and the nightly sweep cannot drop them. The build prints a note about this. Drop them with `make scaffold-dbt-cleanup` and the same `SCAFFOLD_PR`. If you run the build locally before CI builds the same pull request, CI cannot use your datasets and fails with a 403. Drop your datasets first.
+
+On Fabric, the build runs only in CI. Cleanup and the sweep can run on your machine after `az login`. See [The CI identity on Fabric](#the-ci-identity-on-fabric).
 
 ### Cleanup and the sweep
 
-When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave datasets, and the nightly sweep drops them.
+When a pull request closes, the warehouse workflow drops its schemas. If dbt wrote the schema `<ci schema>_dbt_test__audit`, the cleanup drops it too. A pull request that GitHub cannot merge, or a cancelled run, can leave schemas, and the nightly sweep drops them.
 
-The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete. If the cleanup or the sweep cannot drop a dataset, it names the dataset, drops the others, and fails. A dataset from a local run is an example.
+The sweep runs at 04:41 UTC, and you can also start it by hand. It lists the open pull requests and drops the schemas of every other pull request. If the list has 1000 or more open pull requests, the sweep drops nothing and fails, because the list can be incomplete. If the cleanup or the sweep cannot drop a schema, it names the schema, drops the others, and fails. A BigQuery dataset from a local run is an example.
 
 ### Turn the billed tier on
 
-At adopt, `/scaffold:adopt` asks once whether to turn the billed tier on, and then asks the six answers. Add-pack takes the same answers. In a repository that already has the dbt pack, `/scaffold:update-project` turns it on. The script is `scaffold.py update --dest . --answers <file>`, without `--add-pack`. These are the steps:
+At adopt, `/scaffold:adopt` asks once whether to turn the billed tier on, for BigQuery or Fabric. Then it asks the answers of the adapter. Add-pack takes the same answers. In a repository that already has the dbt pack, `/scaffold:update-project` turns it on. The script is `scaffold.py update --dest . --answers <file>`, without `--add-pack`. These are the steps:
 
-1. Write the six answers to a JSON file outside the repository.
+1. Write the answers to a JSON file outside the repository: six on BigQuery (five on editions), five on Fabric.
 2. Run `scaffold.py update --dest . --answers <file> --dry-run`.
-3. Read the plan. It lists the two new workflows, `scripts/scaffold/dbt_warehouse.py` and the egress record. It can also list an `edit` line for the pre-commit `exclude`.
+3. Read the plan. It lists the two new workflows, `scripts/scaffold/dbt_warehouse.py` and the egress record. On Fabric, it also lists the risk record. It can also list an `edit` line for the pre-commit `exclude`.
 4. Run the same command without `--dry-run`.
 5. Review the branch, and commit it.
-6. Grant the CI identity its rights.
-7. Set the repository variable `SCAFFOLD_WIF_PROVIDER`.
-8. For a sqlfluff team only. If the answers change `dbt_adapter`, set `dialect` in your `.sqlfluff` to the new adapter. The update does not change that file, because your team owns it.
+6. Grant the CI identity its rights. See [The CI identity on BigQuery](#the-ci-identity-on-bigquery) or [The CI identity on Fabric](#the-ci-identity-on-fabric). On Fabric, this includes the DENY.
+7. Set the repository variables. On BigQuery, set `SCAFFOLD_WIF_PROVIDER`. On Fabric, set `SCAFFOLD_FABRIC_TENANT_ID` and `SCAFFOLD_FABRIC_CLIENT_ID`.
+8. On Fabric only. Accept the risk record. See [The Fabric CI risk record](#the-fabric-ci-risk-record).
+9. For a sqlfluff team only. If the answers change `dbt_adapter`, set `dialect` in your `.sqlfluff` to the new adapter. The update does not change that file, because your team owns it.
 
-The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the files of the billed tier: the two workflows, `scripts/scaffold/dbt_warehouse.py` and the new targets in `scaffold.mk`. Then the script writes the warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`, with the status "proposed". The run does not repeat the one-time steps of the pack: no rebaseline, no seed files, no bouncer baselines and no add-pack record. It refreshes the pre-commit `exclude` as add-pack does.
+The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the files of the billed tier: the two workflows, `scripts/scaffold/dbt_warehouse.py` and the new targets in `scaffold.mk`. Then the script writes the warehouse egress record `<decisions_dir>/NNNN-scaffold-warehouse-egress.md`, with the status "proposed". On Fabric, it then writes the Fabric CI risk record `<decisions_dir>/NNNN-scaffold-fabric-ci-risk.md`, also with the status "proposed". The run does not repeat the one-time steps of the pack: no rebaseline, no seed files, no bouncer baselines and no add-pack record. It refreshes the pre-commit `exclude` as add-pack does.
 
-The checks, the rollback and exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record was not written. It prints no list of steps left, and the message names how to leave the branch.
+The checks, the rollback and exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record or the risk record was not written. It prints no list of steps left, and the message names how to leave the branch.
 
-A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the six answers of the billed tier, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
+A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the answers of the billed tier, for BigQuery and for Fabric, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
 
-The egress record names the CI identity and its two grants, the pull request datasets and the cost limit. It names the data paths for the team to check, for example a warehouse error message in the workflow log that shows rows. It also names the open decision: whether `scaffold-dbt-warehouse` becomes a required status check.
+While the billed tier is on, a run that changes `dbt_adapter` is refused with `this run changes dbt_adapter while the billed tier is on: run make scaffold-dbt-cleanup for each open pull request, turn the billed tier off with dbt_billed_tier false, change dbt_adapter, then turn the tier on in a second run`. Run the cleanup first, because the sweep keeps the schemas of open pull requests. A `copier update` with a new `dbt_adapter` gets past this refusal. Then the guard and the build stop with `the newest egress record (<path>) is for <old>, not <new>: turn the billed tier off and on again to write the records for <new>`.
+
+On BigQuery, the egress record names the CI identity and its two grants, the pull request datasets and the cost limit. On Fabric, it names the CI app, its role, the DENY, the pull request schemas, the timeout and the shared capacity. It names the data paths for the team to check, for example a warehouse error message in the workflow log that shows rows. It also names the open decision: whether `scaffold-dbt-warehouse` becomes a required status check. On Fabric, make it required only after the team accepts the risk record. See [The Fabric CI risk record](#the-fabric-ci-risk-record).
 
 The billed tier adds three rules to the constitution:
 
 - The billed build writes only into the pull request's own schemas. `make scaffold-dbt-guard` enforces it.
-- Every billed CI run has a cost limit. On on-demand billing, `make scaffold-dbt-guard` enforces it. On editions, review enforces it.
+- Every billed CI run has a cost limit. On BigQuery on-demand billing, `make scaffold-dbt-guard` checks `maximum_bytes_billed`. On Fabric, it checks `fabric_query_timeout`. On BigQuery editions, review enforces the rule.
 - A built table is never empty unless it declares why. `make scaffold-dbt-warehouse` enforces it.
 
 ## dbt platform orchestration
@@ -643,11 +763,13 @@ Then run `dbt deps` with the new engine, and commit the lock that it writes, in 
 
 ### Can I use Databricks, Snowflake or Fabric?
 
-Not yet for the billed tier. The free gates work on these adapters. The billed tier refuses them with `the billed tier supports bigquery in this release (duckdb for tests), not <adapter>`. A later release adds one adapter at a time, after a test account exists for it (decision 0008-4).
+Fabric, yes. Since v0.5.0, the billed tier supports Fabric Data Warehouse, on engine v1 with dbt-fabric 1.12.0 or later. See [The CI identity on Fabric](#the-ci-identity-on-fabric) and decision 0012.
+
+Databricks and Snowflake, not yet for the billed tier. The free gates work on these adapters. The billed tier refuses them with `the billed tier supports bigquery and fabric in this release (duckdb for tests), not <adapter>`. A later release adds one adapter at a time, after a test account exists for it (decision 0008-4).
 
 ### Can I use the billed tier with dbt Mesh?
 
-Not in v0.4.0, v0.4.1 or v0.4.2. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run.
+Not in this release. Adopt, add-pack and `update --answers` refuse the billed tier for a project with cross-project refs. The free gates still run.
 
 If a project gets cross-project refs after the billed tier is on, the guard skips with the note `scaffold-dbt-guard: <project>: skipped: the billed tier does not support dbt mesh (cross-project refs) in this release`. The guard prints one line for each project. Each other project gets the line `scaffold-dbt-guard: <project>: skipped, because another project in this repository uses dbt mesh`. So `make scaffold-ci` still passes. The build refuses with `<project>: the billed tier does not support dbt mesh (cross-project refs) in this release: the free gates still run`.
 
@@ -669,7 +791,7 @@ No. On GitHub Free, a private repository has no environments, so it has no envir
 
 In two runs. One run that turns the billed tier off and the platform on is refused, with this message: `this run turns the billed tier off and the platform on: copier then deletes the nightly sweep, and the pull request datasets stay. Close the open pull requests, run the sweep (gh workflow run scaffold-dbt-sweep.yml), turn the billed tier off with dbt_billed_tier false, then turn the platform on in a second run`. Do these steps:
 
-1. Close or merge the open pull requests. Their datasets then belong to closed pull requests.
+1. Close or merge the open pull requests. Their schemas then belong to closed pull requests.
 2. Run the sweep: `gh workflow run scaffold-dbt-sweep.yml`. Wait until it passes.
 3. Run `/scaffold:update-project` with `dbt_billed_tier: false`, and merge the branch.
 4. Run `/scaffold:update-project` with the four platform answers. See [Turn the platform on](#turn-the-platform-on).

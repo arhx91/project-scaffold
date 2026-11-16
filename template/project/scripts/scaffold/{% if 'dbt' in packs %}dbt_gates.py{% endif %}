@@ -128,6 +128,7 @@ class Config:
     sql_formatter: str
     sql_formatter_version: str
     dbt_loom_version: str
+    duckdb_version: str  # R-AC: the DuckDB of the dbt env on the duckdb adapter
     base_branch: str
 
 
@@ -187,6 +188,8 @@ def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
     if cfg.engine == "v2-oss":
         return ["uvx", "--python", TOOL_PYTHON, "--from", f"dbt-oss=={cfg.dbt_version}", "dbt"]
     loom = ["--with", f"dbt-loom=={cfg.dbt_loom_version}"] if mesh else []
+    # R-AC: dbt-duckdb takes any DuckDB, so a new release can change the file format. The pin stops that.
+    duck = ["--with", f"duckdb=={cfg.duckdb_version}"] if cfg.adapter == "duckdb" else []
     return [
         "uvx",
         "--python",
@@ -196,6 +199,7 @@ def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
         "--with",
         f"dbt-{cfg.adapter}=={cfg.adapter_version}",
         *loom,
+        *duck,
         "dbt",
     ]
 

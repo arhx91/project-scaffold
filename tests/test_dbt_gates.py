@@ -84,6 +84,7 @@ def test_write_profiles_has_one_output_per_profile_name(repo):
         sql_formatter="sqlfluff",
         sql_formatter_version="4.3.0",
         dbt_loom_version="0.9.6",
+        duckdb_version="1.5.6",
         base_branch="main",
     )
     profiles = yaml.safe_load(
@@ -298,6 +299,7 @@ def test_main_labels_deps_upgrade_lines_as_the_deps_workflow(repo, monkeypatch, 
                 "sql_formatter": "sqlfluff",
                 "sql_formatter_version": "4.3.0",
                 "dbt_loom_version": "0.9.6",
+                "duckdb_version": "1.5.6",
                 "base_branch": "main",
             }
         )
@@ -388,6 +390,7 @@ def _cfg(g, projects, **kw):
         "sql_formatter": "sqlfluff",
         "sql_formatter_version": "4.3.0",
         "dbt_loom_version": "0.9.6",
+        "duckdb_version": "1.5.6",
         "base_branch": "main",
     }
     return g.Config(**{**base, **kw})
@@ -559,6 +562,7 @@ def _dbt_yml(repo, **kw):
         "sql_formatter": "sqlfluff",
         "sql_formatter_version": "4.3.0",
         "dbt_loom_version": "0.9.6",
+        "duckdb_version": "1.5.6",
         "base_branch": "main",
         "orchestration": "self-hosted",
         "jobs_as_code_version": "1.21.0",
@@ -777,6 +781,16 @@ def test_every_dbt_tool_pins_the_python(repo):
     assert g.TOOL_PYTHON == SCAFFOLD.DBT_TOOL_PYTHON == "3.12"
 
 
+def test_dbt_argv_pins_duckdb_on_the_duckdb_adapter(repo):
+    """R-AC: the v1 dbt env of a DuckDB project pins DuckDB, so a new DuckDB release cannot change the file format."""
+    g = gates(repo)
+    pin = SCAFFOLD.PINS["duckdb_pin"]["default"]
+    argv = g.dbt_argv(_cfg(g, ["."], duckdb_version=pin), mesh=False)
+    assert argv[-3:] == ["--with", f"duckdb=={pin}", "dbt"]
+    other = _cfg(g, ["."], adapter="bigquery", adapter_version="1.12.1")
+    assert not any(a.startswith("duckdb==") for a in g.dbt_argv(other, mesh=False))
+
+
 @pytest.mark.parametrize("orchestration", ["self-hosted", "platform"])
 @pytest.mark.parametrize("mesh", [False, True])
 @pytest.mark.parametrize(
@@ -813,6 +827,7 @@ def test_the_adopt_pin_check_runs_the_tools_the_gates_run(
         sql_formatter=answers["sql_formatter"],
         sql_formatter_version=answers["sql_formatter_version"],
         dbt_loom_version=SCAFFOLD.PINS["dbt_loom_pin"]["default"],
+        duckdb_version=SCAFFOLD.PINS["duckdb_pin"]["default"],
     )
     tools = [g.dbt_argv(cfg, mesh=mesh), g.bouncer_argv(cfg), g.formatter_tool(cfg)]
     if orchestration == "platform":  # D6: the adopt check installs dbt-jobs-as-code too

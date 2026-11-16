@@ -209,10 +209,12 @@ def test_the_gates_leave_no_telemetry_file(tmp_path):
         ("snowflake", "1.12.0"),
         ("databricks", "1.12.6"),
         ("postgres", "1.11.0"),
+        ("fabric", "1.12.0"),
     ],
 )
 def test_each_adapter_placeholder_parses_without_network(tmp_path, adapter, version):
-    """Spec §3.9 "Parse profile". Fabric needs unixODBC on Linux: it is a Task 13 release check (spec §5.5)."""
+    """Spec §3.9 "Parse profile". dbt-fabric 1.12.0 connects through mssql-python, not ODBC (probe F6), so Fabric
+    parses on the runner too. Findings R8: its placeholder parses unchanged at 1.12.0."""
     fx = adopted_dbt_repo(tmp_path, dbt_adapter=adapter, dbt_adapter_version=version)
     sh(["make", "scaffold-dbt-typecheck"], fx)  # warms the uvx cache
     assert sh(["make", "scaffold-dbt-typecheck"], fx, env=OFFLINE).returncode == 0

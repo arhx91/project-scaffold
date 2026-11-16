@@ -5,7 +5,7 @@
 - **Changes to column names or types of public models go through model versions.** A downstream project breaks without warning otherwise. Enforced by: review.
 {%- if dbt_billed_tier | default(false) %}
 - **The billed build writes only into the pull request's own schemas.** A relation outside `<production schema>_pr_<number>` reaches shared data. Enforced by: gate(make scaffold-dbt-guard).
-- **Every billed CI run has a cost limit.** {% if dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' %}`maximum_bytes_billed` caps each query of the CI profile. Enforced by: gate(make scaffold-dbt-guard).{% else %}The warehouse capacity caps cost, which the repository cannot check. Enforced by: review.{% endif %}
+- **Every billed CI run has a cost limit.** {% if dbt_adapter == 'bigquery' and bigquery_billing == 'on-demand' %}`maximum_bytes_billed` caps each query of the CI profile. Enforced by: gate(make scaffold-dbt-guard).{% elif dbt_adapter == 'fabric' %}`fabric_query_timeout` stops each CI statement. Enforced by: gate(make scaffold-dbt-guard).{% else %}The warehouse capacity caps cost, which the repository cannot check. Enforced by: review.{% endif %}
 - **A built table is never empty unless it declares why.** An empty table passes `unique` and `not_null`. Enforced by: gate(make scaffold-dbt-warehouse).
 {%- endif %}
 {%- if (orchestration | default('self-hosted')) == 'platform' %}
