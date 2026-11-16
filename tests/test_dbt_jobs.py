@@ -23,6 +23,7 @@ CONFIG = {
     "sql_formatter": "sqlfluff",
     "sql_formatter_version": "4.3.0",
     "dbt_loom_version": "0.9.6",
+    "duckdb_version": "1.5.6",
     "base_branch": "main",
     "orchestration": "platform",
     "jobs_as_code_version": "1.21.0",

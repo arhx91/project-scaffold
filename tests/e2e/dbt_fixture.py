@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import yaml
-from helpers import DBT_ANSWERS
+from helpers import DBT_ANSWERS, REPO
 from support import ENV, _adopt, sh
 
 # S42: the base answers of every dbt adopt in the e2e tests
@@ -97,6 +97,8 @@ def _lock(project: Path, name: str) -> None:
                 f"dbt-core=={pins['dbt_version']}",
                 "--with",
                 f"dbt-duckdb=={pins['dbt_adapter_version']}",
+                "--with",
+                f"duckdb=={DUCKDB_PIN}",
                 "dbt",
                 "deps",
                 "--lock",
@@ -245,12 +247,19 @@ def billed_duckdb(tmp_path: Path) -> dict:
     }
 
 
+# R-AC: the DuckDB that the rendered dbt env pins. The production build here writes wh.duckdb with it, and the
+# pull request build reads that file, on either engine.
+DUCKDB_PIN = yaml.safe_load((REPO / "template/pins.yml").read_text())["duckdb_pin"][
+    "default"
+]
+
+
 def dbt_cmd(engine: str) -> list[str]:
     if engine == "v2-oss":
         return ["uvx", "--python", "3.12", "--from", "dbt-oss==2.0.5", "dbt"]
     return [
         *("uvx", "--python", "3.12", "--from", "dbt-core==1.12.5"),
-        *("--with", "dbt-duckdb==1.11.0", "dbt"),
+        *("--with", "dbt-duckdb==1.11.0", "--with", f"duckdb=={DUCKDB_PIN}", "dbt"),
     ]
 
 

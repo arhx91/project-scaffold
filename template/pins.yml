@@ -21,6 +21,9 @@ dbt_bouncer_pin: {type: str, default: "4.0.0", when: false}
 sqlfluff_pin: {type: str, default: "4.3.0", when: false}
 sqlfmt_pin: {type: str, default: "0.28.2", when: false}
 dbt_loom_pin: {type: str, default: "0.9.6", when: false}
+# R-AC: every rendered DuckDB run (the dbt env and the warehouse script) installs this DuckDB. It equals the DuckDB
+# of uv.lock, which the e2e tests read the files with (parity test in tests/test_contract.py).
+duckdb_pin: {type: str, default: "1.5.6", when: false}
 dbt_jobs_as_code_pin: {type: str, default: "1.21.0", when: false}
 cache_version: {type: str, default: "v6.1.0", when: false}
 cache_sha: {type: str, default: "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", when: false}

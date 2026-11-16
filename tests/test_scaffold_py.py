@@ -12,6 +12,7 @@ from helpers import (
     BASE_ANSWERS,
     BILLED_ANSWERS,
     DBT_ANSWERS,
+    FABRIC_BILLED_ANSWERS,
     PLATFORM_ANSWERS,
     PRETTIER,
     REPO,
@@ -783,7 +784,7 @@ BILLED_CASES = [
     (
         "dbt_billed_tier",
         {"dbt_adapter": "snowflake", "dbt_adapter_version": "1.12.0"},
-        "the billed tier supports bigquery in this release (duckdb for tests), not snowflake",
+        "the billed tier supports bigquery and fabric in this release (duckdb for tests), not snowflake",
     ),
     (
         "dbt_ci_database",
@@ -828,6 +829,38 @@ BILLED_CASES = [
         {"bigquery_maximum_bytes_billed": 0},
         "bigquery_maximum_bytes_billed must be a positive number of bytes",
     ),
+    (
+        "fabric_sql_host",
+        {**FABRIC_BILLED_ANSWERS, "fabric_sql_host": ""},
+        "fabric_sql_host must be the SQL endpoint of the workspace, <name>.datawarehouse.fabric.microsoft.com",
+    ),
+    (
+        "fabric_query_timeout",
+        {**FABRIC_BILLED_ANSWERS, "fabric_query_timeout": 0},
+        "fabric_query_timeout must be between 1 and 1200 seconds",
+    ),
+    (
+        "fabric_query_timeout",
+        {**FABRIC_BILLED_ANSWERS, "fabric_query_timeout": 1201},
+        "fabric_query_timeout must be between 1 and 1200 seconds",
+    ),
+    (
+        "dbt_prod_targets",
+        {**FABRIC_BILLED_ANSWERS, "dbt_ci_database": "acme_prod_wh"},
+        "on fabric, dbt_ci_database must not be a production warehouse of dbt_prod_targets",
+    ),
+    (
+        # the check sits on the dbt_billed_tier validator: copier asks dbt_adapter_version before the tier
+        "dbt_billed_tier",
+        {**FABRIC_BILLED_ANSWERS, "dbt_adapter_version": "1.11.1"},
+        "the billed tier on fabric needs dbt_adapter_version 1.12.0 or later",
+    ),
+    (
+        # numbers, not strings: as text, "1.9.9" sorts after "1.12.0"
+        "dbt_billed_tier",
+        {**FABRIC_BILLED_ANSWERS, "dbt_adapter_version": "1.9.9"},
+        "the billed tier on fabric needs dbt_adapter_version 1.12.0 or later",
+    ),
 ]
 
 
@@ -859,6 +892,11 @@ BILLED_TYPE_CASES = [
         "bigquery_maximum_bytes_billed",
         {"dbt_billed_tier": False, "bigquery_maximum_bytes_billed": None},
         CAP_ERROR,
+    ),
+    (
+        "fabric_query_timeout",  # hidden on bigquery, and still typed (R13)
+        {"fabric_query_timeout": "abc"},
+        "fabric_query_timeout must be between 1 and 1200 seconds",
     ),
 ]
 
@@ -1082,10 +1120,52 @@ def test_billed_answer_types_match_copier(tmp_path, question, change, message):
         # copier's bool and int types read these strings
         {"dbt_billed_tier": "false", "dbt_adapter": "snowflake"},
         {"bigquery_maximum_bytes_billed": "10000000000"},
+        FABRIC_BILLED_ANSWERS,
+        # numbers, not strings: 1.12.0 is above 1.9.9
+        {**FABRIC_BILLED_ANSWERS, "dbt_adapter_version": "1.13.0"},
+        {**FABRIC_BILLED_ANSWERS, "dbt_adapter_version": "2.0.0"},
+        # as text, "1.100.0" sorts before "1.12.0"
+        {**FABRIC_BILLED_ANSWERS, "dbt_adapter_version": "1.100.0"},
+        # D1 is fabric only: a bigquery team keeps its current rule
+        {"dbt_ci_database": "acme-prod"},
+        # hidden fabric answers meet no fabric validator on bigquery (R8)
+        {"fabric_sql_host": "", "fabric_query_timeout": 0},
+        {**FABRIC_BILLED_ANSWERS, "fabric_query_timeout": "600"},
     ],
 )
 def test_billed_answers_pass_copier(tmp_path, change):
     _dbt_parity(tmp_path, "dbt_billed_tier", {**BILLED, **change}, True)
+
+
+@pytest.mark.parametrize(
+    ("answers", "host", "timeout"),
+    [
+        (FABRIC_BILLED_ANSWERS, "abc-def.datawarehouse.fabric.microsoft.com", 600),
+        (BILLED_ANSWERS, "", 1200),  # P2: every adapter gets the defaults
+    ],
+)
+def test_billed_dbt_yml_carries_the_fabric_keys(tmp_path, answers, host, timeout):
+    change = {"fabric_query_timeout": 600} if answers is FABRIC_BILLED_ANSWERS else {}
+    p = render(tmp_path / "p", **{**answers, **change, "decisions_dir": "adr"})
+    cfg = yaml.safe_load((p / "scripts/scaffold/dbt.yml").read_text())
+    assert cfg["fabric_sql_host"] == host
+    assert cfg["fabric_query_timeout"] == timeout
+    assert cfg["decisions_dir"] == "adr"
+
+
+def test_billed_query_timeout_reads_its_default():
+    """R18, as maximum_bytes_billed: an answer left out is the question's default."""
+    assert (
+        sc.query_timeout({}) == sc.DEFAULT_QUERY_TIMEOUT == sc.MAX_QUERY_TIMEOUT == 1200
+    )
+    assert sc.query_timeout({"fabric_query_timeout": "600"}) == 600
+    assert sc.query_timeout({"fabric_query_timeout": "abc"}) is None
+    assert sc.BILLED_ADAPTERS == ("bigquery", "fabric", "duckdb")
+
+
+def test_billed_fabric_answers_are_change_answers():
+    assert {"fabric_sql_host", "fabric_query_timeout"} <= sc.CHANGE_ANSWERS
+    assert sc.CHANGE_ANSWERS <= sc.pack_questions("dbt")
 
 
 PLATFORM = {k: v for k, v in PLATFORM_ANSWERS.items()}
@@ -3876,6 +3956,8 @@ def test_dbt_pin_refusal_resolves_dbt_bouncer_and_the_formatter():  # presence s
             "dbt-core==1.12.5",
             "--with",
             "dbt-duckdb==1.11.0",
+            "--with",  # R-AC: the duckdb adapter pins DuckDB
+            f"duckdb=={sc.PINS['duckdb_pin']['default']}",
             "dbt",
             "--version",
         ],
@@ -3939,6 +4021,8 @@ def test_dbt_pin_refusal_resolves_dbt_loom_for_a_mesh():
         "dbt-duckdb==1.11.0",
         "--with",
         loom,
+        "--with",  # R-AC: the duckdb adapter pins DuckDB
+        f"duckdb=={sc.PINS['duckdb_pin']['default']}",
         "dbt",
         "--version",
     ]
@@ -4319,6 +4403,9 @@ def test_adopt_with_the_billed_tier_writes_the_egress_record(
     adoption = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
     assert "- Billed tier: on (BigQuery, on-demand, maximum_bytes_billed" in adoption
     assert "`scaffold-dbt-warehouse` becomes a required status check" in adoption
+    assert (
+        sc.FABRIC_REQUIRED_CHECK not in adoption
+    )  # final review I2: the BigQuery text stays as it was
 
 
 def test_adopt_names_a_team_pin_as_the_source_and_a_changed_answer_as_answer(
@@ -5435,6 +5522,9 @@ def test_the_egress_record_names_the_ci_identity_and_its_open_decision():
     ):
         assert fact in text, fact
     assert "unverified" not in text  # the v2-oss line is gone
+    assert (
+        sc.FABRIC_REQUIRED_CHECK not in text
+    )  # final review I2: the BigQuery text stays as it was
     duckdb = {**answers, "dbt_adapter": "duckdb", "dbt_adapter_version": "1.10.0"}
     neutral = sc.warehouse_record(duckdb, "0007", "2026-10-05")
     assert "principalSet" not in neutral and "- CI identity: none." in neutral
@@ -5557,3 +5647,317 @@ def test_a_self_hosted_record_names_no_orchestration():
         {**BASE_ANSWERS, **DBT_ANSWERS}, {"baselines": {".": 0}}
     )
     assert lines and not any("Orchestration" in ln for ln in lines)
+
+
+# --- v0.5.0 Task 6: the Fabric records, their write sites and previews, and the adapter switch ------------------
+
+FABRIC_CHANGE = {
+    k: FABRIC_BILLED_ANSWERS[k]
+    for k in (
+        "dbt_adapter",
+        "dbt_adapter_version",
+        "dbt_billed_tier",
+        "dbt_ci_database",
+        "dbt_prod_targets",
+        "fabric_sql_host",
+        "fabric_query_timeout",
+    )
+}
+FABRIC_RECORD_ANSWERS = {**FABRIC_BILLED_ANSWERS, "base_branch": "main"}
+# design §2 anti-goal: a Fabric record holds no BigQuery text
+NOT_ON_FABRIC = ("bigquery", "dataset", "workload identity federation", "google")
+
+
+def _no_bigquery_text(text: str) -> None:
+    for word in NOT_ON_FABRIC:
+        assert word not in text.lower(), word
+
+
+def _plain(text: str) -> None:
+    """Simple English: no semicolon and no em-dash in the prose (the title's `# NNNN — ` and the Supersedes null
+    marker are the house form)."""
+    prose = re.sub(r"^# \d+ — ", "", text, count=1).replace("**Supersedes:** —", "")
+    assert ";" not in prose and "—" not in prose
+
+
+def test_the_fabric_egress_record_names_the_ci_app_the_deny_and_the_shared_capacity():
+    text = sc.warehouse_record(FABRIC_RECORD_ANSWERS, "0007", "2026-11-16")
+    for fact in (
+        "**Adapter:** fabric",
+        "a federated credential on an Entra app",
+        "`SCAFFOLD_FABRIC_CLIENT_ID`",
+        "the Contributor role on the workspace",
+        f"a DENY of {', '.join(sc.DENY_SET)} on each production warehouse (`acme_prod_wh`)",
+        "`fabric_query_timeout` 1200",
+        (
+            "two federated credentials for this repository: one for pull requests, and one for the default"
+            " branch of the repository, where GitHub runs the nightly sweep."
+        ),
+        "dropped when the pull request closes and by a nightly sweep.",
+        "CI and production share one Fabric capacity, so CI load can slow production.",
+        "Review item:",
+        "- Pull request schemas: `analytics_pr_<number>` in the CI warehouse `acme_ci_wh`",
+        "Keep failing rows in the pull request schemas with `store_failures`",
+        "- Whether `scaffold-dbt-warehouse` becomes a required status check on `main`. Open.",
+        # final review I2: the required check waits for the accepted risk record
+        (
+            "Open. Make it required only after the team accepts the Fabric CI risk record. While that record is"
+            " `proposed`, the check fails on every pull request."
+        ),
+        # final review I3: the DENY on every warehouse except CI, and the build checks only production
+        "Give it the same DENY on every other warehouse in the workspace, except `acme_ci_wh`.",
+        (
+            "Each build checks the DENY on the production warehouses before it builds. It does not check the"
+            " other warehouses."
+        ),
+    ):
+        assert fact in text, fact
+    _no_bigquery_text(text)
+    assert "daily sweep" not in text and "a federated credential for" not in text
+    assert (
+        "DuckDB runs on the runner itself" not in text
+    )  # P5: R-N would read it as duckdb
+    assert "maximum_bytes_billed" not in text and "principalSet" not in text
+
+
+def test_the_risk_record_is_proposed_and_names_the_exposure_and_both_ways_out():
+    assert sc.RISK_RECORD == "scaffold-fabric-ci-risk"
+    # R-Z (Ruben 2026-11-16, amends D8): one text, no switch for a softer one
+    assert not hasattr(sc, "FABRIC_BYPASS")
+    text = sc.risk_record(FABRIC_RECORD_ANSWERS, "0008", "2026-11-16")
+    assert re.search(r"^\*\*Status:\*\* (\w+)", text, re.MULTILINE)[1] == "proposed"
+    assert text.startswith("# 0008 — ")  # the house format of the scaffold's records
+    for fact in (
+        f"a DENY of {', '.join(sc.DENY_SET)} on each production warehouse (`acme_prod_wh`)",
+        # R-Z: the exposure, then the evidence (probe results F9, findings R4), one short sentence each
+        (
+            "Treat unreviewed pull request code as able to get past the DENY and then write to or drop"
+            " production. The DENY stops mistakes, not this."
+        ),
+        "- In testing, the CI app removed a schema-level DENY by taking ownership of the schema.",
+        "- Under the database-wide DENY, the app keeps CONTROL, TAKE OWNERSHIP and EXECUTE.",
+        "- The ways around the database-wide DENY were not tested.",
+        "A workspace Contributor can likely change or delete Fabric items",
+        "No T-SQL DENY binds that.",
+        "GitHub Enterprise",
+        # the reviewer gate matches the guide's Hardening section: the pull request credential goes
+        (
+            "When the billed jobs move into the environment, delete the federated credential with the subject"
+            " that ends in `:pull_request`."
+        ),
+        "A CI identity with no production role.",
+        "Fabric cannot query across workspaces.",
+        "## Ways to close the gap",
+        "`accepted`",
+        # the gate blocks a rejected record too: only `accepted` lets the build run
+        (
+            "With `rejected`, the build stays blocked. Turn the billed tier off, or close the gap and then set"
+            " the status to `accepted`."
+        ),
+        # final review I3: the other warehouses of the workspace
+        "The team applies the same DENY on every other warehouse in the workspace, except the CI warehouse.",
+        (
+            "Other warehouses in the workspace have no DENY unless the team adds one, and the build does not"
+            " check them."
+        ),
+        # final review I2: a required check blocks the pull request that accepts the record
+        (
+            "- Make `scaffold-dbt-warehouse` a required status check only after the team accepts this record."
+            " While a risk record is `proposed`, the check fails on every pull request, also on the pull request"
+            " that accepts it. If the check is already required, an admin merges that pull request, or the team"
+            " lifts the rule for it."
+        ),
+    ):
+        assert fact in text, fact
+    assert text.count("Cost:") == 2  # each way out names its cost
+    # R-Z: the record never reads as an all-clear
+    assert "No bypass" not in text and "safe" not in text.lower()
+    _no_bigquery_text(text)
+    _plain(text)
+
+
+def test_adopt_writes_the_risk_record_after_the_egress_record(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, _ = _adopt_with_dbt(tmp_path, monkeypatch, answers=FABRIC_BILLED_ANSWERS)
+    assert rc == 0
+    out = capsys.readouterr().out
+    egress = "docs/decisions/0002-scaffold-warehouse-egress.md"
+    risk = "docs/decisions/0003-scaffold-fabric-ci-risk.md"
+    assert out.index(f"framework wrote   {egress}") < out.index(
+        f"framework wrote   {risk}"
+    )
+    assert "**Adapter:** fabric" in (repo / egress).read_text()
+    assert "**Status:** proposed" in (repo / risk).read_text()
+    adoption = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert (
+        "- Billed tier: on (Fabric, CI warehouse `acme_ci_wh`, workload identity)."
+        in adoption
+    )
+    assert "Whether the team accepts the Fabric CI risk" in adoption
+    assert sc.FABRIC_REQUIRED_CHECK in adoption  # final review I2
+
+
+def test_change_mode_and_add_pack_write_the_risk_record_when_the_tier_turns_on(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    for name in ("change", "add", "bigquery"):
+        (tmp_path / name).mkdir()
+    p = _dbt_repo_with_pack(tmp_path / "change", monkeypatch)
+    assert sc.add_pack(p, "dbt", FABRIC_CHANGE, "HEAD", dry_run=False, change=True) == 0
+    out = capsys.readouterr().out
+    [egress] = (p / "docs/decisions").glob("*-scaffold-warehouse-egress.md")
+    [risk] = (p / "docs/decisions").glob("*-scaffold-fabric-ci-risk.md")
+    assert int(risk.name[:4]) == int(egress.name[:4]) + 1
+    assert out.index(
+        f"framework wrote   {egress.relative_to(p).as_posix()}"
+    ) < out.index(f"framework wrote   {risk.relative_to(p).as_posix()}")
+    q, _ = _add_pack_run(tmp_path / "add", monkeypatch)
+    assert (
+        sc.add_pack(q, "dbt", {**PACK_ANSWERS, **FABRIC_CHANGE}, "HEAD", dry_run=False)
+        == 0
+    )
+    [added] = (q / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    [egress] = (q / "docs/decisions").glob("*-scaffold-warehouse-egress.md")
+    [risk] = (q / "docs/decisions").glob("*-scaffold-fabric-ci-risk.md")
+    assert [int(f.name[:4]) for f in (added, egress, risk)] == [
+        int(added.name[:4]) + i for i in range(3)
+    ]
+    assert (
+        "## Decision for the team" in risk.read_text()
+    )  # no other record of add-pack holds the decision
+    # sibling: a BigQuery turn-on writes no risk record
+    r = _dbt_repo_with_pack(tmp_path / "bigquery", monkeypatch)
+    answers = {**BILLED_CHANGE, **BIGQUERY}
+    assert sc.add_pack(r, "dbt", answers, "HEAD", dry_run=False, change=True) == 0
+    assert list((r / "docs/decisions").glob("*-scaffold-fabric-ci-risk.md")) == []
+
+
+def test_the_previews_count_the_risk_record(
+    tmp_path, offline_preview, copier_spy, monkeypatch, capsys
+):
+    for name in ("adopt", "change", "add"):
+        (tmp_path / name).mkdir()
+    repo = _team_repo(tmp_path / "adopt", DBT_FILES)
+    answers = {**ADOPT, **FABRIC_BILLED_ANSWERS}
+    assert sc.adopt(answers, repo, "HEAD", str(REPO), dry_run=True) == 0
+    out = capsys.readouterr().out
+    numbers = [
+        int(
+            re.search(rf"framework create  docs/decisions/(\d{{4}})-{name}\.md", out)[1]
+        )
+        for name in (
+            "adopt-project-scaffold",
+            "scaffold-warehouse-egress",
+            sc.RISK_RECORD,
+        )
+    ]
+    assert numbers == [numbers[0], numbers[0] + 1, numbers[0] + 2]
+    assert copier_spy == []
+    # the change mode and add-pack preview the numbers they write
+    p = _dbt_repo_with_pack(tmp_path / "change", monkeypatch)
+    q, _ = _add_pack_run(tmp_path / "add", monkeypatch)
+    for dest, change, data in (
+        (p, True, FABRIC_CHANGE),
+        (q, False, {**PACK_ANSWERS, **FABRIC_CHANGE}),
+    ):
+        assert sc.add_pack(dest, "dbt", data, "HEAD", dry_run=True, change=change) == 0
+        plan = capsys.readouterr().out
+        assert sc.add_pack(dest, "dbt", data, "HEAD", dry_run=False, change=change) == 0
+        [risk] = (dest / "docs/decisions").glob("*-scaffold-fabric-ci-risk.md")
+        assert f"framework create  {risk.relative_to(dest).as_posix()}" in plan
+
+
+def test_the_fabric_adoption_line_and_the_open_decision():
+    answers = {**BASE_ANSWERS, **FABRIC_RECORD_ANSWERS, "decisions_dir": "adr"}
+    lines = sc.dbt_record_lines(answers, {"baselines": {".": 0}})
+    assert (
+        "- Billed tier: on (Fabric, CI warehouse `acme_ci_wh`, workload identity)."
+        in lines
+    )
+    decisions = sc.open_decisions(answers)
+    assert (
+        "Whether the team accepts the Fabric CI risk (adr/NNNN-scaffold-fabric-ci-risk.md)."
+        " Open: the billed build waits for it."
+    ) in decisions
+    _no_bigquery_text("\n".join([*lines, *decisions]))
+    bigquery = {**BASE_ANSWERS, **BILLED_ANSWERS, "base_branch": "main"}
+    assert not any("Fabric" in d for d in sc.open_decisions(bigquery))  # sibling
+
+
+def test_change_mode_refuses_an_adapter_switch_with_the_tier_on(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    assert sc.ADAPTER_SWITCH == (
+        "this run changes dbt_adapter while the billed tier is on: run make scaffold-dbt-cleanup for each open"
+        " pull request, turn the billed tier off with dbt_billed_tier false, change dbt_adapter, then turn the"
+        " tier on in a second run"
+    )
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    answers_file = p / ".copier-answers.scaffold.yml"
+    recorded = yaml.safe_load(answers_file.read_text())
+    answers_file.write_text(yaml.safe_dump({**recorded, **BIGQUERY, **BILLED_CHANGE}))
+    subprocess.run([*G, "commit", "-qam", "billed on"], cwd=p, check=True)
+    switch = {"dbt_adapter": "fabric"}
+    assert sc.add_pack(p, "dbt", switch, "HEAD", dry_run=False, change=True) == 2
+    assert sc.ADAPTER_SWITCH in capsys.readouterr().err
+    assert _git_out(p, "branch", "--show-current") == "main"
+    assert _git_out(p, "status", "--porcelain") == ""
+    # siblings: the same adapter, and the switch in the run that turns the tier off, are not this refusal
+    for change in (
+        {"dbt_adapter": "bigquery"},
+        {
+            "dbt_billed_tier": False,
+            "dbt_adapter": "fabric",
+            "dbt_adapter_version": "1.12.0",
+        },
+    ):
+        assert sc.add_pack(p, "dbt", change, "HEAD", dry_run=True, change=True) == 0
+        assert sc.ADAPTER_SWITCH not in capsys.readouterr().err, change
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        BILLED_ANSWERS,
+        FABRIC_BILLED_ANSWERS,
+        {**BILLED_ANSWERS, "dbt_adapter": "duckdb", "dbt_adapter_version": "1.10.0"},
+    ],
+)
+def test_new_egress_records_carry_the_adapter_line(answers):
+    """P5: the warehouse script's guard reads this line (ADAPTER_LINE) to tell the adapter of the newest record."""
+    adapter = answers["dbt_adapter"]
+    text = sc.warehouse_record({**answers, "base_branch": "main"}, "0007", "2026-11-16")
+    lines = text.splitlines()
+    status = next(i for i, ln in enumerate(lines) if ln.startswith("**Status:**"))
+    assert lines[status + 1] == f"**Adapter:** {adapter}"
+    assert text.count("**Adapter:**") == 1
+    # R-N: only a DuckDB record holds the DuckDB identity line
+    assert ("DuckDB runs on the runner itself" in text) == (adapter == "duckdb")
+
+
+def test_the_second_fabric_turn_on_supersedes_the_earlier_records(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sc, "today", lambda: "2026-11-16")
+    folder = tmp_path / "docs/decisions"
+    folder.mkdir(parents=True)
+    (folder / "0002-scaffold-warehouse-egress.md").write_text("# 0002\n")
+    (folder / "0004-scaffold-warehouse-egress.md").write_text("# 0004\n")
+    (folder / "0005-scaffold-fabric-ci-risk.md").write_text("# 0005\n")
+    egress = sc.write_warehouse_record(tmp_path, FABRIC_RECORD_ANSWERS)
+    risk = sc.write_risk_record(tmp_path, FABRIC_RECORD_ANSWERS)
+    assert (egress, risk) == (
+        "docs/decisions/0006-scaffold-warehouse-egress.md",
+        "docs/decisions/0007-scaffold-fabric-ci-risk.md",
+    )
+    assert (
+        "**Supersedes:** `0004-scaffold-warehouse-egress.md`"
+        in (tmp_path / egress).read_text()
+    )
+    assert (
+        "**Supersedes:** `0005-scaffold-fabric-ci-risk.md`"
+        in (tmp_path / risk).read_text()
+    )
+    first = sc.warehouse_record(FABRIC_RECORD_ANSWERS, "0002", "2026-11-16")
+    assert "**Supersedes:** —" in first  # sibling: the first record supersedes none
