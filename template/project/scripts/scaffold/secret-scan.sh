@@ -2,10 +2,10 @@
 # Secret scan of the working tree: the gitleaks-tree pre-commit hook runs it (make scaffold-audit).
 # It scans every file of the working tree, also the files that git ignores, such as .env. It skips .git/ and the
 # untracked files under the folders of the skip list (scripts/scaffold/secret-scan-skip.lines). Tools generate these
-# folders, and third-party files in them give false positives (the test files of a dbt package in dbt_packages/).
+# folders, and third-party files in them give false positives (for example the test files of a downloaded package).
 # A file that git tracks is always scanned, also under a skip folder.
 # Skip list: one folder per line. A name without a leading / matches at any depth (`.venv/`). A leading / anchors
-# the folder at the repository root (`/dbt_packages/`, `/models/core/target/`). `#` starts a comment.
+# the folder at the repository root (`/build/`, `/tools/core/build/`). `#` starts a comment.
 # `gitleaks dir` has no option to skip a folder, so this script copies the other files to a temp folder and runs
 # `gitleaks dir . --redact` inside it. gitleaks then reads the team's .gitleaks.toml (from the target path) and
 # .gitleaksignore (from the current folder) from the copy, and reports the same relative paths as a scan of the
