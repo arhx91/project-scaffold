@@ -100,7 +100,7 @@ def test_copier_argv_exact(tmp_path):
     )
     assert argv == [
         "uvx",
-        "copier@9.18.2",
+        "copier@9.19.1",
         "copy",
         "--trust",
         "--defaults",
@@ -313,7 +313,7 @@ def test_every_pinned_prefix_is_remote_on_both_sides(tmp_path, capsys, prefix):
         packs=["python"],
         agent_layer=True,
         claude_commits="never",
-        copier_version="9.18.2",
+        copier_version="9.19.1",
         remote_src_prefixes=remote_src_prefixes(),
     )
     assert f"`{src}`" in out
