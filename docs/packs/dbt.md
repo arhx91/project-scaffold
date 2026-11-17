@@ -205,7 +205,7 @@ If the team has a pre-commit hook `sqlfmt`, or pins `shandy-sqlfmt` in a lock or
 
 When one adapter is pinned, it is the adapter. When several adapters are pinned, the `type:` of a committed `profiles.yml` decides. A pin that is not an exact `X.Y.Z` is skipped, and the skill prints a note for it.
 
-The scaffold pins are dbt-core 1.12.5, dbt-oss 2.0.5, dbt-bouncer 4.0.0, sqlfluff 4.3.0, sqlfmt 0.28.2, dbt-loom 0.9.6 and dbt-jobs-as-code 1.21.0.
+The scaffold pins are dbt-core 1.12.5, dbt-oss 2.0.5, dbt-bouncer 4.0.0, sqlfluff 4.3.0, sqlfmt 0.28.2, dbt-loom 0.9.6 and dbt-jobs-as-code 1.21.0. Three more pins have no team source: DuckDB 1.5.6 on the duckdb adapter, and mssql-python 1.17.0 and azure-identity 1.26.0, the Fabric client of the warehouse script. `template/pins.yml` holds every scaffold pin.
 
 ## The adoption record
 
@@ -214,9 +214,13 @@ The adoption record, or the add-pack record, names the dbt setup:
 - the dbt projects, the engine and the adapter
 - each tool version with its source, for example `team uv.lock`, `scaffold pin` or `answer`
 - the number of baselined failures in each bouncer baseline
-- with the billed tier, one line such as `Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)` or ``Billed tier: on (Fabric, CI warehouse `acme_ci_wh`, workload identity)``, and one open decision: whether `scaffold-dbt-warehouse` becomes a required status check
-- with the billed tier on Fabric, a second open decision: whether the team accepts the Fabric CI risk. The billed build waits for it
+- with the billed tier, one line such as `Billed tier: on (BigQuery, on-demand, maximum_bytes_billed 10000000000)` or ``Billed tier: on (Fabric, CI warehouse `acme_ci_wh`, workload identity)``
 - with dbt platform orchestration, one `Orchestration: dbt platform` line. It names the plan, the host and the sync path. It also says that the free gates parse with the answered engine, and that the platform's environments choose their own dbt version
+
+Only the adoption record lists the open decisions of the billed tier:
+
+- with the billed tier, whether `scaffold-dbt-warehouse` becomes a required status check
+- with the billed tier on Fabric, whether the team accepts the Fabric CI risk. The billed build waits for it
 
 The source `answer` means that the value came from you, not from a detected source.
 
@@ -277,7 +281,7 @@ A pull request that changes no model and no test passes. The build then prints `
 | `bigquery_billing` | BigQuery only. `on-demand` or `editions`. On on-demand, the CI profile caps the bytes of each query. On editions, your reservation caps the cost, and the cost rule is enforced by review. |
 | `bigquery_maximum_bytes_billed` | BigQuery on-demand only: the most bytes that one CI query can bill. The default is 10 GB. A larger query fails. |
 | `fabric_sql_host` | Fabric only. The SQL endpoint of the workspace, for example `abc-def.datawarehouse.fabric.microsoft.com`, without `https://`. It is the SQL connection string of a warehouse in the workspace. All warehouses of one workspace have the same endpoint. The CI profile always sets it as `host`. |
-| `fabric_query_timeout` | Fabric only. The most seconds that one CI statement can run. The default is 1200, and the maximum is 1200. A longer statement stops, and the server cancels it. dbt can try a query three times, and three times 1200 seconds fits the 60 minutes of the build job. |
+| `fabric_query_timeout` | Fabric only. The most seconds that one dbt statement of the CI profile can run. The default is 1200, and the maximum is 1200. A longer statement stops, and the server cancels it. dbt can try a query three times, and three times 1200 seconds fits the 60 minutes of the build job. The own reads of the warehouse script have no such limit. The time limit of the job stops them. |
 
 On Fabric, the billed tier needs engine `v1` and a `dbt_adapter_version` of 1.12.0 or later. Older dbt-fabric versions connect through ODBC, which the runner does not have. The billed tier on Fabric builds in a warehouse, not in a lakehouse.
 
@@ -330,7 +334,7 @@ The workflow logs in to Fabric without a stored secret. GitHub gives each job a 
 
 Use two service principals: one Entra app for CI (the CI app), and another one for the production deploys. The DENY below blocks every identity that uses the CI app, so the production deploys must not use it.
 
-1. Create a CI warehouse in the workspace of production. Put its name in `dbt_ci_database`. Fabric cannot query across workspaces, so the build reads production only from the same workspace.
+1. Create a CI warehouse in the workspace of production. Put its name in `dbt_ci_database`. Fabric cannot query across workspaces, so the build reads production only from the same workspace. The nightly sweep of a repository works on the whole CI warehouse. So give each repository its own CI warehouse, or its own production schema names.
 2. Register the CI app in Entra. Note its client ID and the tenant ID.
 3. Give the CI app the Contributor role on the workspace. With this role, it builds in the CI warehouse and reads production.
 4. Read how GitHub forms the subject of the repository: `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`. If the answer holds `sub_claim_prefix`, use that prefix. Some repositories have an immutable subject, with the numeric IDs of the owner and the repository, for example `repo:acme@1234/dbt-models@5678`. GitHub uses it for a repository created after 2026-07-15, for a repository renamed or transferred after that date, and for a repository that opted in. A subject made from the names fails for such a repository with `AADSTS700213`.
@@ -342,7 +346,7 @@ Use two service principals: one Entra app for CI (the CI app), and another one f
    - For pull requests, the subject `<prefix>:pull_request`. The build and the cleanup use it.
    - For the sweep, the subject `<prefix>:ref:refs/heads/<default branch>`. GitHub runs the scheduled sweep on the default branch.
 6. Wait a few minutes after a change to a credential, before the first run. In testing, logins failed for about two minutes after a change.
-7. Apply the DENY on every warehouse in the workspace, except the CI warehouse. See below.
+7. Apply the DENY on every warehouse in the workspace, except the CI warehouse. Also apply the lakehouse DENY on the SQL endpoint of each lakehouse in the workspace. See below.
 8. Set the repository variables `SCAFFOLD_FABRIC_TENANT_ID` (the tenant ID) and `SCAFFOLD_FABRIC_CLIENT_ID` (the client ID of the CI app). They are variables, not secrets, because an ID gives no access.
 
 A workspace Admin applies the DENY. The Contributor role gives the CI app CONTROL on every warehouse in the workspace, not only on production. So connect to each warehouse of the workspace, except the CI warehouse, and run this statement once. Replace `<warehouse>` with the name of the warehouse, and `<CI app>` with the display name of the CI app.
@@ -356,6 +360,8 @@ The DENY covers the whole warehouse, also the schemas that someone makes later. 
 - The DENY must name the CI app directly. The self-check reads only the rows that name the app. It cannot see a DENY through an Entra group or a database role, so it stops the build.
 - Keep the display name of the CI app. Fabric finds the app by that name. A rename after the DENY can make the self-check find no rows, and it then stops the build.
 - Apply the DENY on every warehouse in the workspace, except the CI warehouse. The self-check reads only the warehouses in `dbt_prod_targets`. It does not check the other warehouses, for example a warehouse that holds source data. Such a warehouse has no DENY unless the team adds one.
+
+A lakehouse in the workspace has a SQL endpoint too. A lakehouse SQL endpoint refuses table writes through T-SQL, but it allows views, functions and stored procedures. So connect to the SQL endpoint of each lakehouse in the workspace, and run the lakehouse DENY once: `DENY ALTER, CREATE SCHEMA, CREATE VIEW ON DATABASE::<lakehouse> TO [<CI app>]`. The set covers what dbt writes there: a schema and a view. The scaffold did not test a DENY on a lakehouse SQL endpoint. It is an inference that Fabric accepts it there and that the Contributor role reaches the endpoint. The self-check does not read a lakehouse SQL endpoint. Replace `<lakehouse>` with the name of the lakehouse. Microsoft Learn lists what the endpoint allows: [What is the SQL analytics endpoint for a lakehouse?](https://learn.microsoft.com/en-us/fabric/data-engineering/lakehouse-sql-analytics-endpoint).
 
 The self-check runs before any dbt command, in this order:
 
@@ -388,7 +394,7 @@ The cost: each billed build waits for a reviewer. Each cleanup also waits. The n
 
 ### The Fabric CI risk record
 
-When the billed tier turns on for Fabric, the scaffold writes the record `<decisions_dir>/NNNN-scaffold-fabric-ci-risk.md`, with the status `proposed`. It writes the record after the egress record, at adopt, at add-pack and in a run of `update --answers` that turns the tier on. The adoption record lists the decision as open.
+When the billed tier turns on for Fabric, the scaffold writes the record `<decisions_dir>/NNNN-scaffold-fabric-ci-risk.md`, with the status `proposed`. It writes the record after the egress record, at adopt, at add-pack and in a run of `update --answers` that turns the tier on. At adopt, the adoption record also lists the decision as open. Add-pack and `update --answers` write the egress record and the risk record. They do not change the adoption record.
 
 The record says these things:
 
@@ -409,7 +415,7 @@ The build reads the record on the base branch, at the merge base of the pull req
 
 Make `scaffold-dbt-warehouse` a required status check only after the team accepts the risk record. While a risk record is `proposed`, the check fails on every pull request, also on the pull request that accepts it. If the check is already required, an admin merges that pull request, or the team lifts the rule for it. The same applies at each later turn-on of the tier, for example after a switch of the adapter.
 
-The pull request that turns the tier on holds the new risk record, and the base branch does not hold it yet. So the build of that pull request stops too. Merge that pull request first. Then accept the record in a second, reviewed pull request. A turn of the tier off and on again does not help. It writes a second egress record and a second risk record, and the build stays red.
+The pull request that turns the tier on holds the new risk record, and the base branch does not hold it yet. At the first turn-on, the base branch holds no risk record, so the build of that pull request stops too. At a later turn-on, the base branch still holds the older risk record. The build of that pull request then follows the status of that older record. Merge that pull request first. Then accept the record in a second, reviewed pull request. A turn of the tier off and on again does not help. It writes a second egress record and a second risk record, and the build stays red.
 
 | On the base branch | Message |
 |---|---|

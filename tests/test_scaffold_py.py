@@ -5195,6 +5195,41 @@ def test_update_answers_dry_run_lists_the_new_workflows_and_the_record(
     assert "scaffold-add-pack" not in out and ".dbt-bouncer-baseline.json" not in out
 
 
+TIER_FILES = [
+    ".github/workflows/scaffold-dbt-sweep.yml",
+    ".github/workflows/scaffold-dbt-warehouse.yml",
+    "scripts/scaffold/dbt_warehouse.py",
+]
+
+
+def test_update_answers_dry_run_for_tier_off_lists_the_files_it_removes(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """Hardening 30: the v0.5.0 release check showed a tier-off dry run that listed no file, while the real run
+    removed three owned files. The plan now names each owned file that the new render drops."""
+    p = render(tmp_path / "p", sync=True, **BILLED_ANSWERS)
+    (p / "dbt_project.yml").write_text("name: jaffle\nprofile: jaffle\n")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=p, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "adopted, billed"], cwd=p, check=True)
+    off = {"dbt_billed_tier": False}
+    assert sc.add_pack(p, "dbt", off, "HEAD", dry_run=True, change=True) == 0
+    out = capsys.readouterr().out
+    removed = [ln for ln in out.splitlines() if ln.startswith("owned  remove")]
+    assert removed == [f"owned  remove         {r}" for r in TIER_FILES]
+    assert not re.search(r"^owned\s+add", out, re.MULTILINE)
+    # a file that the repository no longer holds is not listed: copier has nothing to remove
+    subprocess.run(["git", "rm", "-q", TIER_FILES[0]], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "no sweep"], cwd=p, check=True)
+    assert sc.add_pack(p, "dbt", off, "HEAD", dry_run=True, change=True) == 0
+    removed = [
+        ln
+        for ln in capsys.readouterr().out.splitlines()
+        if ln.startswith("owned  remove")
+    ]
+    assert removed == [f"owned  remove         {r}" for r in TIER_FILES[1:]]
+
+
 def test_update_answers_writes_the_egress_record_once(
     tmp_path, offline_preview, monkeypatch, capsys
 ):
@@ -5689,6 +5724,13 @@ def test_the_fabric_egress_record_names_the_ci_app_the_deny_and_the_shared_capac
         "the Contributor role on the workspace",
         f"a DENY of {', '.join(sc.DENY_SET)} on each production warehouse (`acme_prod_wh`)",
         "`fabric_query_timeout` 1200",
+        # v0.5.1 review M6 (Hardening 26): the timeout binds dbt's statements, not the script's own reads
+        (
+            "- Cost: Fabric stops each dbt statement of the CI profile after `fabric_query_timeout` 1200 seconds."
+            " The capacity caps cost."
+        ),
+        # v0.5.1 review M2: the lakehouse DENY, in the words of the guide
+        f"- {sc.LAKEHOUSE_DENY}",
         (
             "two federated credentials for this repository: one for pull requests, and one for the default"
             " branch of the repository, where GitHub runs the nightly sweep."
@@ -5756,6 +5798,8 @@ def test_the_risk_record_is_proposed_and_names_the_exposure_and_both_ways_out():
         ),
         # final review I3: the other warehouses of the workspace
         "The team applies the same DENY on every other warehouse in the workspace, except the CI warehouse.",
+        # v0.5.1 review M2: the lakehouse DENY, in the words of the guide
+        f"\n\n{sc.LAKEHOUSE_DENY}\n\n",
         (
             "Other warehouses in the workspace have no DENY unless the team adds one, and the build does not"
             " check them."

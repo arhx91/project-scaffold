@@ -748,6 +748,18 @@ FABRIC_REQUIRED_CHECK = (
     " Make it required only after the team accepts the Fabric CI risk record. While that record is `proposed`,"
     " the check fails on every pull request."
 )
+# v0.5.1 review M1, M2: the lakehouse DENY. The guide (contract test), the egress record and the risk record use
+# these words. Microsoft Learn ("What is the SQL analytics endpoint for a lakehouse?") says the endpoint is read-only
+# for table data, but it allows views, functions and stored procedures. The DENY on the endpoint is untested.
+LAKEHOUSE_DENY = (
+    "A lakehouse in the workspace has a SQL endpoint too. A lakehouse SQL endpoint refuses table writes through"
+    " T-SQL, but it allows views, functions and stored procedures. So connect to the SQL endpoint of each lakehouse"
+    " in the workspace, and run the lakehouse DENY once:"
+    " `DENY ALTER, CREATE SCHEMA, CREATE VIEW ON DATABASE::<lakehouse> TO [<CI app>]`. The set covers what dbt"
+    " writes there: a schema and a view. The scaffold did not test a DENY on a lakehouse SQL endpoint. It is an"
+    " inference that Fabric accepts it there and that the Contributor role reaches the endpoint. The self-check"
+    " does not read a lakehouse SQL endpoint."
+)
 
 
 def open_decisions(answers: dict) -> list[str]:
@@ -2815,8 +2827,9 @@ def warehouse_record(
         cost = f"`maximum_bytes_billed` {maximum_bytes_billed(answers)} caps each CI query."
     elif fabric:  # design §6.5: the timeout, and the shared capacity as a review item
         cost = (
-            f"Fabric stops each CI statement after `fabric_query_timeout` {query_timeout(answers)} seconds. The"
-            " capacity caps cost. CI and production share one Fabric capacity, so CI load can slow production."
+            "Fabric stops each dbt statement of the CI profile after"
+            f" `fabric_query_timeout` {query_timeout(answers)} seconds. The capacity caps cost. CI and"
+            " production share one Fabric capacity, so CI load can slow production."
             " Review item: the team checks the capacity load after the first pull requests."
         )
     else:  # R12
@@ -2885,6 +2898,7 @@ def warehouse_record(
             ),
             f"- Cost: {cost}",
             identity,
+            *([f"- {LAKEHOUSE_DENY}"] if fabric else []),  # v0.5.1 review M2
             (
                 "- Production state comes from parsing the base branch. The base branch is not always what is deployed:"
                 " a model merged but not yet built in production fails the pre-check, which names it."
@@ -2940,6 +2954,8 @@ def risk_record(
                 " Other warehouses in the workspace have no DENY unless the team adds one, and the build does not"
                 " check them."
             ),
+            "",
+            LAKEHOUSE_DENY,  # v0.5.1 review M2
             "",
             "## Risk",
             "",
@@ -3269,6 +3285,15 @@ def add_pack(
         seeds = _seed_spec(patterns)
         added = sorted(set(_files(rendered)) - set(_files(before)) - {ANSWERS_FILE})
         owned = [r for r in added if not seeds.match_file(r)]
+        # Hardening 30: copier update removes the owned files that the new render drops, for example the billed
+        # tier's files when it turns off. The plan names each one that the repository holds.
+        removed = [
+            r
+            for r in sorted(
+                set(_files(before)) - set(_files(rendered)) - {ANSWERS_FILE}
+            )
+            if not seeds.match_file(r) and (dest / r).exists()
+        ]
         # plan F4: the adopt-day exclude names the owned patterns of the old render; the pack can add more
         exclude_old = owned_exclude_regex(_files(before))
         exclude_new = owned_exclude_regex(_files(rendered))
@@ -3303,6 +3328,7 @@ def add_pack(
             return 2
         plan = [
             *(f"owned  add            {r}" for r in owned),
+            *(f"owned  remove         {r}" for r in removed),
             *(
                 f"seed   create         {r}"
                 for r in added

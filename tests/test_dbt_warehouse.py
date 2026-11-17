@@ -613,7 +613,7 @@ def test_cleanup_drops_only_this_pull_request(repo, names, dropped, capsys):
     )
 
 
-def test_sweep_drops_the_schemas_of_closed_pull_requests(repo):
+def test_sweep_drops_the_schemas_of_closed_pull_requests(repo, capsys):
     m = wh(repo)
     mem = Mem(
         schemas=[
@@ -636,6 +636,23 @@ def test_sweep_drops_the_schemas_of_closed_pull_requests(repo):
         "analytics_pr_3_fin",
         "analytics_pr_70",
     ]
+    # Hardening 30: the log names each dropped schema, as cleanup does, so an audit needs no warehouse read
+    assert capsys.readouterr().out == (
+        "scaffold-dbt-sweep: dropped 3 schema(s) of closed pull requests: analytics_pr_3,"
+        " analytics_pr_3_fin, analytics_pr_70\n"
+    )
+
+
+def test_sweep_that_drops_nothing_names_no_schema(repo, capsys):
+    m = wh(repo)
+    cfg, w = m.gates.load_config(repo), m.load_wconfig(repo)
+    assert (
+        m.sweep(repo, cfg, w, {"7"}, connect=lambda w: Mem(schemas=["analytics_pr_7"]))
+        == []
+    )
+    assert capsys.readouterr().out == (
+        "scaffold-dbt-sweep: dropped 0 schema(s) of closed pull requests\n"
+    )
 
 
 def test_main_refuses_a_sweep_list_that_is_not_numbers(repo, monkeypatch, capsys):
@@ -1772,6 +1789,36 @@ def test_guard_writes_the_cli_profile_without_a_token(repo, monkeypatch):
     assert profile["outputs"]["prod"]["database"] == "acme_prod_wh"
 
 
+def test_guard_writes_the_cli_profile_in_a_job_with_an_oidc_token(
+    repo, monkeypatch, capsys
+):
+    """Hardening 27: a team job with `id-token: write` and no SCAFFOLD_FABRIC_* variables. The guard only parses,
+    so it writes the CLI login form and passes. The build in the same job still stops with the named error."""
+    m = _fabric_repo(repo)
+    for k, v in FABRIC_ENV.items():
+        if k in m.FABRIC_VARS:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, v)
+    cfg, w = m.gates.load_config(repo), m.load_wconfig(repo)
+    assert m.guard(repo, cfg, w, Fake()) == []
+    profile = yaml.safe_load(
+        (repo / m.WAREHOUSE_PROFILES / "root/profiles.yml").read_text()
+    )["shop"]
+    for name in ("ci", "prod"):
+        out = profile["outputs"][name]
+        assert out["authentication"] == "CLI", name
+        assert not {"tenant_id", "client_id", "federated_token_url"} & set(out), name
+    capsys.readouterr()
+    monkeypatch.chdir(repo)
+    assert m.main(["build", "--pr", "7"]) == 1
+    assert capsys.readouterr().out == (
+        "scaffold-dbt-build: this job has a GitHub OIDC token, but SCAFFOLD_FABRIC_TENANT_ID and"
+        " SCAFFOLD_FABRIC_CLIENT_ID are empty: set the repository variables SCAFFOLD_FABRIC_TENANT_ID and"
+        " SCAFFOLD_FABRIC_CLIENT_ID (the Entra tenant and the CI app)\n"
+    )
+
+
 @pytest.mark.parametrize(
     "empty", ["SCAFFOLD_FABRIC_CLIENT_ID", "SCAFFOLD_FABRIC_TENANT_ID"]
 )
@@ -2128,6 +2175,44 @@ def test_guard_stops_when_the_egress_record_names_another_adapter(repo):
     assert m.guard(repo, cfg, w, run) == [message]
     _commit(repo, {EGRESS: _record("bigquery")})
     assert m.guard(repo, cfg, w, Fake()) == []
+
+
+@pytest.mark.parametrize(("older", "newer"), [("0099", "0100"), ("9999", "10000")])
+def test_the_egress_check_picks_the_newest_record_by_number(repo, older, newer):
+    """Hardening 28: the newest egress record has the highest number, as in risk_record_status. A text sort puts
+    9999 after 10000."""
+    newest = f"docs/decisions/{newer}-scaffold-warehouse-egress.md"
+    _commit(
+        repo,
+        {
+            f"docs/decisions/{older}-scaffold-warehouse-egress.md": _record("bigquery"),
+            newest: _record("fabric"),
+        },
+    )
+    m = wh(repo)
+    assert m._egress_errors(repo, m.gates.load_config(repo), m.load_wconfig(repo)) == [
+        (
+            f"the newest egress record ({newest}) is for fabric, not bigquery: turn the billed tier off and on"
+            " again to write the records for bigquery"
+        )
+    ]
+
+
+def test_an_egress_record_without_a_number_stops_the_check(repo):
+    """Hardening 28: one rule for both record kinds. A risk record without a number stops the run, so an egress
+    record without one stops it too."""
+    _commit(
+        repo, {"docs/decisions/x-scaffold-warehouse-egress.md": _record("bigquery")}
+    )
+    m = wh(repo)
+    with pytest.raises(
+        m.gates.GateError,
+        match=(
+            "the egress record docs/decisions/x-scaffold-warehouse-egress.md has no record number: name it"
+            " NNNN-scaffold-warehouse-egress.md"
+        ),
+    ):
+        m._egress_errors(repo, m.gates.load_config(repo), m.load_wconfig(repo))
 
 
 def test_an_egress_record_without_an_adapter_line_counts_as_bigquery(repo):

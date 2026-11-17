@@ -5,7 +5,8 @@
 # the pull request datasets (see the warehouse egress ADR in the decisions folder).
 {%- elif dbt_adapter == 'fabric' %}
 # It needs the repository variables SCAFFOLD_FABRIC_TENANT_ID and SCAFFOLD_FABRIC_CLIENT_ID, and a CI app with a DENY
-# on each production warehouse. The DENY stops mistakes. Treat unreviewed pull request code as able to get past it
+# on every warehouse of the workspace except the CI warehouse. The build checks it on each production warehouse.
+# The DENY stops mistakes. Treat unreviewed pull request code as able to get past it
 # and change production. See the warehouse egress ADR and the Fabric CI risk ADR in the decisions folder.
 {%- endif %}
 name: scaffold-dbt-warehouse

@@ -354,8 +354,11 @@ def test_a_billed_fabric_render_has_no_google_login(fabric_billed_proj):
         for ln in (fabric_billed_proj / "scaffold.mk").read_text().splitlines()
         if ln.startswith("SCAFFOLD_DBT_WAREHOUSE :=")
     ]
-    assert "--with 'mssql-python==1.17.0'" in line
-    assert "--with 'azure-identity==1.26.0'" in line
+    # Hardening 25: the make line installs the Fabric clients of pins.yml, the one source of their versions
+    pins = yaml.safe_load((REPO / "template/pins.yml").read_text())
+    mssql = pins["mssql_python_pin"]["default"]
+    azure = pins["azure_identity_pin"]["default"]
+    assert f"--with 'mssql-python=={mssql}' --with 'azure-identity=={azure}'" in line
     assert "google-cloud-bigquery" not in line and "--with duckdb" not in line
 
 
@@ -418,6 +421,8 @@ def test_the_fabric_cost_rule_names_the_timeout_and_the_guard(fabric_billed_proj
         if ln.startswith("- **Every billed CI run has a cost limit.**")
     ]
     assert "fabric_query_timeout" in rule and "gate(make scaffold-dbt-guard)" in rule
+    # Hardening 26: the timeout is a key of the dbt profile, so it stops dbt's statements, not the script's reads
+    assert "`fabric_query_timeout` stops each dbt statement of the CI profile." in rule
     guard = load_module(
         fabric_billed_proj / "scripts/scaffold/guard.py", "guard_fabric_render"
     )
