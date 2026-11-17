@@ -106,11 +106,31 @@ def test_ci_runs_secret_scan():
     cfg = yaml.safe_load((REPO / ".pre-commit-config.yaml").read_text())
     hooks = {h["id"]: h for r in cfg["repos"] for h in r["hooks"]}
     tree = hooks["gitleaks-tree"]
-    assert tree["entry"] == "gitleaks dir . --redact"
+    assert tree["entry"] == (
+        "template/project/scripts/scaffold/secret-scan.sh"
+        " --skip-list scripts/secret-scan-skip.lines"
+    )
     assert tree["stages"] == ["manual"] and tree["always_run"] is True
     assert tree["additional_dependencies"] == [
         "github.com/zricethezav/gitleaks/v8@v8.30.1"
     ]
+
+
+def _skip_entries(text: str) -> list[str]:
+    return [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.lstrip().startswith(("#", "{"))
+    ]
+
+
+def test_repo_secret_scan_skips_the_core_folders_only():
+    """v0.5.3: the repo's own scan uses the template script with its own skip list. That list equals the core
+    lines of the template's list, so the repo skips what a project without packs skips, and no more."""
+    tmpl = REPO / "template/project/scripts/scaffold/secret-scan-skip.lines.jinja"
+    core = _skip_entries(tmpl.read_text())
+    assert ".venv/" in core  # presence sibling: the core lines are read
+    assert _skip_entries((REPO / "scripts/secret-scan-skip.lines").read_text()) == core
 
 
 def _run(*cmd: str) -> subprocess.CompletedProcess:

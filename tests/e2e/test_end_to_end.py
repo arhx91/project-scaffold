@@ -3,12 +3,14 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 from helpers import REPO
+from support import fake_token
 
 pytestmark = pytest.mark.e2e
 
@@ -115,18 +117,9 @@ def test_canary_mutation_b_drop_comment_keeps_error(project):
         f.write_text(orig)
 
 
-_TOKEN_PREFIX = "ghp"
-
-
-def _fake_token() -> str:
-    # Assembled at runtime so no scanner-matching literal lands in the repo, not even in the
-    # .pyc: CPython constant-folds `"ghp_" + "..."` into one literal that `gitleaks dir` flags.
-    return f"{_TOKEN_PREFIX}_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-
-
 def test_audit_red_on_planted_secret_then_green(project):
     leak = project / "leak.txt"
-    leak.write_text(f"token = {_fake_token()}\n")
+    leak.write_text(f"token = {fake_token()}\n")
     try:
         assert (
             sh(["make", "scaffold-audit"], cwd=project, ok=False).returncode != 0
@@ -139,6 +132,50 @@ def test_audit_red_on_planted_secret_then_green(project):
         sh(["git", "rm", "-q", "--cached", "leak.txt"], cwd=project, ok=False)
         leak.unlink()
     sh(["make", "scaffold-audit"], cwd=project)
+
+
+def test_audit_skips_core_generated_folders_but_scans_an_ignored_env(project):
+    """v0.5.3: the scan skips the untracked files of the skip folders (core: .venv/, node_modules/, __pycache__/).
+    It still scans files that git ignores, such as .env: a real token in a local .env turns the audit red. A file
+    that git tracks is scanned also under a skip folder."""
+    gitignore = project / ".gitignore"
+    orig = gitignore.read_text()
+    venv_pkg = project / ".venv/lib/pkg"
+    committed = ".venv/lib/pkg/committed.py"
+    env = project / ".env"
+    token = fake_token()
+    try:
+        venv_pkg.mkdir(parents=True)
+        (venv_pkg / "test_sampling.py").write_text(f'token = "{token}"\n')
+        out = sh(
+            ["make", "scaffold-core-audit"], cwd=project
+        ).stdout  # generated folder: green
+        assert re.search(
+            r"gitleaks \(working tree scan.*Passed", out
+        )  # presence sibling: the hook ran
+        (project / committed).write_text(f'token = "{token}"\n')
+        sh(["git", "add", "-f", committed], cwd=project)
+        r = sh(["make", "scaffold-core-audit"], cwd=project, ok=False)
+        assert r.returncode != 0 and "leaks found" in r.stdout + r.stderr, (
+            "tracked .venv/"
+        )
+        sh(["git", "rm", "-q", "--cached", committed], cwd=project)
+        (project / committed).unlink()
+        gitignore.write_text(orig + ".env\n")
+        env.write_text(f"TOKEN={token}\n")
+        ignored = sh(["git", "check-ignore", ".env"], cwd=project)
+        assert ignored.stdout.strip()  # presence sibling: git ignores the planted file
+        r = sh(["make", "scaffold-core-audit"], cwd=project, ok=False)
+        assert r.returncode != 0 and "leaks found" in r.stdout + r.stderr, ".env"
+    finally:
+        sh(
+            ["git", "rm", "-q", "--cached", "--ignore-unmatch", committed],
+            cwd=project,
+            ok=False,
+        )
+        env.unlink(missing_ok=True)
+        shutil.rmtree(venv_pkg, ignore_errors=True)
+        gitignore.write_text(orig)
 
 
 def test_gitignore_block_and_overlay_ignored(project):

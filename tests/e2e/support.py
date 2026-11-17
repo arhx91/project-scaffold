@@ -2,7 +2,9 @@
 
 import json
 import os
+import secrets
 import shutil
+import string
 import subprocess
 from pathlib import Path
 
@@ -22,6 +24,13 @@ ENV = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"} | {
     "GIT_COMMITTER_NAME": "t",
     "GIT_COMMITTER_EMAIL": "t@t",
 }
+
+
+def fake_token() -> str:
+    """A GitHub token shape (gitleaks rule github-pat), built at runtime from random characters. No
+    scanner-matching literal is in the repository, in the source or in a .pyc."""
+    alphabet = string.ascii_letters + string.digits
+    return "ghp_" + "".join(secrets.choice(alphabet) for _ in range(36))
 
 
 def sh(

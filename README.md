@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.5.2) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.5.3) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -411,6 +411,10 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
 
+### Updating to v0.5.3
+
+- The secret scan now skips the untracked files in the folders that tools generate. The core skips `.venv/`, `node_modules/` and `__pycache__/` at any depth. The dbt pack also skips `dbt_packages/`, `dbt_internal_packages/`, `target/` and `logs/` at the root of each dbt project, and `.scaffold/dbt/` at the root of the repository. A file that git tracks is always scanned. Before, a test file of a dbt package in `dbt_packages/` gave a false positive after `dbt deps`, and `scaffold-ci` was red. The scan still covers every other file, including files that git ignores, such as `.env`. You get the change with the scaffold update (`/scaffold:update-project`). The update adds `scripts/scaffold/secret-scan.sh` and `scripts/scaffold/secret-scan-skip.lines`, and changes the `gitleaks-tree` hook in the scaffold block of `.pre-commit-config.yaml`. No manual step is needed. Your `.gitleaks.toml` and `.gitleaksignore` still apply.
+
 ### Updating to v0.5.2
 
 - The scaffold update now runs copier 9.19.1, not 9.18.2. No manual step is needed. The scaffold's tests run the same copier version, and a test keeps the two pins equal.
@@ -448,7 +452,7 @@ To change the behavior of the scaffold, use an extension point:
 
 1. Create `template/packs/<name>/` with the files that the contract test requires:
    - `pack.yml` and `questions.yml`
-   - the eleven fragments that the core files include for each selected pack: `make.mk.jinja`, `precommit.yml.jinja`, `ci-setup.yml.jinja`, `constitution-rules.md.jinja`, `constitution-omissions.md.jinja`, `doctrine.md.jinja`, `dependabot.yml.jinja` (ecosystem entries only, because `github-actions` and `pre-commit` belong to the core block), `gitignore.lines`, `guard-exempt.lines`, `guard-suppressions.lines` and `rubric.md`
+   - the twelve fragments that the core files include for each selected pack: `make.mk.jinja`, `precommit.yml.jinja`, `ci-setup.yml.jinja`, `constitution-rules.md.jinja`, `constitution-omissions.md.jinja`, `doctrine.md.jinja`, `dependabot.yml.jinja` (ecosystem entries only, because `github-actions` and `pre-commit` belong to the core block), `gitignore.lines`, `guard-exempt.lines`, `guard-suppressions.lines`, `secret-scan-skip.lines` (the generated folders that the secret scan skips) and `rubric.md`
 
    By convention, an included fragment ends without a trailing newline.
 2. Name the pack's make targets `scaffold-<name>-<gate>`. Add each gate to its `SCAFFOLD_*_TARGETS` list in `make.mk.jinja`, for example `SCAFFOLD_LINT_TARGETS += scaffold-<name>-lint`. The first recipe line of each real gate is `@uv run --script scripts/scaffold/inputs.py <label> <pathspec>...`. If the pack cannot fill a gate, put the gate under `gates_na` in `pack.yml`, as `<gate>: {reason, trigger}`. Never write a `-na` target by hand.
@@ -487,7 +491,7 @@ The repository has its own make targets:
 - `make matrix` runs the render matrix. `make ci` runs it with lint, test and audit.
 - `make e2e` renders two real projects (personal on Python 3.14, and client without the agent layer) and runs their `make scaffold-ci`. It needs network access. It also tests these items:
   - the canary mutations
-  - a planted secret, which must turn the audit red
+  - a planted secret, which must turn the audit red, also in a git-ignored `.env`, in a `logs/` folder that dbt did not write, and in a tracked file under a skipped folder. The same secret in an untracked generated folder (`.venv/`, and `dbt_packages/` with the dbt pack) must not turn it red.
   - the `.gitignore` block and `make scaffold-hooks`
   - a real update from v0.1.0
   - the update from v0.1.3 to v0.2.0, of a project that you did not edit and of an edited one
@@ -528,7 +532,8 @@ Each entry gives the symptom, then the cause and the fix.
 - The error "could not check ... (git ls-remote exit N)" shows. The script did not reach the remote. Make sure that you have network access and HTTPS git credentials.
 - You want to apply the same template version again. `--ref` does not apply a version that the project already has, because copier keeps it. Use `copier recopy`, or abandon the update as described above and start a new one.
 - A `gh:` render cannot clone the private repository. `gh:arhx91/project-scaffold` resolves to `https://github.com/...`, so git needs HTTPS credentials (for example through `gh auth setup-git`).
-- `make scaffold-audit` is red on your machine but green in CI. The secret scan covers the working tree, including files that git ignores, such as `.env`. A real token in a local `.env` turns it red. This is intended.
+- `make scaffold-audit` is red on your machine but green in CI. The secret scan covers the working tree, including files that git ignores, such as `.env`. A real token in a local `.env` turns it red. This is intended. The scan skips only the untracked files in the folders that tools generate, such as `.venv/` and `dbt_packages/` (`scripts/scaffold/secret-scan-skip.lines`).
+- `make scaffold-audit` stops with `secret-scan: find could not list the working tree` or `could not copy the files`. A folder or a file in the working tree cannot be read, for example a Docker volume owned by root, such as a Postgres data folder. The scan fails, so that it never passes without a file. Move the volume out of the repository, or make it readable.
 - The first `make scaffold-audit` is slow or fails offline. On the first run, pre-commit downloads the hook repositories and installs Go, which needs network access.
 - Python pack questions (the canary after a ty bump, Dependabot and migrations, otel, the `pyproject.toml` author): see the FAQ in [docs/packs/python.md](docs/packs/python.md#faq).
 - The release workflow is skipped. It runs only from `main`. A run started from another branch is skipped on purpose.

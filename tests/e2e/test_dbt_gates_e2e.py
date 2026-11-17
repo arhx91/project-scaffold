@@ -17,7 +17,7 @@ from dbt_fixture import (
     V2_OSS_ANSWERS,
     adopted_dbt_repo,
 )
-from support import sh
+from support import fake_token, sh
 
 pytestmark = pytest.mark.e2e
 ENGINES = {"v1": {}, "v2-oss": V2_OSS_ANSWERS}
@@ -232,3 +232,57 @@ def test_parse_runs_offline_after_a_warm_cache(tmp_path):
     assert (
         fx / "target/manifest.json"
     ).is_file()  # dbt parsed again, offline (T11 review M2)
+
+
+# pre-commit prints a passing hook's name and "Passed", not the output of gitleaks
+SCAN_PASSED = re.compile(r"gitleaks \(working tree scan.*Passed")
+
+
+def test_secret_scan_skips_dbt_packages_but_not_an_ignored_env_a_tracked_file_or_a_team_logs_folder(
+    tmp_path,
+):
+    """v0.5.3: a test file of a dbt package in dbt_packages/ held a generic-api-key match, and scaffold-ci was red on
+    adoption day. The scan skips the untracked files of the generated folders of the dbt pack, at the dbt project
+    root. The same key is still red in a git-ignored .env, in a tracked file, in a git-ignored logs/ folder that
+    dbt did not write, and in a tracked file under the skipped logs/ folder."""
+    fx = adopted_dbt_repo(tmp_path)
+    token = fake_token()
+
+    def plant(rel: str) -> None:
+        (fx / rel).parent.mkdir(parents=True, exist_ok=True)
+        (fx / rel).write_text(f'token = "{token}"\n')
+
+    def red(case: str) -> None:
+        r = sh(["make", "scaffold-core-audit"], fx, ok=False)
+        assert r.returncode != 0 and "leaks found" in r.stdout + r.stderr, case
+
+    planted = "dbt_packages/pkg/integration_tests/tests/test_binary_sampling.py"
+    plant(planted)
+    assert sh(["git", "check-ignore", planted], fx).stdout.strip()  # ignored, generated
+    assert SCAN_PASSED.search(
+        sh(["make", "scaffold-core-audit"], fx).stdout
+    )  # skipped: green
+    with (fx / ".gitignore").open("a") as f:
+        f.write(".env\n")
+    plant(".env")
+    assert sh(
+        ["git", "check-ignore", ".env"], fx
+    ).stdout.strip()  # ignored, not generated
+    red(".env")
+    (fx / ".env").unlink()
+    plant("app/logs/server.log")
+    assert sh(
+        ["git", "check-ignore", "app/logs/server.log"], fx
+    ).stdout.strip()  # the team's logs/, ignored
+    red("ignored app/logs/")
+    (fx / "app/logs/server.log").unlink()
+    plant("logs/committed.log")
+    sh(
+        ["git", "add", "-f", "logs/committed.log"], fx
+    )  # tracked, under the skipped /logs/
+    red("tracked logs/")
+    sh(["git", "rm", "-q", "--cached", "logs/committed.log"], fx)
+    (fx / "logs/committed.log").unlink()
+    plant("leak.txt")
+    sh(["git", "add", "leak.txt"], fx)
+    red("tracked")
