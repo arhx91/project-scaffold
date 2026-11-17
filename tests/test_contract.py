@@ -1091,3 +1091,30 @@ def test_the_guide_names_the_warehouse_client_pins():
     ):
         assert f"{name} {pin}" in sentence, name
     assert f"--with 'mssql-python=={mssql}' --with 'azure-identity=={azure}'" in text
+
+
+def _is_subsequence(old: list[str], new: list[str]) -> bool:
+    rest = iter(new)
+    return all(p in rest for p in old)
+
+
+def test_owned_patterns_are_append_only():
+    """Review Minor 2 of v0.6.0 group B: a plain update rebuilds the adopt-day exclude of an older project from
+    the owned list of this release, filtered to the paths of the old render (owned_exclude_regex). That rebuild
+    equals the adopt-day line only if each owned pattern of the last release keeps its text and its order. An
+    edited, removed or moved pattern makes every refresh say "not refreshed". A new pattern can go anywhere,
+    because it matches no file of an older render."""
+    prev = previous_tag()
+    old = yaml.safe_load(
+        subprocess.run(
+            ["git", "show", f"{prev}:template/ownership.yml"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )["owned"]
+    new = ownership(None)["owned"]
+    assert "scripts/scaffold/**" in old  # presence sibling: the released list is read
+    assert [p for p in old if p not in new] == [], f"owned patterns of {prev} missing"
+    assert _is_subsequence(old, new), f"owned patterns of {prev} changed order"

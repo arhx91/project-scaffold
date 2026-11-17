@@ -1,4 +1,7 @@
 # Five classes (spec §1.2); every path the scaffold writes is in exactly one, except the decision records (framework inside the seed folder, R7, v0.3.0 Task 10 and v0.4.0). seed == ⋃ _skip_if_exists.
+# owned is append only. Keep the text and the order of each pattern. Add a new pattern anywhere, as long as it matches
+# no file that an older release rendered. A plain update rebuilds the adopt-day pre-commit exclude from this list
+# (test_contract.py::test_owned_patterns_are_append_only).
 owned:        # rendered by copier; changed only by a template update (3-way merged)
   - .copier-answers.scaffold.yml
   - scaffold.mk
