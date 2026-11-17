@@ -7,6 +7,8 @@ jobs:
     name: ci
     runs-on: ubuntu-24.04
     permissions: {contents: read}
+    env:
+      PYTEST_ADDOPTS: --durations=30  # the slowest tests, to find what makes the suite slow (backlog Hardening 23)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
@@ -14,3 +16,18 @@ jobs:
       - run: git config --global user.email ci@local && git config --global user.name ci
       - run: uv sync --locked
       - run: make ci
+  # e2e runs in its own job, next to ci, so a pull request finds an e2e break before the merge
+  # (backlog Hardening 31). Before this job, e2e ran only in release.yml, after the merge.
+  e2e:
+    name: e2e
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    env:
+      PYTEST_ADDOPTS: --durations=30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - run: git config --global user.email ci@local && git config --global user.name ci
+      - run: uv sync --locked
+      - run: make e2e
