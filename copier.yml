@@ -3,7 +3,7 @@ _subdirectory: template/project
 _templates_suffix: .jinja
 _answers_file: .copier-answers.scaffold.yml
 # == the seed class of template/ownership.yml (contract test); framework files are never rendered.
-# A templated entry must stay narrow with NO answers: copier 9.18.2 caches match_skip on its first call, which in
+# A templated entry must stay narrow with NO answers: copier 9.18.2 (unchanged in 9.19.1) caches match_skip on its first call, which in
 # an update can come before the answers load; a bare `{{ decisions_dir }}/**` then became `/**` and `git apply`
 # excluded every edited file (contract test). The default mirrors decisions_dir's own default.
 _skip_if_exists:

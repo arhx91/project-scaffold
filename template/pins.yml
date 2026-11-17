@@ -5,7 +5,7 @@ gitleaks_rev: {type: str, default: "83d9cd684c87d95d656c1458ef04895a7f1cbd8e", w
 gitleaks_go_module: {type: str, default: "github.com/zricethezav/gitleaks/v8", when: false}
 ruff_version: {type: str, default: "0.16.9", when: false}
 pre_commit_version: {type: str, default: "4.6.2", when: false}
-copier_version: {type: str, default: "9.18.2", when: false}
+copier_version: {type: str, default: "9.19.1", when: false}
 # sources docs/scaffold/about.md and scripts/scaffold.py treat as published; anything else is a local checkout
 remote_src_prefixes: {type: yaml, default: ["gh:", "https://", "git@"], when: false}
 checkout_version: {type: str, default: "v7.0.1", when: false}

@@ -933,7 +933,7 @@ def test_scaffold_doc_src_path_only_when_remote(src, shown):
         packs=["python"],
         agent_layer=True,
         claude_commits="never",
-        copier_version="9.18.2",
+        copier_version="9.19.1",
         remote_src_prefixes=remote_src_prefixes(),
     )
     assert shown in out

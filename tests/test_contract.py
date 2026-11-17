@@ -71,7 +71,7 @@ def test_ownership_invariant():
 
 
 def test_skip_if_exists_rendered_without_answers_stays_narrow(tmp_path):
-    """Critical (Task 15 e2e): copier 9.18.2 caches Worker.match_skip on its first call, which in an update can
+    """Critical (Task 15 e2e): copier 9.18.2 (unchanged in 9.19.1) caches Worker.match_skip on its first call, which in an update can
     come before the answers load (files_removed, _main.py:1455). A templated pattern then renders with no
     answers, and `{{ decisions_dir }}/**` became `/**`: `git apply` excluded every edited file, exit 0.
 

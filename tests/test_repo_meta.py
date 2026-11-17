@@ -192,3 +192,20 @@ def test_test_targets_run_in_parallel_and_a_serial_target_exists():
     assert "-n auto --dist loadfile" in targets["matrix"]
     assert "-n" not in targets["test-serial"].split()
     assert "pytest-xdist" in (REPO / "pyproject.toml").read_text()
+
+
+def test_copier_pin_matches_the_template_pin():
+    """The scaffold's tests run the copier in pyproject.toml. Teams run the copier in template/pins.yml.
+    A one-sided bump (as a Dependabot pull request makes) would test one version and ship another."""
+    deps = tomllib.loads((REPO / "pyproject.toml").read_text())["dependency-groups"]
+    pins = [
+        d
+        for group in deps.values()
+        for d in group
+        if isinstance(d, str) and d.startswith("copier==")
+    ]
+    assert len(pins) == 1, pins
+    template_pin = load_yaml_docs(REPO / "template/pins.yml")[0]["copier_version"][
+        "default"
+    ]
+    assert pins[0] == f"copier=={template_pin}"

@@ -247,7 +247,7 @@ FABRIC_CI_IS_PROD = (
 
 
 def copier_bool(value: object) -> bool:
-    """A bool answer as copier 9.18.2 reads it (copier._tools.cast_to_bool): "false",
+    """A bool answer as copier 9.18.2 (unchanged in 9.19.1) reads it (copier._tools.cast_to_bool): "false",
     "no", "off" and "0" are false, so validate() and copier agree on a string answer.
     None reads as false here, but copier refuses a null bool answer: billed_errors refuses it first."""
     try:
@@ -264,7 +264,7 @@ def copier_bool(value: object) -> bool:
 
 
 def copier_int(value: object) -> int | None:
-    """An int answer as copier 9.18.2 reads it (`int(value)`), or None when copier
+    """An int answer as copier 9.18.2 (unchanged in 9.19.1) reads it (`int(value)`), or None when copier
     cannot read it either."""
     try:
         return int(value)
@@ -382,7 +382,7 @@ HOST_ERROR = (
 
 
 def choice_error(name: str, value: object, choices: tuple[str, ...]) -> str:
-    """copier 9.18.2's own refusal of a str answer outside its choices (copier._user_data.Question._parse_answer),
+    """copier's own refusal (9.18.2, unchanged in 9.19.1) of a str answer outside its choices (copier._user_data.Question._parse_answer),
     so validate() and copier print the same line (parity tests)."""
     return f"Invalid choice for '{name}': {str(value)!r} is not in {list(choices)}"
 
