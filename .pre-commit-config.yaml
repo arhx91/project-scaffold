@@ -5,12 +5,13 @@ repos:
       - id: gitleaks
   - repo: local
     hooks:
-      # no pinned gitleaks action exists: the pinned Go module scans the working tree (make audit)
+      # no pinned gitleaks action exists: the pinned Go module scans the working tree (make audit).
+      # The template's script skips generated folders only. One copy, so the repo runs what teams get.
       - id: gitleaks-tree
         name: gitleaks (working tree scan, run by make audit)
         language: golang
         additional_dependencies: ["github.com/zricethezav/gitleaks/v8@v8.30.1"]
-        entry: gitleaks dir . --redact
+        entry: template/project/scripts/scaffold/secret-scan.sh --skip-list scripts/secret-scan-skip.lines
         pass_filenames: false
         always_run: true
         stages: [manual]

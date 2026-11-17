@@ -323,6 +323,7 @@ INCLUDED = {
     "gitignore.lines",
     "guard-exempt.lines",
     "guard-suppressions.lines",
+    "secret-scan-skip.lines",
     "rubric.md",
 }
 REQUIRED = {"pack.yml", "questions.yml"} | INCLUDED
@@ -590,6 +591,65 @@ def _block_entries(p, source: str) -> list[dict]:
         for body in parts.values()
         for e in (yaml.safe_load(textwrap.dedent(body)) or [])
     ]
+
+
+def test_secret_scan_hook_calls_the_owned_script(tmp_path):
+    """v0.5.3: `gitleaks dir .` also scanned generated folders (dbt_packages/). The hook calls the owned script, which
+    skips the folders of the skip list. The repo's own hook calls the same script, so it runs what teams get."""
+    p = render(tmp_path / "p")
+    hooks = {
+        h["id"]: h
+        for r in _block_entries(p, "pre-commit.yaml")
+        for h in r.get("hooks", [])
+    }
+    tree = hooks["gitleaks-tree"]
+    assert tree["entry"] == "scripts/scaffold/secret-scan.sh"
+    assert tree["language"] == "golang" and tree["additional_dependencies"]
+    script = (p / tree["entry"]).read_text()
+    assert "skip_list=scripts/scaffold/secret-scan-skip.lines" in script
+    assert "gitleaks dir . --redact" in script
+    rel = "template/project/scripts/scaffold/secret-scan.sh"
+    # copier update takes the mode from the template's git index (decision 0003 P3); an untracked file is red too
+    out = subprocess.run(
+        ["git", "ls-files", "-s", "--", rel],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.split()[:1] == ["100755"], out.stdout
+    own = yaml.safe_load((REPO / ".pre-commit-config.yaml").read_text())
+    own_hooks = {h["id"]: h for r in own["repos"] for h in r["hooks"]}
+    assert own_hooks["gitleaks-tree"]["entry"].split()[0] == rel
+
+
+def _skip_entries(p: Path) -> list[str]:
+    text = (p / "scripts/scaffold/secret-scan-skip.lines").read_text()
+    return [
+        ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")
+    ]
+
+
+def test_secret_scan_skip_list_holds_the_generated_folders_per_pack(tmp_path):
+    """v0.5.3 (Ruben's ruling): only tool-generated folders are skipped. git-ignored files such as .env stay in.
+    The core names match at any depth. The dbt folders are anchored at each dbt project root (a leading /), as in
+    the dbt gitignore fragment, so a team's own logs/ or target/ folder elsewhere is scanned."""
+    core = [".venv/", "node_modules/", "__pycache__/"]
+    py = render(tmp_path / "py")
+    assert _skip_entries(py) == core
+    dbt = _skip_entries(render(tmp_path / "dbt", **DBT_ANSWERS))
+    per_project = ["dbt_packages/", "dbt_internal_packages/", "target/", "logs/"]
+    assert dbt == [*core, "/.scaffold/dbt/", *(f"/{d}" for d in per_project)]
+    assert ".env" not in " ".join(dbt)
+    projects = ["projects/core", "projects/mkt"]
+    mesh = _skip_entries(
+        render(tmp_path / "mesh", **{**DBT_ANSWERS, "dbt_projects": projects})
+    )
+    assert mesh[len(core) + 1 :] == [f"/{p}/{d}" for p in projects for d in per_project]
+    # about.md names each folder of the skip list (single-project render), so the doc cannot drift from the list
+    for p, entries in ((py, core), (tmp_path / "dbt", dbt)):
+        about = (p / "docs/scaffold/about.md").read_text()
+        assert [e for e in entries if e.lstrip("/") not in about] == [], p.name
 
 
 def test_every_rev_in_a_managed_block_is_dependabot_ignored(tmp_path):

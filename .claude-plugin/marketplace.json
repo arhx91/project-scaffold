@@ -2,6 +2,6 @@
   "name": "arhx91-scaffold",
   "owner": {"name": "arhx91"},
   "plugins": [
-    {"name": "scaffold", "source": "./", "version": "0.5.2", "description": "Project scaffold"}
+    {"name": "scaffold", "source": "./", "version": "0.5.3", "description": "Project scaffold"}
   ]
 }

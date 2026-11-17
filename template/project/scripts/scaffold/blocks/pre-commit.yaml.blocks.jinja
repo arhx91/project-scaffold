@@ -13,7 +13,7 @@ repos:
       name: gitleaks (working tree scan, run by make scaffold-audit)
       language: golang
       additional_dependencies: ["{{ gitleaks_go_module }}@{{ gitleaks_version }}"]
-      entry: gitleaks dir . --redact
+      entry: scripts/scaffold/secret-scan.sh
       pass_filenames: false
       always_run: true
       stages: [manual]
