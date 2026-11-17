@@ -1870,7 +1870,9 @@ def _sync_preview(
 
 def synced_precommit(rendered: Path, dest: Path) -> str | None:
     """The team's .pre-commit-config.yaml as the copier task's sync will leave it (Hardening 6). The real run edits
-    the exclude after copier, so the dry run runs the same edit on this text."""
+    the exclude after copier, so the dry run runs the same edit on this text. Defensive (review Minor 7): the sync
+    writes only blocks inside `repos:`, so today the raw file gives the same outcome. The update dry run reads the
+    raw file for that reason."""
     path = dest / PRECOMMIT
     current = path.read_bytes().decode() if path.is_file() else None
     sync_blocks = rendered / "scripts/scaffold/sync_blocks.py"
@@ -1997,17 +1999,16 @@ def exclude_misses(text: str | None, paths: list[str]) -> list[str] | None:
 
 def exclude_outcome_line(
     outcome: str,
-    pack: str,
     new_owned: list[str],
-    source: str | None = None,
+    source: str,
     *,
     before: str | None = None,
     after: str | None = None,
     owned: list[str] | None = None,
 ) -> str:
     """The record and console line of an exclude outcome. A run that adds no owned path (the billed tier off) names
-    no path to add by hand (v0.4.2 release check). `source` names what brought the new paths: the pack by default,
-    or the template version of a plain update (Hardening 4). With the team file `before` and `after` the edit, and
+    no path to add by hand (v0.4.2 release check). `source` names what brought the new paths: `the <pack> pack`
+    for add-pack, or `template <ref>` for a plain update (Hardening 4). With the team file `before` and `after` the edit, and
     the `owned` paths of the new render, the by-hand paths are the ones the team's real line misses (review Minor 1),
     and a file without a top-level exclude gets its own words (review Minor 3)."""
     paths, misses = new_owned, None
@@ -2021,9 +2022,7 @@ def exclude_outcome_line(
             outcome = "not found, covered"
     if outcome in ("not found", "no exclude") and not paths:
         outcome += ", none new"
-    line = EXCLUDE_OUTCOMES[outcome].format(
-        source=source or f"the {pack} pack", paths="`, `".join(paths)
-    )
+    line = EXCLUDE_OUTCOMES[outcome].format(source=source, paths="`, `".join(paths))
     return line + EXCLUDE_MISSES.format(paths="`, `".join(misses)) if misses else line
 
 
@@ -2055,18 +2054,33 @@ def update_exclude_regexes(
     return old, new, [r for r in owned if not re.search(old, r)], owned
 
 
+def update_exclude_refresh(
+    before: str, regexes: tuple[str, str, list[str], list[str]], ref: str
+) -> tuple[str, str | None, str]:
+    """Hardening 4 for update: the team file after the refresh, the edit line (None unless `refreshed`) and the
+    outcome line. The dry run and the real run both build their lines here, so the plan line matches the line of
+    the real run (review Minor 6)."""
+    old, new, new_owned, owned = regexes
+    after, outcome = refresh_precommit_exclude(before, old, new)
+    edit = (
+        f"edit   {PRECOMMIT}: the scaffold exclude gains the owned paths of template {ref}"
+        if outcome == "refreshed"
+        else None
+    )
+    line = exclude_outcome_line(
+        outcome, new_owned, f"template {ref}", before=before, after=after, owned=owned
+    )
+    return after, edit, line
+
+
 def update_exclude_preview(
     text: str, regexes: tuple[str, str, list[str], list[str]], ref: str
 ) -> str | None:
     """Hardening 6 for update: the plan line of the refresh, from the same edit on the team file in memory. None
     when nothing changes and the team's line misses no owned path."""
-    old, new, new_owned, owned = regexes
-    after, outcome = refresh_precommit_exclude(text, old, new)
-    if outcome == "refreshed":
-        return f"edit   {PRECOMMIT}: the scaffold exclude gains the owned paths of template {ref}"
-    line = exclude_outcome_line(
-        outcome, "", new_owned, f"template {ref}", before=text, after=after, owned=owned
-    )
+    _, edit, line = update_exclude_refresh(text, regexes, ref)
+    if edit:
+        return edit
     return None if line == "unchanged" else f"pre-commit exclude: {line}"
 
 
@@ -2113,17 +2127,7 @@ def team_formatter_hooks(dest: Path) -> list[str]:
 
 def _sqlfluff_ids(precommit: dict) -> list[str]:
     """The hook ids that start with `sqlfluff` (sqlfluff-lint, sqlfluff-fix, a team's own local hook)."""
-    return sorted(
-        {
-            h["id"]
-            for r in precommit.get("repos") or []
-            if isinstance(r, dict)
-            for h in r.get("hooks") or []
-            if isinstance(h, dict)
-            and isinstance(h.get("id"), str)
-            and h["id"].startswith("sqlfluff")
-        }
-    )
+    return [h for h in team_hook_ids(precommit) if h.startswith("sqlfluff")]
 
 
 def team_sqlfluff_hooks(dest: Path) -> list[str]:
@@ -2955,7 +2959,7 @@ def recorded_base_branch_error(answers_file: Path, kept: object) -> str | None:
 
 def _exclude_regexes(
     recorded: dict, data: dict, ref: str, src: str
-) -> tuple[str, str, list[str]] | None:
+) -> tuple[str, str, list[str], list[str]] | None:
     """update_exclude_regexes, or None after one line on stderr: network, bad ref, no uvx."""
     try:
         return update_exclude_regexes(recorded, data, ref, src)
@@ -3058,7 +3062,14 @@ def update(
     # by version, not by answers-file name: a rerun after an aborted run already has the rename committed
     migrating = project < ONE_SHAPE
     # Hardening 4: a version bump refreshes the adopt-day exclude. A renamed base branch adds no owned path.
-    refresh = not rename and project >= EXCLUDE_SINCE and (dest / PRECOMMIT).is_file()
+    # Review Minor 5: a file without a top-level exclude has nothing to refresh, and copier's sync writes only
+    # blocks, so the file has none after copier either. The two preview renders are then skipped (20 to 40 s).
+    refresh = (
+        not rename
+        and project >= EXCLUDE_SINCE
+        and (dest / PRECOMMIT).is_file()
+        and TOP_EXCLUDE.search((dest / PRECOMMIT).read_bytes().decode()) is not None
+    )
     regexes = preview = None
     if dry_run:
         if refresh:
@@ -3185,21 +3196,10 @@ def update(
     # Hardening 4, as add-pack's plan F4: after copier, whose sync_blocks task rewrote the blocks of the same file
     if regexes is not None and (dest / PRECOMMIT).is_file():
         before = (dest / PRECOMMIT).read_bytes().decode()
-        text, outcome = refresh_precommit_exclude(before, regexes[0], regexes[1])
-        if outcome == "refreshed":
+        text, edit, line = update_exclude_refresh(before, regexes, target)
+        if edit:
             (dest / PRECOMMIT).write_bytes(text.encode())
-            print(
-                f"edit   {PRECOMMIT}: the scaffold exclude gains the owned paths of template {target}"
-            )
-        line = exclude_outcome_line(
-            outcome,
-            "",
-            regexes[2],
-            f"template {target}",
-            before=before,
-            after=text,
-            owned=regexes[3],
-        )
+            print(edit)
         print(f"pre-commit exclude: {line}")
     if hits := conflict_scan(dest):
         print(
@@ -4047,7 +4047,12 @@ def add_pack(
     elif exclude_old != exclude_new:
         exclude = "not found"
     exclude_line = exclude_outcome_line(
-        exclude, pack, new_owned, before=before_text, after=text, owned=covered_new
+        exclude,
+        new_owned,
+        f"the {pack} pack",
+        before=before_text,
+        after=text,
+        owned=covered_new,
     )
     leave = (
         f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"

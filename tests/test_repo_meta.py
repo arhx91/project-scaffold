@@ -75,23 +75,96 @@ def test_release_runs_the_serial_tests_after_make_ci():
     assert runs[runs.index("make ci") + 1] == "make test-serial"
 
 
-MAIN_ONLY = "github.ref == 'refs/heads/main'"
+MAIN_GUARD = "Releases run only from main. This run started from {ref}."
+
+
+def _release_jobs() -> dict:
+    return yaml.safe_load((REPO / ".github/workflows/release.yml").read_text())["jobs"]
 
 
 def test_release_runs_only_from_main():
-    """A dispatch from another branch must not tag and release an unmerged commit."""
-    jobs = yaml.safe_load((REPO / ".github/workflows/release.yml").read_text())["jobs"]
+    """A dispatch from another branch must not tag and release an unmerged commit. Hardening 2: the verify job
+    fails on such a dispatch. A job `if` would skip the job, and a skipped job shows green."""
+    jobs = _release_jobs()
+    assert "verify" in jobs and "release" in jobs  # presence sibling: the jobs are read
+    assert [n for n, job in jobs.items() if "if" in job] == []
 
-    def gated(name: str) -> bool:
-        job = jobs[name]
-        if job.get("if") == MAIN_ONLY:
-            return True
-        # a job with no `if` is skipped when a job it needs is skipped
-        needs = job.get("needs", [])
+    def needs_verify(name: str) -> bool:
+        needs = jobs[name].get("needs", [])
         needs = [needs] if isinstance(needs, str) else needs
-        return "if" not in job and any(gated(n) for n in needs)
+        return "verify" in needs or any(needs_verify(n) for n in needs)
 
-    assert [n for n in jobs if not gated(n)] == []
+    assert [n for n in jobs if n != "verify" and not needs_verify(n)] == []
+    # the guard runs first, before the checkout and the slow gates
+    guard = jobs["verify"]["steps"][0]
+    assert guard["env"] == {"REF": "${{ github.ref }}"}
+    # a failed guard or verify that continues on error shows green again
+    assert "if" not in guard and not guard.get("continue-on-error")
+    assert not jobs["verify"].get("continue-on-error")
+
+
+@pytest.mark.parametrize(
+    ("ref", "rc"),
+    [
+        ("refs/heads/main", 0),
+        ("refs/heads/feat/v0.7.0", 1),
+        ("refs/tags/v0.6.0", 1),
+        ("refs/heads/main-old", 1),
+    ],
+)
+def test_release_guard_fails_off_main_with_a_message(ref, rc):
+    """Hardening 2: the guard step runs as GitHub runs it with `shell: bash` (bash --noprofile --norc -eo pipefail)
+    and names the ref it started from."""
+    guard = _release_jobs()["verify"]["steps"][0]
+    assert guard["shell"] == "bash"  # without it, GitHub runs bash -e: no pipefail
+    r = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", guard["run"]],
+        env={**os.environ, "REF": ref},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == rc, r.stdout + r.stderr
+    message = MAIN_GUARD.format(ref=ref)
+    assert (message in r.stdout) is bool(rc), r.stdout
+
+
+def _precommit_repos() -> list[dict]:
+    return yaml.safe_load((REPO / ".pre-commit-config.yaml").read_text())["repos"]
+
+
+def test_dependabot_watches_the_precommit_pins():
+    """Hardening 2: Dependabot raises the hook revs of the repository's own .pre-commit-config.yaml. Without a
+    `# frozen: vX.Y.Z` comment it would move a SHA pin to the HEAD of the hook's default branch (GitHub docs,
+    supported ecosystems, pre-commit), so each SHA pin carries one."""
+    updates = yaml.safe_load((REPO / ".github/dependabot.yml").read_text())["updates"]
+    by_ecosystem = {u["package-ecosystem"]: u for u in updates}
+    assert set(by_ecosystem) == {"github-actions", "uv", "pre-commit"}
+    precommit = by_ecosystem["pre-commit"]
+    assert precommit["directory"] == "/"
+    assert precommit["schedule"] == {"interval": "weekly"}
+    assert precommit["cooldown"] == {"default-days": 7}
+    # one group: a rev and the Go module pin of the same tool can land in one pull request
+    assert precommit["groups"] == {"pre-commit": {"patterns": ["*"]}}
+    text = (REPO / ".pre-commit-config.yaml").read_text()
+    revs = re.findall(r"^\s*rev: (.*)$", text, re.MULTILINE)
+    assert len(revs) == len([r for r in _precommit_repos() if r["repo"] != "local"])
+    assert revs  # presence sibling: the revs are read
+    assert [
+        r
+        for r in revs
+        if not re.fullmatch(r'"[0-9a-f]{40}"  # frozen: v\d+\.\d+\.\d+', r)
+    ] == []
+
+
+def _gitleaks_frozen_version() -> str:
+    text = (REPO / ".pre-commit-config.yaml").read_text()
+    m = re.search(
+        r"repo: https://github.com/gitleaks/gitleaks\n\s*rev: \"[0-9a-f]{40}\"  # frozen: (v[\d.]+)",
+        text,
+    )
+    assert m, "no frozen gitleaks rev"
+    return m[1]
 
 
 def test_ci_runs_secret_scan():
@@ -111,8 +184,9 @@ def test_ci_runs_secret_scan():
         " --skip-list scripts/secret-scan-skip.lines"
     )
     assert tree["stages"] == ["manual"] and tree["always_run"] is True
+    # Hardening 2: Dependabot can raise the gitleaks rev alone, so the Go module pin must follow it
     assert tree["additional_dependencies"] == [
-        "github.com/zricethezav/gitleaks/v8@v8.30.1"
+        f"github.com/zricethezav/gitleaks/v8@{_gitleaks_frozen_version()}"
     ]
 
 

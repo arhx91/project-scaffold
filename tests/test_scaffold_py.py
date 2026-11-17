@@ -5215,7 +5215,7 @@ def test_add_pack_records_an_exclude_it_did_not_find(
 )
 def test_exclude_outcome_line_names_no_empty_path(outcome, new_owned, has, lacks):
     # the v0.4.2 release check: billed tier off printed "Add `` to it by hand"
-    line = sc.exclude_outcome_line(outcome, "dbt", new_owned)
+    line = sc.exclude_outcome_line(outcome, new_owned, "the dbt pack")
     assert has in line
     assert lacks not in line
 
@@ -5295,16 +5295,8 @@ STALE = [
     ("precommit", "new_files", "old_files", "line"),
     [
         (f"exclude: '{OLD_RX}'\nrepos: []\n", STALE, UPDATE_OLD, REFRESHED_PLAN),
-        (  # no line (declined, or a `new` project): never a forced line, and never "declined at adopt"
-            "repos: []\n",
-            STALE,
-            UPDATE_OLD,
-            (
-                "pre-commit exclude: not refreshed: the file has no top-level exclude (adopt did not add one, or"
-                " the project was made with new). If the team's hooks rewrite those files, add"
-                f" `{NEW_OWNED}` by hand"
-            ),
-        ),
+        # no line (declined, or a `new` project): review Minor 5, no render and no line (the next test)
+        ("repos: []\n", STALE, UPDATE_OLD, None),
         (  # edited by the team: the adopt-day pattern is gone; the line names what the team's line misses
             "exclude: '^scripts/'\nrepos: []\n",
             STALE,
@@ -5345,20 +5337,24 @@ def test_update_dry_run_names_the_exclude_outcome(
         assert len(excludes) == 1 and excludes[0].startswith(line), excludes
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
 def test_update_leaves_a_declined_exclude_alone(
-    tmp_path, monkeypatch, copier_spy, capsys
+    tmp_path, monkeypatch, copier_spy, capsys, dry_run
 ):
+    """Review Minor 5 of v0.6.0 group B: without a top-level exclude, the refresh can never edit the file, so the
+    update skips both preview renders (20 to 40 s) and prints no exclude line. Copier's sync writes only blocks, so
+    the file has no top-level exclude after copier either."""
     monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
-    _update_renders(monkeypatch, [*UPDATE_OLD, NEW_OWNED])
+    calls = _update_renders(monkeypatch, [*UPDATE_OLD, NEW_OWNED])
     proj = _update_project(tmp_path, "repos: []\n")
-    assert sc.main(["update", "--dest", str(proj)]) == 0
+    argv = ["update", "--dest", str(proj), *(["--dry-run"] if dry_run else [])]
+    assert sc.main(argv) == 0
     assert (proj / ".pre-commit-config.yaml").read_text() == "repos: []\n"
     out = capsys.readouterr().out
-    assert f"add `{NEW_OWNED}` by hand" in out
-    assert (
-        "declined at adopt" not in out
-    )  # review Minor 3: the file has no line to decline
-    assert "edit   .pre-commit-config.yaml" not in out
+    # presence sibling: the update ran (the dry run prints the copier command, the real run calls it)
+    assert ("copier@" in out) if dry_run else copier_spy
+    assert calls == []
+    assert "exclude" not in out
 
 
 def test_update_refuses_before_any_change_when_the_exclude_render_fails(
@@ -5411,7 +5407,12 @@ def test_exclude_outcome_line_reads_the_team_line(outcome, before, has, lacks):
     """Review Minors 1 and 3: the by-hand paths come from the team's real line, and a file without a top-level
     exclude never reads "declined at adopt"."""
     line = sc.exclude_outcome_line(
-        outcome, "dbt", [DEPS], before=before, after=before, owned=["scaffold.mk", DEPS]
+        outcome,
+        [DEPS],
+        "the dbt pack",
+        before=before,
+        after=before,
+        owned=["scaffold.mk", DEPS],
     )
     assert has in line
     assert lacks not in line

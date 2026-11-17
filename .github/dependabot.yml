@@ -8,3 +8,11 @@ updates:
     directory: /
     schedule: {interval: weekly}
     cooldown: {default-days: 7}
+  # the hook revs of .pre-commit-config.yaml (SHA pins with a `# frozen:` tag comment). One group, so a rev and a
+  # Go module pin of the same tool can come in one pull request. test_repo_meta.py checks that the two agree.
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}
+    groups:
+      pre-commit: {patterns: ["*"]}

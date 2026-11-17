@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.6.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.7.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -311,7 +311,7 @@ Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs ne
 2. The skill asks whether to run `make scaffold-ci` afterwards. A yes approves the fix-and-rerun loop.
 3. It runs `scaffold.py update --dest .`. The script reads the template version of the project from `_commit` in `.copier-answers.scaffold.yml`. It compares that version with the plugin version (plugin version = template version). If the project is older, the script creates the branch `scaffold-update-<YYYYMMDD-HHMM>` and runs copier on it, with `--vcs-ref v<plugin version>`. If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on. This is a 3-way merge, and it can leave conflict markers in files.
 
-   If adopt wrote the scaffold's pre-commit `exclude` and the new version adds a scaffold-owned path, the update refreshes the scaffold part of that line after copier. Your own alternatives in the line stay. The script reads the owned paths from two preview renders, of your version and of the new one. The output line `pre-commit exclude:` names the outcome: `refreshed`, `unchanged` or `not refreshed`. If the file has no top-level `exclude`, or you changed the line so that the script does not find the adopt-day pattern, the script makes no edit. The output line also names each owned path that your own `exclude` does not cover, even after `unchanged`. Add these paths by hand if your hooks rewrite those files.
+   If adopt wrote the scaffold's pre-commit `exclude` and the new version adds a scaffold-owned path, the update refreshes the scaffold part of that line after copier. Your own alternatives in the line stay. The script reads the owned paths from two preview renders, of your version and of the new one. The output line `pre-commit exclude:` names the outcome: `refreshed`, `unchanged` or `not refreshed`. If the file has no top-level `exclude`, the update skips this step and prints no `pre-commit exclude:` line. If you changed the line so that the script does not find the adopt-day pattern, the script makes no edit, and the outcome is `not refreshed`. The output line also names each owned path that your own `exclude` does not cover, even after `unchanged`. Add these paths by hand if your hooks rewrite those files.
 
 4. The script ends with one of these exit codes:
    - 0: the update is done. If the project is already at the plugin version and `--base-branch` gives no new name, it prints "nothing to update" and creates no branch. Update the plugin to get a newer template.
@@ -415,6 +415,12 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
 
+### Updating to v0.7.0
+
+- No manual step is needed. The template renders the same files as v0.6.0, so the update changes only `_commit` in `.copier-answers.scaffold.yml`.
+- If `.pre-commit-config.yaml` has no top-level `exclude`, the update now skips the `exclude` step. It renders no previews and prints no `pre-commit exclude:` line. Before, it printed a hint with the owned paths that the new release added. A team without the line needs every owned path, so the hint was not a full fix. The steps in "Updating a v0.2.1 project" show how to add the line by hand.
+- The other changes are in this repository's own CI and releases. Dependabot now also bumps the hook revs in this repository's `.pre-commit-config.yaml`. A release run from a branch other than `main` now fails in its first step, with a message. Before, the release job was skipped, and the run showed green. New tests run the guard inside a rendered BigQuery and Fabric billed project, and run the steps of "Updating to v0.6.0" end to end.
+
 ### Updating to v0.6.0
 
 An update alone keeps two old behaviours for a project adopted before v0.6.0. Both new answers default to true, so the update does not detect again.
@@ -500,7 +506,7 @@ To change the behavior of the scaffold, use an extension point:
 
 1. Set the same `version` in `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`, as plain `X.Y.Z`. The tests make sure that the two files agree. Merge to `main`.
 2. Immediately after merging, run the `release` workflow from `main` with the version as input, without the `v` prefix: `gh workflow run release.yml --ref main -f version=0.2.0`. The marketplace serves `main`, so a plugin installed before the tag exists has no template to render. `scaffold.py` then refuses with "has no template release yet".
-3. The workflow runs `make ci`, which makes sure that both manifests match the input. Then it runs `make test-serial` and `make e2e`. Then it creates the tag `v<version>` and the GitHub release.
+3. The workflow fails in its first step if it runs from a branch other than `main`. Then it runs `make ci`, which makes sure that both manifests match the input. Then it runs `make test-serial` and `make e2e`. Then it creates the tag `v<version>` and the GitHub release.
 
 Do not create a tag by hand. `/scaffold:new-project` renders the tag, so the tag must exist only on a commit that passed the release run.
 
@@ -519,6 +525,7 @@ The repository has its own make targets:
   - a real update from v0.1.0
   - the update from v0.1.3 to v0.2.0, of a project that you did not edit and of an edited one
   - an adopt into a repository shaped like the spike fixture
+  - the README steps that stop the scaffold's pull request template in a project adopted at v0.5.3 and updated to v0.6.0
   - the replay guard: an update skips the template tasks in copier's replay copies
   - an adopt with the dbt pack, and the refusal of dbt pins that do not install together
   - the dbt pack added to a core adopt with `update --add-pack dbt`

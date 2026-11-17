@@ -1090,6 +1090,58 @@ def test_zero_pack_render_passes_the_guard(tmp_path):
     assert r.returncode == 0, r.stdout
 
 
+@pytest.mark.parametrize("which", ["billed_proj", "fabric_billed_proj"])
+def test_a_billed_render_passes_the_free_gates_that_run_offline(
+    which, request, tmp_path
+):
+    """Hardening 24: in v0.5.0 a bare `# noqa: BLE001` in the owned warehouse script failed `scaffold-guard` in every
+    billed project, and no test ran the guard there. Run it as the project's CI does: through make, in a git
+    repository with one commit. No guard baseline: the scaffold's own files carry no suppression debt. The dbt gates
+    need dbt and models (network, zero-input rule): the e2e tests run them. The other v0.5.0 defect, a false safety
+    claim in the Fabric warehouse workflow, is prose that no gate judges: test_a_fabric_render_makes_no_bigquery_claim
+    covers it."""
+    p = shutil.copytree(request.getfixturevalue(which), tmp_path / "p")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "r"]):
+        subprocess.run([*git, *args], cwd=p, check=True, capture_output=True)
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=p, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    # the zero-input rule: the guard scans the tracked files, the warehouse script among them
+    assert len(tracked) > 30 and "scripts/scaffold/dbt_warehouse.py" in tracked
+    guard = subprocess.run(
+        ["make", "scaffold-guard"], cwd=p, capture_output=True, text=True, check=False
+    )
+    assert guard.returncode == 0, guard.stdout + guard.stderr
+    assert "review-only rules:" in guard.stdout  # the guard ran to its end
+    # presence sibling: the guard still reads the warehouse script, so a bare suppression there fails it
+    script = p / "scripts/scaffold/dbt_warehouse.py"
+    clean = script.read_text()
+    script.write_text(
+        clean + "x = 1  # no" + "qa: BLE001\n"
+    )  # split: this file passes its own guard
+    bare = subprocess.run(
+        ["make", "scaffold-guard"], cwd=p, capture_output=True, text=True, check=False
+    )
+    line = len(clean.splitlines()) + 1
+    assert bare.returncode != 0
+    assert (
+        f"scripts/scaffold/dbt_warehouse.py:{line}: suppression without why:/until:"
+        in bare.stdout
+    ), bare.stdout
+    script.write_text(clean)
+    # every prerequisite of scaffold-ci resolves in the billed scaffold.mk, the free relation guard among them
+    plan = subprocess.run(
+        ["make", "-n", "scaffold-ci"],
+        cwd=p,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert plan.returncode == 0, plan.stdout + plan.stderr
+    assert "scripts/scaffold/dbt_warehouse.py guard" in plan.stdout
+
+
 @pytest.mark.parametrize("base", ["release/2026", "1.0"])
 def test_scaffold_ci_follows_the_base_branch(tmp_path, base):
     """Spec §2.1 and §2.2 practice 5; Review Focus 1 and 2."""
