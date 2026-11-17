@@ -74,7 +74,7 @@ Adopt and add-pack write the seed `.sqlfluff` once. After that day, the file is 
 - Proves: the style and the syntax of the SQL that you changed. This includes singular tests and `analyses/`, because they are `.sql` files too.
 - Does not prove: unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
 
-For a sqlfluff team, `make scaffold-hooks` also installs the pre-commit hook `scaffold-dbt-lint`. It runs the same check on the staged `.sql` files, with the same pinned sqlfluff. A sqlfmt team keeps its own sqlfmt hook, and the pack adds none.
+For a sqlfluff team, `make scaffold-hooks` also installs the pre-commit hook `scaffold-dbt-lint`. It runs the same check on the staged `.sql` files, with the same pinned sqlfluff. A sqlfmt team keeps its own sqlfmt hook, and the pack adds none. If the pre-commit config of the team already has a hook whose id starts with `sqlfluff` (for example `sqlfluff-fix`), adopt adds no `scaffold-dbt-lint` hook, so each commit lints its SQL once. Adopt then stores the answer `dbt_lint_hook: false`, so an update keeps the choice, and the adoption record says why. The lint gate stays. Add-pack does the same. A project that adopted the pack before v0.6.0 switches the hook off with `scaffold.py update --dest . --answers <file>`, where the file holds `{"dbt_lint_hook": false}`.
 
 ### scaffold-dbt-test
 
@@ -185,9 +185,13 @@ Add the pack in a change that does nothing else. The guard ratchet accepts the m
 
 If adopt wrote the scaffold's pre-commit `exclude`, add-pack adds the pack's owned paths to it, for example `.github/workflows/scaffold-dbt-deps.yml`. Your own alternatives in that line stay. The record names the outcome.
 
-If the repository has no scaffold `exclude`, add-pack makes no edit. The team declined the line at adopt, or it changed the line so that add-pack does not find the adopt-day pattern. Then the record says `not refreshed` and lists the paths. Add these paths to your own `exclude` by hand.
+Add-pack reads the pre-commit config and the workflows of the team, as adopt does. If a team hook already runs sqlfluff, add-pack adds no `scaffold-dbt-lint` commit hook. The record lists the workflows of the team that run `dbt build`, `dbt run` or `dbt test`. `scaffold-ci` runs none of these commands, so those workflows stay the team's build and test of the data.
 
-If you added the pack with v0.3.0, your `exclude` does not hold `.github/workflows/scaffold-dbt-deps.yml`. A plain update does not add it (decision 0007-3). Add this path to the `exclude` by hand.
+If the repository has no scaffold `exclude`, add-pack makes no edit. The file has no top-level `exclude`, or the team changed the line so that add-pack does not find the adopt-day pattern. Then the record says `not refreshed` and lists the owned paths that your `exclude` does not cover. Add these paths to your own `exclude` by hand.
+
+Since v0.6.0, a plain update (`/scaffold:update-project`) also refreshes the line when a new version adds an owned path.
+
+If you added the pack with v0.3.0, your `exclude` does not hold `.github/workflows/scaffold-dbt-deps.yml`. A plain update does not add it, because the render of your own version already has that path (decision 0007-3). Since v0.6.0, the `pre-commit exclude:` line of the update output says that your line does not cover this path. Add this path to the `exclude` by hand.
 
 If a step after copier fails, the script exits with code 3. It prints the commands that are left, in order. The record names the same steps as not taken.
 
@@ -470,7 +474,7 @@ The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the
 
 The checks, the rollback and exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record or the risk record was not written. It prints no list of steps left, and the message names how to leave the branch.
 
-A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the answers of the billed tier, for BigQuery and for Fabric, and `dbt_adapter` and `dbt_adapter_version`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
+A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the answers of the billed tier, for BigQuery and for Fabric, and `dbt_adapter`, `dbt_adapter_version` and `dbt_lint_hook`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
 
 While the billed tier is on, a run that changes `dbt_adapter` is refused with `this run changes dbt_adapter while the billed tier is on: run make scaffold-dbt-cleanup for each open pull request, turn the billed tier off with dbt_billed_tier false, change dbt_adapter, then turn the tier on in a second run`. Run the cleanup first, because the sweep keeps the schemas of open pull requests. A `copier update` with a new `dbt_adapter` gets past this refusal. Then the guard and the build stop with `the newest egress record (<path>) is for <old>, not <new>: turn the billed tier off and on again to write the records for <new>`.
 

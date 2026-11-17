@@ -299,6 +299,49 @@ def test_adopt_refuses_dbt_pins_that_do_not_install_before_any_change(tmp_path):
     ]
 
 
+def test_plain_update_refreshes_the_adopt_day_exclude(tmp_path):
+    """v0.6.0 Hardening 4: a version that adds an owned path refreshes the adopt-day exclude, through a real copier
+    update. The team's hooks and its own text in the file stay."""
+    template = tmp_path / "template"
+    sh(["git", "clone", "-q", REPO, template], tmp_path)
+    commit_working_tree(
+        template
+    )  # copier update replays the recorded commit: it must exist in the source
+    fx = _fixture(tmp_path, extra={".pre-commit-config.yaml": FIELD_PC})
+    answers = {**ADOPT_BASE, "packs": [], "exclude_owned": True}
+    r = _adopt(tmp_path, fx, answers, src=template)
+    assert r.returncode == 0, r.stdout + r.stderr
+    adopt_day = (fx / ".pre-commit-config.yaml").read_text()
+    assert "exclude: '^(?:" in adopt_day  # presence sibling: adopt wrote the line
+    sh(["git", "add", "-A"], fx)
+    sh(["git", "commit", "-qm", "adopt"], fx)
+    # the next template version adds an owned path that no adopt-day pattern covers
+    canary = template / "template/project/tests/canary/README.md"
+    canary.parent.mkdir(parents=True)
+    canary.write_text("# canary\n")
+    sh(["git", "add", "-A"], template)
+    sh(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "owned"],
+        template,
+    )
+    dry = sh([*SCAFFOLD, "update", "--dest", ".", "--ref", "HEAD", "--dry-run"], fx)
+    plan = "edit   .pre-commit-config.yaml: the scaffold exclude gains the owned paths of template HEAD"
+    assert plan in dry.stdout
+    r = sh([*SCAFFOLD, "update", "--dest", ".", "--ref", "HEAD"], fx, ok=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (fx / "tests/canary/README.md").is_file()
+    assert (
+        "pre-commit exclude: refreshed with the owned paths of template HEAD"
+        in r.stdout
+    )
+    text = (fx / ".pre-commit-config.yaml").read_text()
+    exclude = re.search(r"^exclude: '(.*)'$", text, re.MULTILINE)[1]
+    assert re.search(exclude, "tests/canary/README.md")
+    assert re.search(exclude, "scaffold.mk") and not re.search(exclude, "etl/load.py")
+    # only the exclude line changed: the team's hooks and the scaffold block stay as the adopt left them
+    assert text.splitlines()[1:] == adopt_day.splitlines()[1:]
+
+
 def test_add_pack_to_a_core_adopt_keeps_old_sql_debt_baselined(tmp_path):
     """Review Focus 5: the .sql noqa debt moves to the dbt rule, and the add-pack commit passes the ratchet."""
     template = tmp_path / "template"

@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.5.3) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.6.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -145,7 +145,7 @@ The Python pack's targets: [docs/packs/python.md](docs/packs/python.md#targets).
 
 The pre-commit hooks run only after you run `make scaffold-hooks`. On each commit, they run gitleaks plus the hooks of each pack.
 
-The scaffold also adds its blocks to `.github/dependabot.yml` and `.github/PULL_REQUEST_TEMPLATE.md`. Dependabot proposes weekly bumps of the GitHub Actions and of the pre-commit hooks, except gitleaks. With the Python pack, it also bumps the uv packages, except ty and ruff. The pull request block has a checklist for mutation evidence, decision records and a green `make scaffold-ci`.
+The scaffold also adds its blocks to `.github/dependabot.yml` and `.github/PULL_REQUEST_TEMPLATE.md`. Dependabot proposes weekly bumps of the GitHub Actions and of the pre-commit hooks, except gitleaks. With the Python pack, it also bumps the uv packages, except ty and ruff. The pull request block has a checklist for mutation evidence, decision records and a green `make scaffold-ci`. If the team keeps its own pull request template in another place that GitHub reads (`docs/`, the root, another case of the name, or a `.txt` extension), adopt adds no `.github/PULL_REQUEST_TEMPLATE.md` and no block. GitHub shows one template only. If the team keeps a `PULL_REQUEST_TEMPLATE/` folder of templates, adopt also adds no file and no block. The team then picks a template with the `template` query parameter, so its set of templates stays as it is. The adoption record names the templates of the team.
 
 ### 4. A testing doctrine against false greens
 
@@ -276,15 +276,16 @@ The normal loop for a small change:
 2. Detect. `scaffold.py detect --dest .` finds these facts:
    - The decisions folder. It proposes the first of `docs/decisions`, `docs/adr`, `doc/adr`, `adr` and `docs/architecture/decisions` that holds a Markdown record. If there is none, it proposes `docs/decisions`.
    - The base branch, from `origin/HEAD`. If git does not know it, the skill asks.
-   - The team's formatter hooks in `.pre-commit-config.yaml` (`formatter_hooks`), for example `black`, `prettier` or `end-of-file-fixer`, and the team's top-level `exclude` (`precommit_exclude`).
+   - The team's formatter hooks in `.pre-commit-config.yaml` (`formatter_hooks`), for example `black`, `prettier` or `end-of-file-fixer`, every hook id of the team (`precommit_hooks`), and the team's top-level `exclude` (`precommit_exclude`).
 3. Questions. The skill asks `project_name`, `audience`, `agent_layer`, `claude_commits`, `personal_overlay`, `decisions_dir` and `base_branch`, in the same way as `/scaffold:new-project`. It also asks for optional rules, and whether to run `make scaffold-ci` afterwards.
    - If git tracks a `dbt_project.yml`, the skill proposes `packs: [dbt]`. It shows each dbt answer that `detect` found, with its source (for example `team uv.lock` or `scaffold pin`), and asks for the rest. The [dbt pack guide](docs/packs/dbt.md#adopt-with-the-dbt-pack) explains the questions and the refusals. Without dbt, `packs` is `[]`.
-   - If `detect` found a formatter hook, the skill also asks `exclude_owned`: can adopt add one top-level `exclude` line to `.pre-commit-config.yaml` for the scaffold-owned files of this project? The default is yes.
+   - If `detect` found a formatter hook, the skill also asks `exclude_owned`: can adopt add one top-level `exclude` line to `.pre-commit-config.yaml` for the scaffold-owned files of this project? The default is yes. If the team has a hook that the script does not know, such as a `local` hook with the id `fmt`, the skill asks whether that hook rewrites files. A yes adds the line too.
 4. Plan. `scaffold.py adopt --answers <file> --dest . --dry-run` renders into a temporary directory and prints the plan. The repository does not change. The plan lists:
    - the owned files that it adds, and the seeds that it creates or keeps
    - the blocks that it inserts, per file and part
    - the framework files: `.scaffold/guard.baseline` and the adoption record
    - with the dbt pack, the files of each dbt project: a missing `dbt-bouncer.yml` or `.sqlfluff`, and `.dbt-bouncer-baseline.json`
+   - with `exclude_owned`, the outcome of the `exclude` edit that the real run will make: `added`, `combined` or `manual`. The script runs the edit in memory on the file that copier will leave, so the plan and the adoption record name the same outcome.
 
    The skill shows you the plan and waits for your approval.
 5. The real run. After your approval, `scaffold.py adopt --answers <file> --dest .` creates the branch `scaffold-adopt-<YYYYMMDD-HHMM>` and runs copier on it. If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on. Your own branch does not change.
@@ -309,6 +310,9 @@ Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs ne
 1. The working tree must be clean (`git status --porcelain` shows nothing). Copier refuses to update a dirty tree, so commit or stash first.
 2. The skill asks whether to run `make scaffold-ci` afterwards. A yes approves the fix-and-rerun loop.
 3. It runs `scaffold.py update --dest .`. The script reads the template version of the project from `_commit` in `.copier-answers.scaffold.yml`. It compares that version with the plugin version (plugin version = template version). If the project is older, the script creates the branch `scaffold-update-<YYYYMMDD-HHMM>` and runs copier on it, with `--vcs-ref v<plugin version>`. If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on. This is a 3-way merge, and it can leave conflict markers in files.
+
+   If adopt wrote the scaffold's pre-commit `exclude` and the new version adds a scaffold-owned path, the update refreshes the scaffold part of that line after copier. Your own alternatives in the line stay. The script reads the owned paths from two preview renders, of your version and of the new one. The output line `pre-commit exclude:` names the outcome: `refreshed`, `unchanged` or `not refreshed`. If the file has no top-level `exclude`, or you changed the line so that the script does not find the adopt-day pattern, the script makes no edit. The output line also names each owned path that your own `exclude` does not cover, even after `unchanged`. Add these paths by hand if your hooks rewrite those files.
+
 4. The script ends with one of these exit codes:
    - 0: the update is done. If the project is already at the plugin version and `--base-branch` gives no new name, it prints "nothing to update" and creates no branch. Update the plugin to get a newer template.
    - 1: the update left conflicts. The script lists each file and line. `make scaffold-guard` runs the same conflict scan and fails until you resolve every conflict.
@@ -324,7 +328,7 @@ If `detect` finds dbt projects and the project has no dbt pack, the skill offers
 
 `scaffold.py update` has three more options:
 
-- `--dry-run` changes nothing. It prints the copier command that the update runs. On a v0.1.x project, it also prints step 0: record the hashes, `git mv` of the answers file, and the commit. If the answers file has no `decisions_dir`, it also prints the decisions folder that it detected.
+- `--dry-run` changes nothing. It prints the copier command that the update runs. On a v0.1.x project, it also prints step 0: record the hashes, `git mv` of the answers file, and the commit. If the answers file has no `decisions_dir`, it also prints the decisions folder that it detected. If the update will refresh the scaffold `exclude` line, it prints that edit too, or the `not refreshed` line.
 - `--ref <tag>` updates to a specific release, even at the plugin version.
 - `--base-branch <name>` passes the base branch. If git does not know the default branch of the remote, use it for the first update. After your team renames that branch, run the update with the new name. The new name replaces the recorded answer.
 
@@ -410,6 +414,25 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating to v0.6.0
+
+An update alone keeps two old behaviours for a project adopted before v0.6.0. Both new answers default to true, so the update does not detect again.
+
+- A sqlfluff team still gets the scaffold's `scaffold-dbt-lint` commit hook next to its own sqlfluff hook, so each commit lints its SQL twice. To stop this, write `{"dbt_lint_hook": false}` to a file outside the repository. Run `scaffold.py update --dest . --answers <file> --dry-run`, then the same command without `--dry-run`. `/scaffold:update-project` does this for you. The run rewrites the `scaffold:dbt` block of `.pre-commit-config.yaml` without the hook. The dbt lint gate `scaffold-dbt-lint` stays.
+- A team that keeps its own pull request template in another place still has the scaffold's `.github/PULL_REQUEST_TEMPLATE.md`. GitHub shows one template only, so the team's template can stop showing. The change mode does not take this core answer. After the update to v0.6.0, run copier yourself on a clean tree:
+
+  ```bash
+  uvx copier@9.19.1 update -a .copier-answers.scaffold.yml --trust --defaults --vcs-ref v0.6.0 -d pr_template_block=false
+  ```
+
+  Copier then removes the block source `scripts/scaffold/blocks/PULL_REQUEST_TEMPLATE.md.blocks`. The sync then leaves `.github/PULL_REQUEST_TEMPLATE.md` as it is. If the scaffold created that file, delete it by hand. If the team wrote its own text into it, delete only the `scaffold:core` markers and the lines between them. This run has no preview and no rollback.
+
+Three changes reach the pre-commit `exclude` line. No manual step is needed.
+
+- A plain update now refreshes the scaffold part of the adopt-day `exclude` line when the new version adds an owned path, as add-pack does. Your own alternatives in the line stay. If the file has no top-level `exclude`, or you changed the line so that the script does not find the adopt-day pattern, the update makes no edit. It never forces a line. The output line `pre-commit exclude:` names the outcome and each owned path that your `exclude` does not cover.
+- The dry run of adopt and of update shows the real outcome of the `exclude` edit, for example `combined` or `manual`, not only "approved".
+- Adopt also adds the line for a formatter hook that the scaffold does not know, such as a `local` hook with the id `fmt`, if you approve it. `detect` prints every hook id of the team as `precommit_hooks`.
 
 ### Updating to v0.5.3
 

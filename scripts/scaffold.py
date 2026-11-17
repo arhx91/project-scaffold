@@ -669,6 +669,9 @@ def detect_dbt(dest: Path) -> dict | None:
         or any((dest / p / "packages.yml").is_file() for p in projects),
         "sources": sources,
         "notes": notes,
+        # v0.6.0: Hardening 35 and 14. Read here for the skill; adopt reads them again for its plan and record
+        "sqlfluff_hooks": _sqlfluff_ids(precommit),
+        "ci_workflows": dbt_ci_workflows(dest),
     }
 
 
@@ -797,8 +800,10 @@ def adoption_record(
     new: bool,
     exclude: str = "not needed",
     dbt: dict | None = None,
+    pr_templates: list[str] | None = None,
 ) -> str:
-    """`dbt` (the dbt pack): its `sources` and `baselines`, from adopt (S31); None without the pack."""
+    """`dbt` (the dbt pack): its `sources` and `baselines`, from adopt (S31); None without the pack.
+    `pr_templates`: the team templates that adopt found (Hardening 34)."""
     packs = ", ".join(answers.get("packs") or []) or "none (core only)"
     how = (
         "This project was started from project-scaffold."
@@ -833,6 +838,7 @@ def adoption_record(
             ),
             # manual: the instruction rides along, so the team can still apply it after the adopt run is gone
             f"- Pre-commit exclude for scaffold-owned files: {exclude}",
+            *pr_template_record_lines(answers, pr_templates or []),
             *(dbt_record_lines(answers, dbt) if dbt is not None else []),
             "",
             "## Open team decisions",
@@ -1256,6 +1262,153 @@ def dbt_sources(dest: Path, answers: dict) -> dict[str, str]:
     return sources
 
 
+def _names(items: list[str], quote: str = "`") -> str:
+    return ", ".join(f"{quote}{i}{quote}" for i in items)
+
+
+def _record_command(command: str) -> str:
+    """`dbt build` stays one code span. `make ci (runs dbt test)` becomes `make ci` (runs `dbt test`)."""
+    if m := re.fullmatch(r"(?P<make>make \S+) \(runs (?P<runs>.+)\)", command):
+        return f"`{m['make']}` (runs {_names(m['runs'].split(', '))})"
+    return f"`{command}`"
+
+
+def skips_lint_hook(answers: dict) -> bool:
+    return answers.get("sql_formatter") == "sqlfluff" and not copier_bool(
+        answers.get("dbt_lint_hook", True)
+    )
+
+
+def pr_template_record_lines(answers: dict, templates: list[str]) -> list[str]:
+    """Hardening 34: the record names the team templates. Without the block, it says why the scaffold adds none.
+    With the block (a file at the managed path), it names the other templates (review Minor 4)."""
+    if copier_bool(answers.get("pr_template_block", True)):
+        if not templates:
+            return []
+        return [
+            (
+                f"- Pull request template: the scaffold block is in `{PR_TEMPLATE}`. The team also keeps"
+                f" {_names(templates)}. The team checks which template GitHub shows."
+            )
+        ]
+    none = (
+        f"The scaffold adds no `{PR_TEMPLATE}` and no `scaffold:core` checklist block."
+    )
+    keep = "The answer `pr_template_block: false` keeps this at each update."
+    if templates and all(t.endswith("/") for t in templates):
+        # review Minor 3: GitHub's docs say a folder template is chosen by query parameter, not which one wins
+        return [
+            (
+                f"- Pull request template: the team keeps its own templates ({_names(templates)}), chosen with the"
+                f" `template` query parameter. {none} So the team's set of templates stays as it is. {keep}"
+            )
+        ]
+    kept = (
+        f"its own ({_names(templates)})"
+        if templates
+        else "its own (`pr_template_block` is false)"
+    )
+    return [
+        (
+            f"- Pull request template: the team keeps {kept}. GitHub shows one template only, so the scaffold adds no"
+            f" `{PR_TEMPLATE}` and no `scaffold:core` checklist block. {keep}"
+        )
+    ]
+
+
+def lint_hook_record_lines(answers: dict, hooks: list[str]) -> list[str]:
+    """Hardening 35: the record says why the scaffold-dbt-lint commit hook is not there."""
+    if not skips_lint_hook(answers):
+        return []
+    why = (
+        f"The team's pre-commit config runs sqlfluff already ({_names(hooks)}), so each commit lints its SQL once."
+        if hooks
+        else "The answer `dbt_lint_hook` is false."
+    )
+    return [
+        f"- Commit hook `scaffold-dbt-lint`: not added. {why} The lint gate `make scaffold-dbt-lint` stays."
+    ]
+
+
+def dbt_detections(dest: Path, answers: dict) -> tuple[dict, dict]:
+    """Hardening 35 and 14, for adopt and add-pack: the team's sqlfluff hooks and its workflows that run dbt.
+    `dbt_lint_hook: false` becomes an answer only when the answers leave it out and a team hook runs sqlfluff."""
+    try:
+        hooks = team_sqlfluff_hooks(dest)
+    except (SystemExit, yaml.YAMLError):
+        hooks = []  # adopt_plan refuses the file below, with the file name
+    found = {"sqlfluff_hooks": hooks, "ci_workflows": dbt_ci_workflows(dest)}
+    if (
+        "dbt_lint_hook" not in answers
+        and answers.get("sql_formatter") == "sqlfluff"
+        and hooks
+    ):
+        answers = {**answers, "dbt_lint_hook": False}
+    return answers, found
+
+
+def adopt_detections(dest: Path, answers: dict) -> tuple[dict, dict]:
+    """v0.6.0 group A: what adopt reads from the team's repository before the render. A detected value becomes an
+    answer only when the answers file leaves it out, and only when it differs from the default. copier stores
+    the answer, so a later update renders the same without detecting again."""
+    found: dict = {"pr_templates": team_pr_templates(dest)}
+    if "pr_template_block" not in answers and not keeps_pr_template_block(
+        dest, found["pr_templates"]
+    ):
+        answers = {**answers, "pr_template_block": False}
+    if "dbt" in answers.get("packs", []):
+        answers, dbt_found = dbt_detections(dest, answers)
+        found.update(dbt_found)
+    return answers, found
+
+
+def detection_plan(answers: dict, found: dict) -> list[str]:
+    """The plan lines of adopt_detections, for the user's approval."""
+    lines = []
+    if not copier_bool(answers.get("pr_template_block", True)):
+        templates = found.get("pr_templates") or []
+        why = (
+            f"the team template {_names(templates)} stays the one GitHub shows"
+            if len(templates) == 1
+            else f"the team templates {_names(templates)} stay"
+            if templates
+            else "pr_template_block is false"
+        )
+        lines.append(f"block  {'skip':<13}  {PR_TEMPLATE} [scaffold:core]: {why}")
+    if "dbt" not in answers.get("packs", []):
+        return lines  # pack leakage: a core adopt names no dbt tool
+    return lines + dbt_detection_plan(answers, found)
+
+
+def dbt_detection_plan(answers: dict, found: dict) -> list[str]:
+    """The plan lines of dbt_detections. Review I1: `scaffold-ci` runs no dbt build, run or test, so only the billed
+    tier's warehouse build overlaps with a team workflow."""
+    lines = []
+    if skips_lint_hook(answers):
+        hooks = found.get("sqlfluff_hooks") or []
+        why = (
+            f"the team hook {hooks[0]} runs sqlfluff already"
+            if len(hooks) == 1
+            else f"the team hooks {', '.join(hooks)} run sqlfluff already"
+            if hooks
+            else "dbt_lint_hook is false"
+        )
+        lines.append(
+            f"hook   {'skip':<13}  scaffold-dbt-lint [scaffold:dbt]: {why}. The lint gate make scaffold-dbt-lint stays"
+        )
+    billed = copier_bool(answers.get("dbt_billed_tier", False))
+    for path, commands in (found.get("ci_workflows") or {}).items():
+        why = (
+            "scaffold-dbt-warehouse also builds each pull request. The team decides whether both builds stay"
+            if billed
+            else "scaffold-ci runs no dbt build, run or test, so this workflow stays the team's build and test of"
+            " the data"
+        )
+        action = "next to" if billed else "keep"
+        lines.append(f"ci     {action:<13}  {path} ({', '.join(commands)}): {why}")
+    return lines
+
+
 def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
     """The dbt pack's lines of the adoption (or add-pack) record: projects, engine, adapter, each tool version with
     its source, and the bouncer baselines (`baselines` None: the make failed)."""
@@ -1306,6 +1459,23 @@ def dbt_record_lines(answers: dict, dbt: dict) -> list[str]:
             f" `{answers['dbt_platform_host']}`. Jobs are code in `jobs/*.yml`. Sync: {sync}. The free gates parse"
             f" with engine {answers['engine']}. The platform's environments choose their own dbt version."
         )
+    lines += lint_hook_record_lines(answers, dbt.get("sqlfluff_hooks") or [])
+    if workflows := dbt.get("ci_workflows"):
+        # review I1: say what does not overlap. Only the billed tier builds models, so only then is there a choice
+        overlap = (
+            " `scaffold-dbt-warehouse` also builds and tests the changed models of each pull request, and each"
+            " build bills. The team decides whether both builds stay."
+            if copier_bool(answers.get("dbt_billed_tier", False))
+            else " So these workflows stay the team's build and test of the data."
+        )
+        lines.append(
+            "- Team workflows that run dbt: `scaffold-ci` runs no `dbt build`, `run` or `test`. It parses, lints"
+            f" and runs dbt-bouncer.{overlap}"
+        )
+        lines += [
+            f"  - `{path}`: {', '.join(_record_command(c) for c in commands)}"
+            for path, commands in workflows.items()
+        ]
     baselines = dbt.get("baselines")
     if baselines is None:
         return [
@@ -1400,6 +1570,7 @@ def write_framework(
     new: bool,
     exclude: str = "not needed",
     dbt: dict | None = None,
+    pr_templates: list[str] | None = None,
 ) -> list[str]:
     """The framework files of adopt (spec §2 amendment to §1.2): created once, never touched again. With the dbt
     pack (`dbt`: its sources), the guard rebaseline and the dbt files come before the record, which names them.
@@ -1417,7 +1588,14 @@ def write_framework(
     (dest / rel).parent.mkdir(parents=True, exist_ok=True)
     (dest / rel).write_text(
         adoption_record(
-            answers, number, entries, today(), new=new, exclude=exclude, dbt=dbt
+            answers,
+            number,
+            entries,
+            today(),
+            new=new,
+            exclude=exclude,
+            dbt=dbt,
+            pr_templates=pr_templates,
         )
     )
     written.append(rel)
@@ -1664,6 +1842,47 @@ def _read_managed(sb, path: Path) -> str | None:
     return path.read_bytes().decode().replace("\r\n", "\n")
 
 
+def _sync_preview(
+    sb, rendered: Path, dest: Path, t
+) -> tuple[str | None, dict, str] | None:
+    """One target of the copier task's block sync, in memory: the old text, the parts and the new text. None when
+    the render has no block source for the target."""
+    # an older ref's sync_blocks.py (v0.2.0, v0.2.1: `adopt --ref`) has no SUFFIX: its sources have no suffix
+    source = rendered / sb.BLOCKS / (t.source + getattr(sb, "SUFFIX", ""))
+    if not source.is_file():
+        return None
+    # read as the copier task's sync reads it (strict UTF-8, CRLF folded), so the two cannot disagree
+    try:
+        old = _read_managed(sb, dest / t.path)
+    except UnicodeDecodeError as e:
+        raise SystemExit(
+            f"{t.path} is not UTF-8 text ({e.reason} at byte {e.start});"
+            " the managed-block sync reads it as UTF-8"
+        ) from e
+    parts = sb.parse_source(source.read_text(), t.source)
+    preamble = parts.pop(sb.PREAMBLE, None)
+    new = sb.apply(
+        old if old is not None else (preamble + "\n" if preamble else ""), t, parts
+    )
+    # an older sync_blocks.py returns the text alone
+    return old, parts, new[0] if isinstance(new, tuple) else new
+
+
+def synced_precommit(rendered: Path, dest: Path) -> str | None:
+    """The team's .pre-commit-config.yaml as the copier task's sync will leave it (Hardening 6). The real run edits
+    the exclude after copier, so the dry run runs the same edit on this text."""
+    path = dest / PRECOMMIT
+    current = path.read_bytes().decode() if path.is_file() else None
+    sync_blocks = rendered / "scripts/scaffold/sync_blocks.py"
+    if not sync_blocks.is_file():
+        return current
+    sb = _load(sync_blocks, "preview_sync_blocks")
+    for t in sb.TARGETS:
+        if t.path == PRECOMMIT and (synced := _sync_preview(sb, rendered, dest, t)):
+            return synced[2]
+    return current
+
+
 def adopt_plan(rendered: Path, dest: Path, patterns: list[str]) -> list[str]:
     """What the adopt will do, for the user's approval (spec §1.6 step 1)."""
     seeds = _seed_spec(patterns)
@@ -1681,28 +1900,12 @@ def adopt_plan(rendered: Path, dest: Path, patterns: list[str]) -> list[str]:
         return lines
     sb = _load(sync_blocks, "preview_sync_blocks")
     for t in sb.TARGETS:
-        # an older ref's sync_blocks.py (v0.2.0, v0.2.1: `adopt --ref`) has no SUFFIX: its sources have no suffix
-        source = rendered / sb.BLOCKS / (t.source + getattr(sb, "SUFFIX", ""))
-        if not source.is_file():
-            continue
-        target = dest / t.path
-        # read as the copier task's sync reads it (strict UTF-8, CRLF folded), so the two cannot disagree
-        try:
-            old = _read_managed(sb, target)
-        except UnicodeDecodeError as e:
-            raise SystemExit(
-                f"{t.path} is not UTF-8 text ({e.reason} at byte {e.start});"
-                " the managed-block sync reads it as UTF-8"
-            ) from e
-        have = sb.blocks_in(old, t.style, t.path) if old is not None else {}
-        parts = sb.parse_source(source.read_text(), t.source)
-        preamble = parts.pop(sb.PREAMBLE, None)
         # dry run of the copier task's own merge, result discarded: its refusals come before any change
-        sb.apply(
-            old if old is not None else (preamble + "\n" if preamble else ""),
-            t,
-            parts,
-        )
+        if (synced := _sync_preview(sb, rendered, dest, t)) is None:
+            continue
+        old, parts, _ = synced
+        target = dest / t.path
+        have = sb.blocks_in(old, t.style, t.path) if old is not None else {}
         for part in parts:
             action = (
                 "create file"
@@ -1749,25 +1952,122 @@ FORMATTER_HOOKS = frozenset(
         "sqlfluff-fix",
     }
 )
-EXCLUDE_PLAN = (
-    f"edit {PRECOMMIT}: top-level exclude for scaffold-owned files (approved)"
-)
+EXCLUDE_PLAN = f"{PRECOMMIT}: top-level exclude for scaffold-owned files (approved): "
 EXCLUDE_OUTCOMES = {  # add-pack record lines (plan Task 4)
-    "refreshed": "refreshed with the owned paths of the {pack} pack",
+    "refreshed": "refreshed with the owned paths of {source}",
     "unchanged": "unchanged",
     "not found": "not refreshed: the top-level exclude does not hold the adopt-day pattern (declined at adopt, or"
     " changed by the team). Add `{paths}` to it by hand if the team's hooks rewrite those files",
     "not found, none new": "not refreshed: the top-level exclude does not hold the adopt-day pattern (declined at"
     " adopt, or changed by the team). This run adds no owned path, so nothing is needed by hand",
+    # review Minor 1: the team's own line already covers each owned path
+    "not found, covered": "not refreshed: the top-level exclude does not hold the adopt-day pattern (declined at"
+    " adopt, or changed by the team). The line already covers every owned path, so nothing is needed by hand",
+    # review Minor 3: a `new` project, or an adopt that added no line, has nothing that a team declined
+    "no exclude": "not refreshed: the file has no top-level exclude (adopt did not add one, or the project was made"
+    " with new). If the team's hooks rewrite those files, add `{paths}` by hand",
+    "no exclude, none new": "not refreshed: the file has no top-level exclude (adopt did not add one, or the project"
+    " was made with new). This run adds no owned path, so nothing is needed by hand",
 }
+# review Minor 1: after `refreshed` or `unchanged`, the paths that the team's real line still does not cover
+EXCLUDE_MISSES = ". The line does not cover `{paths}`. If the team's hooks rewrite these files, add them to the line by hand"
 
 
-def exclude_outcome_line(outcome: str, pack: str, new_owned: list[str]) -> str:
+def exclude_plan_line(text: str, regex: str) -> str:
+    """Hardening 6: the plan line of an approved exclude names the outcome of the real run. It runs the same edit in
+    memory, on the text that the real run edits, so the user never approves "added" for a run that ends in manual."""
+    outcome = add_precommit_exclude(text, regex)[1]
+    if outcome == "manual":
+        return f"{EXCLUDE_PLAN}manual, the script does not change the file: {manual_exclude(text, regex)}"
+    return f"edit {EXCLUDE_PLAN}{outcome}"
+
+
+def exclude_misses(text: str | None, paths: list[str]) -> list[str] | None:
+    """The paths that the team's one top-level exclude does not match, read as pre-commit reads it (Python `re`,
+    `search`). None when the file has no such line, or more than one, or a value that is not a valid pattern."""
+    if text is None or len(TOP_EXCLUDE.findall(text)) != 1:
+        return None
+    try:
+        value = yaml.safe_load(text).get("exclude")
+        pattern = re.compile(value) if isinstance(value, str) else None
+    except (yaml.YAMLError, AttributeError, re.error):
+        return None
+    return None if pattern is None else [p for p in paths if not pattern.search(p)]
+
+
+def exclude_outcome_line(
+    outcome: str,
+    pack: str,
+    new_owned: list[str],
+    source: str | None = None,
+    *,
+    before: str | None = None,
+    after: str | None = None,
+    owned: list[str] | None = None,
+) -> str:
     """The record and console line of an exclude outcome. A run that adds no owned path (the billed tier off) names
-    no path to add by hand (v0.4.2 release check)."""
-    if outcome == "not found" and not new_owned:
-        outcome = "not found, none new"
-    return EXCLUDE_OUTCOMES[outcome].format(pack=pack, paths="`, `".join(new_owned))
+    no path to add by hand (v0.4.2 release check). `source` names what brought the new paths: the pack by default,
+    or the template version of a plain update (Hardening 4). With the team file `before` and `after` the edit, and
+    the `owned` paths of the new render, the by-hand paths are the ones the team's real line misses (review Minor 1),
+    and a file without a top-level exclude gets its own words (review Minor 3)."""
+    paths, misses = new_owned, None
+    if outcome == "not found" and before is not None and not TOP_EXCLUDE.search(before):
+        outcome = "no exclude"
+    elif owned is not None:
+        misses = exclude_misses(after if outcome == "refreshed" else before, owned)
+    if outcome == "not found" and misses is not None:
+        paths, misses = misses, None
+        if not paths:
+            outcome = "not found, covered"
+    if outcome in ("not found", "no exclude") and not paths:
+        outcome += ", none new"
+    line = EXCLUDE_OUTCOMES[outcome].format(
+        source=source or f"the {pack} pack", paths="`, `".join(paths)
+    )
+    return line + EXCLUDE_MISSES.format(paths="`, `".join(misses)) if misses else line
+
+
+# the first version whose adopt wrote the top-level exclude: an older project has no adopt-day pattern to refresh
+EXCLUDE_SINCE = (0, 2, 2)
+
+
+def update_exclude_regexes(
+    recorded: dict, data: dict, ref: str, src: str
+) -> tuple[str, str, list[str], list[str]]:
+    """Hardening 4: the scaffold part of the exclude before and after a plain update, from the file lists of two
+    preview renders (ruling S17), never the working tree: the project's own `_commit` with the recorded answers, and
+    `ref` with the answers the update passes. Also the owned paths that only the new part covers, and every owned
+    path of the new render (review Minor 1: the by-hand paths are the ones the team's real line misses)."""
+    answers = {k: v for k, v in recorded.items() if not str(k).startswith("_")}
+    files = []
+    with tempfile.TemporaryDirectory(prefix="scaffold-update-") as tmp:
+        for name, commit, values in (
+            ("old", str(recorded["_commit"]), answers),
+            ("new", ref, {**answers, **data}),
+        ):
+            (Path(tmp) / f"{name}.json").write_text(json.dumps(values))
+            out = render_preview(
+                Path(tmp) / f"{name}.json", Path(tmp) / name, commit, src
+            )
+            files.append(_files(out))
+    old, new = owned_exclude_regex(files[0]), owned_exclude_regex(files[1])
+    owned = [r for r in files[1] if re.search(new, r)]
+    return old, new, [r for r in owned if not re.search(old, r)], owned
+
+
+def update_exclude_preview(
+    text: str, regexes: tuple[str, str, list[str], list[str]], ref: str
+) -> str | None:
+    """Hardening 6 for update: the plan line of the refresh, from the same edit on the team file in memory. None
+    when nothing changes and the team's line misses no owned path."""
+    old, new, new_owned, owned = regexes
+    after, outcome = refresh_precommit_exclude(text, old, new)
+    if outcome == "refreshed":
+        return f"edit   {PRECOMMIT}: the scaffold exclude gains the owned paths of template {ref}"
+    line = exclude_outcome_line(
+        outcome, "", new_owned, f"template {ref}", before=text, after=after, owned=owned
+    )
+    return None if line == "unchanged" else f"pre-commit exclude: {line}"
 
 
 TOP_REPOS = re.compile(r"^repos:", re.MULTILINE)
@@ -1793,17 +2093,209 @@ def team_precommit(dest: Path) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def team_formatter_hooks(dest: Path) -> list[str]:
-    repos = team_precommit(dest).get("repos") or []
+def team_hook_ids(precommit: dict) -> list[str]:
+    """Every hook id of the team (Hardening 5): FORMATTER_HOOKS is a closed list, so `detect` prints these too, and
+    the adopt skill can ask about a formatter the list does not know, such as a `local` hook with the id `fmt`."""
     return sorted(
         {
             h["id"]
-            for r in repos
+            for r in precommit.get("repos") or []
             if isinstance(r, dict)
             for h in r.get("hooks") or []
-            if isinstance(h, dict) and h.get("id") in FORMATTER_HOOKS
+            if isinstance(h, dict) and isinstance(h.get("id"), str)
         }
     )
+
+
+def team_formatter_hooks(dest: Path) -> list[str]:
+    return [h for h in team_hook_ids(team_precommit(dest)) if h in FORMATTER_HOOKS]
+
+
+def _sqlfluff_ids(precommit: dict) -> list[str]:
+    """The hook ids that start with `sqlfluff` (sqlfluff-lint, sqlfluff-fix, a team's own local hook)."""
+    return sorted(
+        {
+            h["id"]
+            for r in precommit.get("repos") or []
+            if isinstance(r, dict)
+            for h in r.get("hooks") or []
+            if isinstance(h, dict)
+            and isinstance(h.get("id"), str)
+            and h["id"].startswith("sqlfluff")
+        }
+    )
+
+
+def team_sqlfluff_hooks(dest: Path) -> list[str]:
+    """Hardening 35: the team's own sqlfluff hooks. With one, the scaffold adds no scaffold-dbt-lint hook, so each
+    commit lints its SQL once. The scaffold: blocks do not count."""
+    return _sqlfluff_ids(team_precommit(dest))
+
+
+# the managed path of the scaffold:core pull request block (sync_blocks.TARGETS)
+PR_TEMPLATE = ".github/PULL_REQUEST_TEMPLATE.md"
+# where GitHub reads a pull request template, in the order its docs list them: the root, docs/ and .github/
+PR_TEMPLATE_FOLDERS = ("", "docs", ".github")
+PR_TEMPLATE_NAMES = (
+    "pull_request_template",
+    "pull_request_template.md",
+    "pull_request_template.txt",
+)
+
+
+def team_pr_templates(dest: Path) -> list[str]:
+    """Hardening 34: the team's pull request templates outside the managed path, in any case. A folder (the
+    PULL_REQUEST_TEMPLATE/ form for several templates) ends in `/`. Names come from the folder listing, so a
+    case-insensitive file system cannot mistake `.github/pull_request_template.md` for the managed path."""
+    found = []
+    for folder in PR_TEMPLATE_FOLDERS:
+        base = dest / folder
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            rel = f"{folder}/{entry.name}" if folder else entry.name
+            name = entry.name.lower()
+            # GitHub: names are not case sensitive, and can have an extension such as .md or .txt
+            if name in PR_TEMPLATE_NAMES and entry.is_file():
+                if rel != PR_TEMPLATE:
+                    found.append(rel)
+            elif name == "pull_request_template" and entry.is_dir():
+                found.append(f"{rel}/")
+    return found
+
+
+def keeps_pr_template_block(dest: Path, templates: list[str]) -> bool:
+    """The block goes into the file at the managed path when it exists (exact case), as before. Without that file,
+    a team template elsewhere means no block: sync_blocks would create a second template, and GitHub shows one."""
+    github = dest / ".github"
+    at_managed = github.is_dir() and any(
+        p.name == Path(PR_TEMPLATE).name and p.is_file() for p in github.iterdir()
+    )
+    return at_managed or not templates
+
+
+WORKFLOWS = ".github/workflows"
+# the global flags of dbt-core 1.12.5 (`dbt --help`) that take a value: only these can take the next word
+DBT_VALUE_FLAGS = (
+    r"--(?:defer-state|deprecated-favor-state|indirect-selection|log-format-file|log-format|log-level-file"
+    r"|log-level|log-path|maximum-seed-size-mib|printer-width|profile|record-timing-info|state|target"
+    r"|warn-error-options)|-[rt]"
+)
+# `dbt build`, `uv run dbt --no-use-colors test`, `.venv/bin/dbt run`; never `dbt run-operation` or `dbt-core`
+DBT_COMMAND = re.compile(
+    # a global flag takes `=value`, or its own word (`--log-format json`) if it is a flag that takes a value
+    rf"(?<![\w.-])dbt(?:\s+(?:(?:{DBT_VALUE_FLAGS})\s+(?!-)\S+|--?[\w-]+(?:=\S+)?))*"
+    r"\s+(?P<cmd>build|run|test)(?![\w-])"
+)
+# `make ci`, `make -j2 lint test`, `$(MAKE) test`: the words up to a shell separator
+MAKE_COMMAND = re.compile(
+    r"(?:(?<![\w.$-])make|\$\(MAKE\)|\$\{MAKE\})(?P<args>(?:[ \t]+[^\s;&|]+)*)"
+)
+MAKE_RULE = re.compile(r"^(?P<targets>[^\s:=#][^:=#]*?)\s*::?(?!=)(?P<prereqs>[^=]*)$")
+
+
+def _code_lines(text: str) -> str:
+    """Shell text without its comment lines, so `# dbt build runs elsewhere` does not count."""
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    # a backslash at the end of a line continues the command on the next line
+    return re.sub(r"\\\n", " ", "\n".join(lines))
+
+
+def _make_rules(dest: Path) -> dict[str, tuple[list[str], str]]:
+    """The team Makefile as target -> (prerequisites, recipe text). Variables and includes are not resolved."""
+    path = dest / "Makefile"
+    if not path.is_file():
+        return {}
+    rules: dict[str, tuple[list[str], str]] = {}
+    current: list[str] = []
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith("\t"):
+            for t in current:
+                rules[t] = (rules[t][0], rules[t][1] + line[1:] + "\n")
+        elif m := MAKE_RULE.match(line):
+            current = m["targets"].split()
+            for t in current:
+                old = rules.get(t, ([], ""))
+                rules[t] = (old[0] + m["prereqs"].split(), old[1])
+        elif line.strip() and not line.lstrip().startswith("#"):
+            current = []
+    return rules
+
+
+def _make_targets(args: str) -> list[str] | None:
+    """The targets of one make call. None when it reads another Makefile (-C, -f): that file is not followed."""
+    words = args.split()
+    if any(
+        w.startswith(("-C", "-f", "--directory", "--file", "--makefile")) for w in words
+    ):
+        return None
+    return [w for w in words if not w.startswith("-") and "=" not in w]
+
+
+def _make_runs(rules: dict, target: str, seen: set[str]) -> list[str]:
+    """The dbt commands that `make <target>` runs: its recipe, its prerequisites and its own `$(MAKE) x` calls."""
+    if target in seen or target not in rules:
+        return []
+    seen.add(target)
+    prereqs, recipe = rules[target]
+    found = [f"dbt {m['cmd']}" for m in DBT_COMMAND.finditer(_code_lines(recipe))]
+    calls = [
+        t
+        for m in MAKE_COMMAND.finditer(_code_lines(recipe))
+        for t in _make_targets(m["args"]) or []
+    ]
+    for t in [*prereqs, *calls]:
+        found += _make_runs(rules, t, seen)
+    return found
+
+
+def _workflow_runs(text: str) -> list[str]:
+    """The `run:` text of each step. A file that does not parse counts as one run text, without its comments."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return [text]
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    return [
+        step["run"]
+        for job in (jobs.values() if isinstance(jobs, dict) else [])
+        if isinstance(job, dict)
+        for step in job.get("steps") or []
+        if isinstance(step, dict) and isinstance(step.get("run"), str)
+    ]
+
+
+def dbt_ci_workflows(dest: Path) -> dict[str, list[str]]:
+    """Hardening 14, spec §4.2 "Existing CI": the team workflows whose steps run `dbt build`, `dbt run` or
+    `dbt test`, directly or through a target of the team Makefile. The scaffold's own workflows do not count."""
+    folder = dest / WORKFLOWS
+    if not folder.is_dir():
+        return {}
+    owned = _seed_spec(
+        yaml.safe_load((ROOT / "template/ownership.yml").read_text())["owned"]
+    )
+    rules = _make_rules(dest)
+    found: dict[str, list[str]] = {}
+    for path in sorted(folder.iterdir(), key=lambda p: p.name):
+        rel = f"{WORKFLOWS}/{path.name}"
+        if (
+            path.suffix not in (".yml", ".yaml")
+            or not path.is_file()
+            or owned.match_file(rel)
+        ):
+            continue
+        commands: list[str] = []
+        for run in _workflow_runs(path.read_text(errors="replace")):
+            code = _code_lines(run)
+            commands += [f"dbt {m['cmd']}" for m in DBT_COMMAND.finditer(code)]
+            for m in MAKE_COMMAND.finditer(code):
+                for t in _make_targets(m["args"]) or []:
+                    runs = sorted(set(_make_runs(rules, t, set())))
+                    if runs:
+                        commands.append(f"make {t} (runs {', '.join(runs)})")
+        if commands:
+            found[rel] = sorted(set(commands))
+    return found
 
 
 def owned_exclude_regex(rendered: list[str] | None = None) -> str:
@@ -1984,6 +2476,9 @@ def adopt(
             print(
                 f"base_branch: {found} (detected from {'the new git init' if new else 'origin/HEAD'})"
             )
+        answers, detected = (
+            adopt_detections(dest, answers) if not new else (answers, {})
+        )
         data_file.write_text(json.dumps(copier_data(answers)))
         with tempfile.TemporaryDirectory() as tmp:
             # network, bad ref, no uvx: one line and exit 2, no traceback
@@ -2027,12 +2522,23 @@ def adopt(
                 dbt = {
                     "dbt_projects": answers["dbt_projects"],
                     "sources": dbt_sources(dest, answers),
+                    "sqlfluff_hooks": detected.get("sqlfluff_hooks", []),
+                    "ci_workflows": detected.get("ci_workflows", {}),
                 }
-            add_exclude = bool(hooks) and bool(answers.get("exclude_owned"))
+            plan += detection_plan(answers, detected)
+            # Hardening 5: an explicit yes counts without a known formatter hook (a local `fmt` hook, say). With
+            # no team file, the team has no hook at all, so the line is not needed.
+            add_exclude = (
+                bool(answers.get("exclude_owned")) and (dest / PRECOMMIT).is_file()
+            )
             # with add_exclude, the edit's own outcome replaces this after copier ran
             exclude = "declined" if hooks else "not needed"
-            if add_exclude:
-                plan.append(EXCLUDE_PLAN)
+            if add_exclude:  # the edit runs after copier's sync: the plan runs it on that text, in memory
+                plan.append(
+                    exclude_plan_line(
+                        synced_precommit(rendered, dest) or "", exclude_regex
+                    )
+                )
             plan += framework_plan(dest, answers, rendered)
             print("\n".join(plan))
         if dry_run:
@@ -2077,7 +2583,14 @@ def adopt(
             else:
                 path.write_bytes(text.encode())
         try:
-            written = write_framework(dest, answers, new=new, exclude=exclude, dbt=dbt)
+            written = write_framework(
+                dest,
+                answers,
+                new=new,
+                exclude=exclude,
+                dbt=dbt,
+                pr_templates=detected.get("pr_templates", []),
+            )
         except (subprocess.CalledProcessError, OSError, ValueError) as e:
             # a failed make prints its gate errors on stdout (dbt_gates.py) and its own line on stderr
             output = [getattr(e, n, None) for n in ("stdout", "stderr")]
@@ -2200,6 +2713,10 @@ def validate(answers: dict, packs_dir: Path = PACKS_DIR) -> list[str]:
             )
         elif err := base_branch_error(value):
             errors.append(err)
+    # v0.6.0: adopt detects these two, and an answers file can set them
+    for key in ("pr_template_block", "dbt_lint_hook"):
+        if key in answers and not isinstance(answers[key], bool):
+            errors.append(f"{key} must be true or false")
     if "dbt" in answers.get("packs", []):
         errors += dbt_errors(answers)
     return errors
@@ -2436,6 +2953,21 @@ def recorded_base_branch_error(answers_file: Path, kept: object) -> str | None:
     )
 
 
+def _exclude_regexes(
+    recorded: dict, data: dict, ref: str, src: str
+) -> tuple[str, str, list[str]] | None:
+    """update_exclude_regexes, or None after one line on stderr: network, bad ref, no uvx."""
+    try:
+        return update_exclude_regexes(recorded, data, ref, src)
+    except (subprocess.CalledProcessError, OSError) as e:
+        print(
+            f"the pre-check render of the pre-commit exclude failed with exit code {getattr(e, 'returncode', e)};"
+            " nothing was changed (check network access and the template ref)",
+            file=sys.stderr,
+        )
+        return None
+
+
 def update(
     dest: Path, ref: str | None, dry_run: bool, base_branch: str | None = None
 ) -> int:
@@ -2521,10 +3053,19 @@ def update(
     elif err := recorded_base_branch_error(answers_file, recorded["base_branch"]):
         print(err, file=sys.stderr)
         return 2
-    cmd = update_argv(ref or f"v{PLUGIN_VERSION}", data)
+    target = ref or f"v{PLUGIN_VERSION}"
+    cmd = update_argv(target, data)
     # by version, not by answers-file name: a rerun after an aborted run already has the rename committed
     migrating = project < ONE_SHAPE
+    # Hardening 4: a version bump refreshes the adopt-day exclude. A renamed base branch adds no owned path.
+    refresh = not rename and project >= EXCLUDE_SINCE and (dest / PRECOMMIT).is_file()
+    regexes = preview = None
     if dry_run:
+        if refresh:
+            if (regexes := _exclude_regexes(recorded, data, target, src)) is None:
+                return 2
+            precommit = (dest / PRECOMMIT).read_bytes().decode()
+            preview = update_exclude_preview(precommit, regexes, target)
         if legacy:
             print(
                 dest,
@@ -2536,6 +3077,8 @@ def update(
             )
         if "base_branch" in data:
             print(f"base_branch: passing {data['base_branch']}")
+        if preview:
+            print(preview)
         print(dest, " ".join(cmd))
         return 0
     top = git(dest, "rev-parse", "--absolute-git-dir", check=False)
@@ -2571,6 +3114,9 @@ def update(
         )
     if "base_branch" in data:
         print(f"base_branch: passing {data['base_branch']}")
+    # before the branch: a failed render (network, bad ref) then leaves nothing to undo
+    if refresh and (regexes := _exclude_regexes(recorded, data, target, src)) is None:
+        return 2
     if migrating:
         # before the branch: a failed render (network, bad ref) then leaves nothing to undo
         try:
@@ -2636,6 +3182,25 @@ def update(
     # after() wrote this list (the stale one is gone): shown even when conflicts are left
     if (legacy_targets := git_dir(dest) / LEGACY_TARGETS_FILE).is_file():
         print(f"{LEFTOVERS_HEADER}\n{legacy_targets.read_text()}")
+    # Hardening 4, as add-pack's plan F4: after copier, whose sync_blocks task rewrote the blocks of the same file
+    if regexes is not None and (dest / PRECOMMIT).is_file():
+        before = (dest / PRECOMMIT).read_bytes().decode()
+        text, outcome = refresh_precommit_exclude(before, regexes[0], regexes[1])
+        if outcome == "refreshed":
+            (dest / PRECOMMIT).write_bytes(text.encode())
+            print(
+                f"edit   {PRECOMMIT}: the scaffold exclude gains the owned paths of template {target}"
+            )
+        line = exclude_outcome_line(
+            outcome,
+            "",
+            regexes[2],
+            f"template {target}",
+            before=before,
+            after=text,
+            owned=regexes[3],
+        )
+        print(f"pre-commit exclude: {line}")
     if hits := conflict_scan(dest):
         print(
             "the update left conflicts; resolve them, then run make scaffold-guard:",
@@ -2664,6 +3229,7 @@ CHANGE_ANSWERS = frozenset(
         "fabric_query_timeout",
         "dbt_adapter",
         "dbt_adapter_version",
+        "dbt_lint_hook",  # v0.6.0 review I3: render-only, so a project adopted earlier can switch it
     }
 )
 PLATFORM_MESH = (
@@ -3197,7 +3763,7 @@ def add_pack(
     if change and (other := sorted(set(pack_answers) - CHANGE_ANSWERS)):
         print(
             f"{', '.join(other)}: the --answers change mode takes only the billed-tier and"
-            " platform answers in this release (and dbt_adapter, dbt_adapter_version)",
+            " platform answers in this release (and dbt_adapter, dbt_adapter_version, dbt_lint_hook)",
             file=sys.stderr,
         )
         return 2
@@ -3236,6 +3802,14 @@ def add_pack(
     # S39: copier's own `_` keys never go into a --data-file
     old = {k: v for k, v in recorded.items() if not str(k).startswith("_")}
     merged = {**old, **pack_answers, "packs": packs if change else [*packs, pack]}
+    detected: dict = {}
+    if (
+        not change
+    ):  # review I2: the other way to the dbt pack runs the dbt detections of adopt
+        merged, detected = dbt_detections(dest, merged)
+        if "dbt_lint_hook" in merged and "dbt_lint_hook" not in pack_answers:
+            # only pack_answers reach copier's --data
+            pack_answers = {**pack_answers, "dbt_lint_hook": merged["dbt_lint_hook"]}
     # D12: the sweep goes with the billed tier; the datasets of open pull requests need it first
     if (
         change
@@ -3306,6 +3880,8 @@ def add_pack(
             precommit_text, exclude_old, exclude_new
         )[1]
         new_owned = [r for r in owned if not re.search(exclude_old, r)]
+        # review Minor 1: every owned path of the new render, to name what the team's real line misses
+        covered_new = [r for r in _files(rendered) if re.search(exclude_new, r)]
         if hits := [r for r in owned if (dest / r).exists()]:
             print(
                 f"{mode} refused before any change — these scaffold-owned paths of the {pack} pack already exist:",
@@ -3335,6 +3911,7 @@ def add_pack(
                 if seeds.match_file(r) and not (dest / r).exists()
             ),
             *blocks,
+            *dbt_detection_plan(merged, detected),
             *(
                 [
                     f"edit   {PRECOMMIT}: the scaffold exclude gains the {pack} pack's owned paths"
@@ -3395,7 +3972,12 @@ def add_pack(
         ]
         print("\n".join(plan))
     # S31: read before copier writes anything
-    dbt = {"dbt_projects": merged["dbt_projects"], "sources": dbt_sources(dest, merged)}
+    dbt = {
+        "dbt_projects": merged["dbt_projects"],
+        "sources": dbt_sources(dest, merged),
+        "sqlfluff_hooks": detected.get("sqlfluff_hooks", []),
+        "ci_workflows": detected.get("ci_workflows", {}),
+    }
     # S40: a list answer goes to --data as JSON, which copier reads as YAML
     data = {
         k: json.dumps(v) if isinstance(v, (list, dict)) else v
@@ -3453,11 +4035,10 @@ def add_pack(
             sep="\n  ",
         )
     # plan F4: after copier, whose sync_blocks task rewrote the blocks of the same file
-    exclude = "unchanged"
+    exclude, before_text, text = "unchanged", "", ""
     if (dest / PRECOMMIT).is_file():
-        text, exclude = refresh_precommit_exclude(
-            (dest / PRECOMMIT).read_bytes().decode(), exclude_old, exclude_new
-        )
+        before_text = (dest / PRECOMMIT).read_bytes().decode()
+        text, exclude = refresh_precommit_exclude(before_text, exclude_old, exclude_new)
         if exclude == "refreshed":
             (dest / PRECOMMIT).write_bytes(text.encode())
             print(
@@ -3465,7 +4046,9 @@ def add_pack(
             )
     elif exclude_old != exclude_new:
         exclude = "not found"
-    exclude_line = exclude_outcome_line(exclude, pack, new_owned)
+    exclude_line = exclude_outcome_line(
+        exclude, pack, new_owned, before=before_text, after=text, owned=covered_new
+    )
     leave = (
         f" To leave: restore the tree, then `git switch -` and `git branch -D {branch}`"
     )
@@ -3646,14 +4229,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.cmd == "detect":
+        precommit = team_precommit(args.dest)
+        hook_ids = team_hook_ids(precommit)
         print(
             json.dumps(
                 {
                     "decisions_dir": detect_decisions_dir(args.dest),
                     "base_branch": detect_base_branch(args.dest),
-                    "formatter_hooks": team_formatter_hooks(args.dest),
-                    "precommit_exclude": team_precommit(args.dest).get("exclude"),
+                    "formatter_hooks": [h for h in hook_ids if h in FORMATTER_HOOKS],
+                    "precommit_hooks": hook_ids,
+                    "precommit_exclude": precommit.get("exclude"),
                     "dbt": detect_dbt(args.dest),
+                    "pr_templates": team_pr_templates(args.dest),
                 }
             )
         )

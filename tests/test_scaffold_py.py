@@ -17,6 +17,7 @@ from helpers import (
     PRETTIER,
     REPO,
     load_module,
+    load_yaml_docs,
     ownership,
     remote_src_prefixes,
     render,
@@ -1325,8 +1326,10 @@ def test_detect_subcommand_prints_json(tmp_path, capsys):
         "decisions_dir": "adr",
         "base_branch": None,
         "formatter_hooks": [],
+        "precommit_hooks": [],
         "precommit_exclude": None,
         "dbt": None,
+        "pr_templates": [],
     }
 
 
@@ -2787,6 +2790,47 @@ def test_detect_prints_the_team_formatter_hooks_and_exclude(tmp_path, capsys):
     assert out["precommit_exclude"] == "\\.csv$"
 
 
+LOCAL_FMT_PC = (
+    "repos:\n  - repo: local\n    hooks:\n      - id: fmt\n        name: fmt\n        entry: ./fmt.sh\n"
+    "        language: script\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v5.0.0\n"
+    "    hooks:\n      - id: check-yaml\n      - id: black\n"
+)
+
+
+def test_detect_prints_every_team_hook_id(tmp_path, capsys):
+    """Hardening 5: the skill can ask about a formatter that FORMATTER_HOOKS does not know, such as a local `fmt`."""
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        LOCAL_FMT_PC
+        + "  # >>> scaffold:core >>>\n  - repo: local\n    hooks:\n      - id: gitleaks\n  # <<< scaffold:core <<<\n"
+    )
+    assert sc.main(["detect", "--dest", str(tmp_path)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["formatter_hooks"] == ["black"]  # the key and its format stay
+    assert out["precommit_hooks"] == [
+        "black",
+        "check-yaml",
+        "fmt",
+    ]  # no scaffold block hook
+
+
+def test_adopt_adds_the_exclude_for_an_unknown_local_formatter_when_approved(
+    tmp_path, offline_preview, copier_data, capsys, monkeypatch
+):
+    """Hardening 5: `exclude_owned: true` counts as approved without a hook from FORMATTER_HOOKS."""
+    built = _adopt_regex(monkeypatch)
+    team = LOCAL_FMT_PC.replace("      - id: black\n", "")
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", ".pre-commit-config.yaml": team}
+    )
+    assert sc.team_formatter_hooks(repo) == []  # presence sibling: no known formatter
+    assert sc.adopt({**ADOPT, "exclude_owned": True}, repo, "HEAD", str(REPO)) == 0
+    assert (
+        repo / ".pre-commit-config.yaml"
+    ).read_text() == f"exclude: '{built[0]}'\n" + team
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "- Pre-commit exclude for scaffold-owned files: added\n" in record
+
+
 def test_team_formatter_hooks_ignores_scaffold_blocks(tmp_path):
     (tmp_path / ".pre-commit-config.yaml").write_text(
         TEAM_PC
@@ -2892,7 +2936,7 @@ def test_adopt_applies_the_exclude_only_when_approved(
     assert sc.adopt(answers, repo, "HEAD", str(REPO)) == 0
     assert "exclude_owned" not in copier_data[0]
     planned = (
-        "edit .pre-commit-config.yaml: top-level exclude for scaffold-owned files (approved)"
+        "edit .pre-commit-config.yaml: top-level exclude for scaffold-owned files (approved): added"
         in capsys.readouterr().out
     )
     assert planned == exclude_owned
@@ -2908,6 +2952,46 @@ def test_adopt_applies_the_exclude_only_when_approved(
         )  # byte-identical: the copier stand-in writes no block either
     record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
     assert f"- Pre-commit exclude for scaffold-owned files: {outcome}\n" in record
+
+
+@pytest.mark.parametrize(
+    ("team", "outcome"),
+    [
+        (TEAM_PC, "added"),
+        ("exclude: '\\.csv$'\n" + TEAM_PC, "combined"),
+        (
+            'exclude: "\\\\.csv$"\n' + TEAM_PC,
+            "manual",
+        ),  # double quotes: the team's own form
+    ],
+)
+def test_adopt_dry_run_prints_the_real_exclude_outcome(
+    tmp_path, offline_preview, copier_data, capsys, monkeypatch, team, outcome
+):
+    """Hardening 6: the plan runs the exclude edit in memory, on the text the copier task's sync will leave, and
+    names the outcome that the real run then records. Never the constant "(approved)" of v0.2.2."""
+    built = _adopt_regex(monkeypatch)
+    repo = _team_repo(
+        tmp_path, {"README.md": "# team\n", ".pre-commit-config.yaml": team}
+    )
+    answers = {**ADOPT, "exclude_owned": True}
+    assert sc.adopt(answers, repo, "HEAD", str(REPO), dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert (repo / ".pre-commit-config.yaml").read_text() == team  # a dry run
+    planned = [ln for ln in out.splitlines() if "top-level exclude" in ln]
+    head = ".pre-commit-config.yaml: top-level exclude for scaffold-owned files (approved): "
+    if outcome == "manual":
+        how = sc.manual_exclude(team, built[0])
+        assert f"{head}manual, the script does not change the file: {how}" in out
+        assert planned == [
+            head + "manual, the script does not change the file: " + how.splitlines()[0]
+        ]
+    else:
+        assert planned == [f"edit {head}{outcome}"]
+    # the real run records the outcome that the plan named
+    assert sc.adopt(answers, repo, "HEAD", str(REPO)) == 0
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert f"- Pre-commit exclude for scaffold-owned files: {outcome}" in record
 
 
 def test_adopt_without_team_formatter_hooks_needs_no_exclude(
@@ -5098,14 +5182,16 @@ def test_add_pack_refreshes_the_adopt_day_exclude_and_records_it(
 def test_add_pack_records_an_exclude_it_did_not_find(
     tmp_path, offline_preview, monkeypatch
 ):
-    # no exclude: the team declined it at adopt
+    # no top-level exclude: adopt did not add one (review Minor 3: never "declined at adopt" here)
     p, _ = _add_pack_run(tmp_path, monkeypatch)
     assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 0
     [record] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    text = record.read_text()
     assert (
-        "- Pre-commit exclude: not refreshed: the top-level exclude does not hold the"
-        " adopt-day pattern" in record.read_text()
+        "- Pre-commit exclude: not refreshed: the file has no top-level exclude (adopt did not add one, or the"
+        " project was made with new)." in text
     )
+    assert "declined at adopt" not in text
 
 
 @pytest.mark.parametrize(
@@ -5130,6 +5216,203 @@ def test_add_pack_records_an_exclude_it_did_not_find(
 def test_exclude_outcome_line_names_no_empty_path(outcome, new_owned, has, lacks):
     # the v0.4.2 release check: billed tier off printed "Add `` to it by hand"
     line = sc.exclude_outcome_line(outcome, "dbt", new_owned)
+    assert has in line
+    assert lacks not in line
+
+
+# --- v0.6.0 Hardening 4: a plain update refreshes the adopt-day exclude ----------------------------------------
+
+UPDATE_OLD = [
+    ".copier-answers.scaffold.yml",
+    "README.md",
+    "scaffold.mk",
+    ".github/workflows/scaffold-ci.yml",
+    "scripts/scaffold/guard.py",
+]
+NEW_OWNED = (
+    ".github/workflows/scaffold-dbt-deps.yml"  # an owned path that the new version adds
+)
+
+
+def _update_renders(
+    monkeypatch, new_files: list[str], old_files: list[str] = UPDATE_OLD
+) -> list[tuple[str, dict]]:
+    """The two preview renders of a plain update, offline: the project's own `_commit` renders `old_files`."""
+    calls = []
+
+    def fake(data_file, out, ref, src):
+        calls.append((ref, json.loads(data_file.read_text())))
+        for rel in old_files if ref == _older(PLUGIN_V) else new_files:
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out / rel).write_text("x\n")
+        return out
+
+    monkeypatch.setattr(sc, "render_preview", fake)
+    return calls
+
+
+def _update_project(tmp_path, precommit: str):
+    proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
+    (proj / ".pre-commit-config.yaml").write_text(precommit)
+    return _committed(proj)
+
+
+OLD_RX = sc.owned_exclude_regex(UPDATE_OLD)
+NEW_RX = sc.owned_exclude_regex([*UPDATE_OLD, NEW_OWNED])
+REFRESHED_PLAN = f"edit   .pre-commit-config.yaml: the scaffold exclude gains the owned paths of template v{PLUGIN_V}"
+
+
+def test_update_refreshes_the_adopt_day_exclude(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    """Hardening 4: the scaffold part of the line becomes the new render's. The team's alternative stays."""
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    calls = _update_renders(monkeypatch, [*UPDATE_OLD, NEW_OWNED])
+    proj = _update_project(tmp_path, f"exclude: '(?:^legacy/)|{OLD_RX}'\nrepos: []\n")
+    assert sc.main(["update", "--dest", str(proj)]) == 0
+    assert (proj / ".pre-commit-config.yaml").read_text() == (
+        f"exclude: '(?:^legacy/)|{NEW_RX}'\nrepos: []\n"
+    )
+    out = capsys.readouterr().out
+    assert REFRESHED_PLAN in out
+    assert (
+        f"pre-commit exclude: refreshed with the owned paths of template v{PLUGIN_V}\n"
+        in out
+    )
+    # S17: the file lists of the old and the new render, with the recorded answers (no copier `_` key)
+    assert [ref for ref, _ in calls] == [_older(PLUGIN_V), f"v{PLUGIN_V}"]
+    assert calls[0][1] == {"decisions_dir": "docs/decisions", "base_branch": "main"}
+    assert copier_spy == [sc.update_argv(f"v{PLUGIN_V}", {})]
+
+
+STALE = [
+    *UPDATE_OLD,
+    NEW_OWNED,
+]  # a render whose owned path the team's line already lacks (the v0.3.0 case)
+
+
+@pytest.mark.parametrize(
+    ("precommit", "new_files", "old_files", "line"),
+    [
+        (f"exclude: '{OLD_RX}'\nrepos: []\n", STALE, UPDATE_OLD, REFRESHED_PLAN),
+        (  # no line (declined, or a `new` project): never a forced line, and never "declined at adopt"
+            "repos: []\n",
+            STALE,
+            UPDATE_OLD,
+            (
+                "pre-commit exclude: not refreshed: the file has no top-level exclude (adopt did not add one, or"
+                " the project was made with new). If the team's hooks rewrite those files, add"
+                f" `{NEW_OWNED}` by hand"
+            ),
+        ),
+        (  # edited by the team: the adopt-day pattern is gone; the line names what the team's line misses
+            "exclude: '^scripts/'\nrepos: []\n",
+            STALE,
+            UPDATE_OLD,
+            (
+                "pre-commit exclude: not refreshed: the top-level exclude does not hold the adopt-day pattern"
+                " (declined at adopt, or changed by the team). Add `.copier-answers.scaffold.yml`,"
+                f" `.github/workflows/scaffold-ci.yml`, `{NEW_OWNED}`, `scaffold.mk` to it by hand"
+            ),
+        ),
+        (
+            f"exclude: '{OLD_RX}'\nrepos: []\n",
+            UPDATE_OLD,
+            UPDATE_OLD,
+            None,
+        ),  # no new owned path
+        (  # review Minor 1: both regexes are equal, but the team's line was already stale
+            f"exclude: '{OLD_RX}'\nrepos: []\n",
+            STALE,
+            STALE,
+            f"pre-commit exclude: unchanged. The line does not cover `{NEW_OWNED}`. If the team's hooks rewrite these files, add",
+        ),
+    ],
+)
+def test_update_dry_run_names_the_exclude_outcome(
+    tmp_path, monkeypatch, capsys, precommit, new_files, old_files, line
+):
+    """Hardening 4 and 6: the dry run renders both versions and prints what the real run will do."""
+    _update_renders(monkeypatch, new_files, old_files)
+    proj = _update_project(tmp_path, precommit)
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert (proj / ".pre-commit-config.yaml").read_text() == precommit
+    excludes = [ln for ln in out.splitlines() if "exclude" in ln]
+    if line is None:
+        assert excludes == []
+    else:
+        assert len(excludes) == 1 and excludes[0].startswith(line), excludes
+
+
+def test_update_leaves_a_declined_exclude_alone(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
+    _update_renders(monkeypatch, [*UPDATE_OLD, NEW_OWNED])
+    proj = _update_project(tmp_path, "repos: []\n")
+    assert sc.main(["update", "--dest", str(proj)]) == 0
+    assert (proj / ".pre-commit-config.yaml").read_text() == "repos: []\n"
+    out = capsys.readouterr().out
+    assert f"add `{NEW_OWNED}` by hand" in out
+    assert (
+        "declined at adopt" not in out
+    )  # review Minor 3: the file has no line to decline
+    assert "edit   .pre-commit-config.yaml" not in out
+
+
+def test_update_refuses_before_any_change_when_the_exclude_render_fails(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    def offline(data_file, out, ref, src):
+        raise subprocess.CalledProcessError(1, ["uvx"])
+
+    monkeypatch.setattr(sc, "render_preview", offline)
+    proj = _update_project(tmp_path, f"exclude: '{OLD_RX}'\nrepos: []\n")
+    assert sc.main(["update", "--dest", str(proj)]) == 2
+    assert "nothing was changed" in capsys.readouterr().err
+    assert copier_spy == [] and _git_out(proj, "branch", "--show-current") == "main"
+
+
+DEPS = ".github/workflows/scaffold-dbt-deps.yml"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "before", "has", "lacks"),
+    [
+        (  # the v0.3.0 add-pack team: our part is current, but the line lacks the deps workflow
+            "unchanged",
+            "exclude: '^(?:scaffold\\.mk$)'\nrepos: []\n",
+            f"unchanged. The line does not cover `{DEPS}`. If the team's hooks rewrite these files, add",
+            "nothing is needed",
+        ),
+        ("unchanged", "exclude: '.*'\nrepos: []\n", "unchanged", "does not cover"),
+        (
+            "not found",
+            "exclude: '^vendor/|\\.github/'\nrepos: []\n",
+            "Add `scaffold.mk` to it by hand",
+            DEPS,
+        ),
+        (
+            "not found",
+            "exclude: '.*'\nrepos: []\n",
+            "The line already covers every owned path, so nothing is needed by hand",
+            "``",
+        ),
+        (
+            "not found",
+            "repos: []\n",
+            "the file has no top-level exclude (adopt did not add one, or the project was made with new)",
+            "declined at adopt",
+        ),
+    ],
+)
+def test_exclude_outcome_line_reads_the_team_line(outcome, before, has, lacks):
+    """Review Minors 1 and 3: the by-hand paths come from the team's real line, and a file without a top-level
+    exclude never reads "declined at adopt"."""
+    line = sc.exclude_outcome_line(
+        outcome, "dbt", [DEPS], before=before, after=before, owned=["scaffold.mk", DEPS]
+    )
     assert has in line
     assert lacks not in line
 
@@ -5408,7 +5691,7 @@ def test_update_answers_refuses_an_answer_outside_the_billed_tier(
     assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 2
     assert (
         "dbt_projects: the --answers change mode takes only the billed-tier and"
-        " platform answers in this release (and dbt_adapter, dbt_adapter_version)"
+        " platform answers in this release (and dbt_adapter, dbt_adapter_version, dbt_lint_hook)"
         in capsys.readouterr().err
     )
     assert _git_out(p, "branch", "--show-current") == "main"
@@ -6005,3 +6288,464 @@ def test_the_second_fabric_turn_on_supersedes_the_earlier_records(
     )
     first = sc.warehouse_record(FABRIC_RECORD_ANSWERS, "0002", "2026-11-16")
     assert "**Supersedes:** —" in first  # sibling: the first record supersedes none
+
+
+# --- v0.6.0 group A: adopt fits an existing repository (Hardening 34, 35 and 14) ---
+
+PR_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
+
+
+@pytest.mark.parametrize(
+    ("files", "want"),
+    [
+        ({"docs/pull_request_template.md": "x\n"}, ["docs/pull_request_template.md"]),
+        ({"pull_request_template.md": "x\n"}, ["pull_request_template.md"]),
+        ({"PULL_REQUEST_TEMPLATE.md": "x\n"}, ["PULL_REQUEST_TEMPLATE.md"]),
+        ({"docs/PULL_REQUEST_TEMPLATE.md": "x\n"}, ["docs/PULL_REQUEST_TEMPLATE.md"]),
+        (
+            {".github/pull_request_template.md": "x\n"},
+            [".github/pull_request_template.md"],
+        ),
+        ({"docs/Pull_Request_Template.md": "x\n"}, ["docs/Pull_Request_Template.md"]),
+        ({"docs/pull_request_template.txt": "x\n"}, ["docs/pull_request_template.txt"]),
+        ({"PULL_REQUEST_TEMPLATE": "x\n"}, ["PULL_REQUEST_TEMPLATE"]),
+        ({".github/pull_request_template.rst": "x\n"}, []),
+        (
+            {".github/PULL_REQUEST_TEMPLATE/feature.md": "x\n"},
+            [".github/PULL_REQUEST_TEMPLATE/"],
+        ),
+        ({"docs/pull_request_template/a.md": "x\n"}, ["docs/pull_request_template/"]),
+        # the managed path itself: the scaffold adds its block there, as before
+        ({PR_PATH: "x\n"}, []),
+        ({"docs/other.md": "x\n", "src/pull_request_template.md": "x\n"}, []),
+    ],
+)
+def test_team_pr_templates_finds_each_place_github_reads(tmp_path, files, want):
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    assert sc.team_pr_templates(tmp_path) == want
+
+
+def test_team_pr_templates_lists_every_team_template(tmp_path):
+    for rel in ("docs/pull_request_template.md", "pull_request_template.md"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x\n")
+    assert sc.team_pr_templates(tmp_path) == [
+        "pull_request_template.md",
+        "docs/pull_request_template.md",
+    ]
+    assert sc.team_pr_templates(tmp_path / "missing") == []
+
+
+def test_a_render_without_the_pr_template_block_keeps_the_answer(tmp_path):
+    """The answer is stored, so a later update renders the same: no block source, so sync adds no template."""
+    p = render(tmp_path / "p", sync=True, packs=[], pr_template_block=False)
+    assert not (p / PR_PATH).exists()
+    assert not (p / "scripts/scaffold/blocks/PULL_REQUEST_TEMPLATE.md.blocks").exists()
+    assert (p / "scripts/scaffold/blocks/Makefile.blocks").is_file()  # presence sibling
+    recorded = yaml.safe_load((p / ".copier-answers.scaffold.yml").read_text())
+    assert recorded["pr_template_block"] is False
+    about = (p / "docs/scaffold/about.md").read_text()
+    assert f"`{PR_PATH}`" not in about
+    default = render(tmp_path / "d", sync=True, packs=[])
+    assert (
+        "Scaffold checklist" in (default / PR_PATH).read_text()
+    )  # sibling: default on
+    assert (
+        yaml.safe_load((default / ".copier-answers.scaffold.yml").read_text())[
+            "pr_template_block"
+        ]
+        is True
+    )
+
+
+def test_adopt_skips_the_pr_template_block_when_the_team_keeps_its_own(
+    tmp_path, offline_preview, copier_data, capsys
+):
+    repo = _team_repo(
+        tmp_path,
+        {"README.md": "# team\n", "docs/pull_request_template.md": "## Team\n"},
+    )
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    assert copier_data[0]["pr_template_block"] is False
+    out = capsys.readouterr().out
+    assert f"block  create file    {PR_PATH}" not in out
+    assert (
+        f"block  skip           {PR_PATH} [scaffold:core]: the team template"
+        " `docs/pull_request_template.md` stays the one GitHub shows"
+    ) in out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert (
+        "- Pull request template: the team keeps its own (`docs/pull_request_template.md`)."
+        " GitHub shows one template only, so the scaffold adds no"
+        f" `{PR_PATH}` and no `scaffold:core` checklist block."
+    ) in record
+
+
+def test_adopt_keeps_the_pr_template_block_without_a_team_template(
+    tmp_path, offline_preview, copier_data, capsys
+):
+    repo = _team_repo(tmp_path, {"README.md": "# team\n", PR_PATH: "## Team\n"})
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    assert (
+        "pr_template_block" not in copier_data[0]
+    )  # the default (true) renders the block
+    assert f"block  insert         {PR_PATH} [scaffold:core]" in capsys.readouterr().out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "Pull request template" not in record
+
+
+def test_adopt_takes_an_explicit_pr_template_answer(
+    tmp_path, offline_preview, copier_data
+):
+    repo = _team_repo(
+        tmp_path,
+        {"README.md": "# team\n", "docs/pull_request_template.md": "## Team\n"},
+    )
+    assert sc.adopt({**ADOPT, "pr_template_block": True}, repo, "HEAD", str(REPO)) == 0
+    assert copier_data[0]["pr_template_block"] is True
+
+
+def test_detect_prints_the_team_pr_templates(tmp_path, capsys):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/pull_request_template.md").write_text("x\n")
+    assert sc.main(["detect", "--dest", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["pr_templates"] == [
+        "docs/pull_request_template.md"
+    ]
+
+
+@pytest.mark.parametrize("key", ["pr_template_block", "dbt_lint_hook"])
+def test_validate_refuses_a_detected_answer_that_is_not_a_bool(key):
+    answers = {**OK, "packs": ["dbt"], **DBT_ANSWERS} if key == "dbt_lint_hook" else OK
+    assert f"{key} must be true or false" in sc.validate({**answers, key: "no"})
+    assert sc.validate({**answers, key: False}) == []  # sibling
+
+
+SQLFLUFF_PC = (
+    "repos:\n  - repo: https://github.com/sqlfluff/sqlfluff\n    rev: 3.4.0\n    hooks:\n"
+    "      - id: sqlfluff-fix\n      - id: sqlfluff-lint\n"
+)
+
+
+def test_team_sqlfluff_hooks_reads_the_team_hooks_only(tmp_path):
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        SQLFLUFF_PC
+        + "  # >>> scaffold:dbt >>>\n  - repo: local\n    hooks:\n      - id: sqlfluff-scaffold\n"
+        "  # <<< scaffold:dbt <<<\n"
+    )
+    assert sc.team_sqlfluff_hooks(tmp_path) == ["sqlfluff-fix", "sqlfluff-lint"]
+    (tmp_path / ".pre-commit-config.yaml").write_text(TEAM_PC)
+    assert sc.team_sqlfluff_hooks(tmp_path) == []  # sibling: black is no sqlfluff hook
+
+
+def test_a_dbt_render_without_the_lint_hook_keeps_the_answer(tmp_path):
+    p = render(tmp_path / "p", sync=True, **DBT_ANSWERS, dbt_lint_hook=False)
+    pc = (p / ".pre-commit-config.yaml").read_text()
+    assert "scaffold-dbt-lint" not in pc
+    assert "# >>> scaffold:dbt >>>" in pc  # the block stays, with a comment only
+    assert "the team's own sqlfluff hook" in pc
+    recorded = yaml.safe_load((p / ".copier-answers.scaffold.yml").read_text())
+    assert recorded["dbt_lint_hook"] is False
+    assert "scaffold-dbt-lint:" in (p / "scaffold.mk").read_text()  # the gate stays
+    default = render(tmp_path / "d", sync=True, **DBT_ANSWERS)
+    assert "id: scaffold-dbt-lint" in (default / ".pre-commit-config.yaml").read_text()
+
+
+def test_adopt_skips_the_lint_hook_for_a_sqlfluff_team(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, _ = _adopt_with_dbt(
+        tmp_path,
+        monkeypatch,
+        files={**DBT_FILES, ".pre-commit-config.yaml": SQLFLUFF_PC},
+    )
+    assert rc == 0
+    assert copier_data[0]["dbt_lint_hook"] is False
+    assert sc.validate(copier_data[0]) == []
+    out = capsys.readouterr().out
+    assert (
+        "hook   skip           scaffold-dbt-lint [scaffold:dbt]: the team hooks"
+        " sqlfluff-fix, sqlfluff-lint run sqlfluff already"
+    ) in out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert (
+        "- Commit hook `scaffold-dbt-lint`: not added. The team's pre-commit config runs sqlfluff"
+        " already (`sqlfluff-fix`, `sqlfluff-lint`), so each commit lints its SQL once."
+        " The lint gate `make scaffold-dbt-lint` stays."
+    ) in record
+
+
+def test_adopt_keeps_the_lint_hook_without_a_team_sqlfluff_hook(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, _ = _adopt_with_dbt(tmp_path, monkeypatch)
+    assert rc == 0
+    assert "dbt_lint_hook" not in copier_data[0]
+    assert "scaffold-dbt-lint [scaffold:dbt]" not in capsys.readouterr().out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "Commit hook" not in record
+
+
+WORKFLOW = "on: push\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n{steps}"
+
+
+def _workflow(*runs: str) -> str:
+    steps = "".join(
+        "      - run: |\n" + "".join(f"          {ln}\n" for ln in r.splitlines())
+        for r in runs
+    )
+    return WORKFLOW.format(steps=steps or "      - uses: actions/checkout@v4\n")
+
+
+def test_dbt_ci_workflows_lists_the_team_workflows_that_run_dbt(tmp_path):
+    wf = tmp_path / ".github/workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text(
+        _workflow("dbt deps\ndbt build --target ci", "uv run dbt --no-use-colors test")
+    )
+    (wf / "cd.yaml").write_text(_workflow("make deploy"))
+    (wf / "ops.yml").write_text(
+        _workflow("dbt run-operation stage_external_sources", "dbt docs generate")
+    )
+    (wf / "notes.yml").write_text(_workflow("echo ok") + "# dbt build runs elsewhere\n")
+    (wf / "scaffold-ci.yml").write_text(_workflow("dbt build"))
+    (wf / "broken.yml").write_text("jobs: [\n")
+    (tmp_path / "Makefile").write_text(
+        "deploy: build\n\techo deployed\n\nbuild:\n\tuv run dbt run --target prod\n"
+    )
+    assert sc.dbt_ci_workflows(tmp_path) == {
+        ".github/workflows/cd.yaml": ["make deploy (runs dbt run)"],
+        ".github/workflows/ci.yml": ["dbt build", "dbt test"],
+    }
+    assert sc.dbt_ci_workflows(tmp_path / "missing") == {}
+
+
+def test_dbt_ci_workflows_follows_a_recursive_make(tmp_path):
+    wf = tmp_path / ".github/workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text(_workflow("make -j2 ci"))
+    (tmp_path / "Makefile").write_text("ci:\n\t$(MAKE) test\n\ntest:\n\tdbt test\n")
+    assert sc.dbt_ci_workflows(tmp_path) == {
+        ".github/workflows/ci.yml": ["make ci (runs dbt test)"]
+    }
+
+
+def test_adopt_lists_the_team_workflows_that_run_dbt(
+    tmp_path, offline_preview, copier_data, monkeypatch, capsys
+):
+    repo, rc, _ = _adopt_with_dbt(
+        tmp_path,
+        monkeypatch,
+        files={**DBT_FILES, ".github/workflows/ci.yml": _workflow("dbt build")},
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert (
+        "ci     keep           .github/workflows/ci.yml (dbt build): scaffold-ci runs no dbt build, run"
+        " or test, so this workflow stays the team's build and test of the data"
+    ) in out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert (
+        "- Team workflows that run dbt: `scaffold-ci` runs no `dbt build`, `run` or `test`. It parses,"
+        " lints and runs dbt-bouncer. So these workflows stay the team's build and test of the data."
+        "\n  - `.github/workflows/ci.yml`: `dbt build`\n"
+    ) in record
+    assert "decides whether both" not in record  # nothing in scaffold-ci replaces them
+
+
+def test_a_core_adopt_names_no_dbt_workflow(
+    tmp_path, offline_preview, copier_data, capsys
+):
+    """Pack leakage: without the dbt pack, the plan and the record do not mention dbt."""
+    repo = _team_repo(
+        tmp_path,
+        {"README.md": "# team\n", ".github/workflows/ci.yml": _workflow("dbt build")},
+    )
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO)) == 0
+    assert "ci     keep" not in capsys.readouterr().out
+    record = (repo / "docs/decisions/0001-adopt-project-scaffold.md").read_text()
+    assert "dbt" not in record
+
+
+def test_detect_prints_the_sqlfluff_hooks_and_the_dbt_workflows(tmp_path, capsys):
+    _dbt_repo(tmp_path, precommit=SQLFLUFF_PC)
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text(_workflow("dbt build"))
+    assert sc.main(["detect", "--dest", str(tmp_path)]) == 0
+    dbt = json.loads(capsys.readouterr().out)["dbt"]
+    assert dbt["sqlfluff_hooks"] == ["sqlfluff-fix", "sqlfluff-lint"]
+    assert dbt["ci_workflows"] == {".github/workflows/ci.yml": ["dbt build"]}
+
+
+# --- v0.6.0 group A fix round (review 2026-11-17: I1-I3, Minors) ---
+
+
+def _ci_dbt(answers: dict) -> dict:
+    return {
+        "dbt_projects": ["."],
+        "sources": {},
+        "baselines": {".": 0},
+        "sqlfluff_hooks": [],
+        "ci_workflows": {".github/workflows/ci.yml": ["dbt build"]},
+    }
+
+
+def test_the_billed_tier_names_the_warehouse_build_as_the_overlap():
+    """I1: only the billed tier builds models, so only then does the team decide about two builds."""
+    answers = {**ADOPT, **BILLED_ANSWERS}
+    lines = sc.dbt_record_lines(answers, _ci_dbt(answers))
+    text = "\n".join(lines)
+    assert (
+        "- Team workflows that run dbt: `scaffold-ci` runs no `dbt build`, `run` or `test`. It parses,"
+        " lints and runs dbt-bouncer. `scaffold-dbt-warehouse` also builds and tests the changed models of"
+        " each pull request, and each build bills. The team decides whether both builds stay."
+    ) in text
+    plan = sc.detection_plan(answers, _ci_dbt(answers))
+    assert (
+        "ci     next to        .github/workflows/ci.yml (dbt build): scaffold-dbt-warehouse also builds"
+        " each pull request. The team decides whether both builds stay"
+    ) in plan
+    free = sc.dbt_record_lines({**ADOPT, **DBT_ANSWERS}, _ci_dbt({}))
+    assert "scaffold-dbt-warehouse" not in "\n".join(free)  # sibling: no billed tier
+
+
+def _team_sqlfluff_and_ci(p: Path) -> None:
+    with (p / ".pre-commit-config.yaml").open("a") as f:
+        f.write(
+            "  - repo: https://github.com/sqlfluff/sqlfluff\n    rev: 3.4.0\n    hooks:\n"
+            "      - id: sqlfluff-fix\n"
+        )
+    (p / ".github/workflows/ci.yml").write_text(_workflow("dbt build"))
+    (p / ".scaffold").mkdir(exist_ok=True)
+    (p / ".scaffold/guard.baseline").write_text("")
+    subprocess.run([*G, "add", "-A"], cwd=p, check=True)
+    subprocess.run([*G, "commit", "-qm", "team sqlfluff and ci"], cwd=p, check=True)
+
+
+def test_add_pack_skips_the_lint_hook_for_a_sqlfluff_team(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """I2: add-pack is the other way to the dbt pack. It runs the sqlfluff and CI detections as adopt does."""
+    p, calls = _add_pack_run(tmp_path, monkeypatch)
+    _team_sqlfluff_and_ci(p)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert (
+        "hook   skip           scaffold-dbt-lint [scaffold:dbt]: the team hook sqlfluff-fix runs sqlfluff"
+        " already"
+    ) in out
+    assert "ci     keep           .github/workflows/ci.yml (dbt build)" in out
+    assert "--data dbt_lint_hook=False" in out
+    assert (
+        "block  skip" not in out
+    )  # the pull request template stays an adopt-only detection
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=False) == 0
+    assert "dbt_lint_hook=False" in calls[0]
+    [record] = (p / "docs/decisions").glob("*-scaffold-add-pack-dbt.md")
+    text = record.read_text()
+    assert "- Commit hook `scaffold-dbt-lint`: not added." in text
+    assert "  - `.github/workflows/ci.yml`: `dbt build`" in text
+
+
+def test_add_pack_keeps_the_lint_hook_without_a_team_sqlfluff_hook(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    p, _ = _add_pack_run(tmp_path, monkeypatch)
+    assert sc.add_pack(p, "dbt", PACK_ANSWERS, "HEAD", dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "dbt_lint_hook" not in out and "scaffold-dbt-lint [scaffold:dbt]" not in out
+
+
+def test_update_answers_switches_the_lint_hook_off(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """I3: a project adopted before v0.6.0 switches with the change mode. copier gets the answer, and the
+    sync rewrites the scaffold:dbt block from the new source (no hook)."""
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    af = tmp_path / "change.json"
+    af.write_text(json.dumps({"dbt_lint_hook": False}))
+    argv = ["update", "--dest", str(p), "--ref", "HEAD", "--answers", str(af)]
+    assert sc.main([*argv, "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "--data dbt_lint_hook=False" in out
+    assert (
+        "hook   skip           scaffold-dbt-lint [scaffold:dbt]: dbt_lint_hook is false. The lint gate"
+        " make scaffold-dbt-lint stays"
+    ) in out
+    assert "scaffold-add-pack" not in out  # no one-time pack step
+
+
+def test_the_detected_answers_are_never_asked():
+    """Minor 1: `ask: false` keeps an interactive copier copy quiet and still stores the answer."""
+    core = load_yaml_docs(REPO / "copier.yml")[0]["pr_template_block"]
+    dbt = load_yaml_docs(REPO / "template/packs/dbt/questions.yml")[0]["dbt_lint_hook"]
+    assert core.get("ask") is False and dbt.get("ask") is False
+    assert (
+        "when" not in core and "'dbt' in packs" in dbt["when"]
+    )  # stored: no when false
+
+
+@pytest.mark.parametrize(
+    ("templates", "fragment", "absent"),
+    [
+        (
+            [".github/PULL_REQUEST_TEMPLATE/"],
+            (
+                "the team keeps its own templates (`.github/PULL_REQUEST_TEMPLATE/`), chosen with the"
+                " `template` query parameter"
+            ),
+            "GitHub shows one template only",
+        ),
+        (
+            ["docs/pull_request_template.md"],
+            "GitHub shows one template only",
+            "query parameter",
+        ),
+    ],
+)
+def test_the_record_words_the_folder_form_apart(templates, fragment, absent):
+    """Minor 3: GitHub's docs say a folder template is chosen by query parameter, not that one template wins."""
+    [line] = sc.pr_template_record_lines({"pr_template_block": False}, templates)
+    assert fragment in line and absent not in line
+
+
+def test_the_record_names_the_other_templates_when_the_block_stays():
+    """Minor 4: a file at the managed path gets the block, and the record names the team's other templates."""
+    [line] = sc.pr_template_record_lines({}, ["docs/pull_request_template.md"])
+    assert line == (
+        "- Pull request template: the scaffold block is in `.github/PULL_REQUEST_TEMPLATE.md`. The team also"
+        " keeps `docs/pull_request_template.md`. The team checks which template GitHub shows."
+    )
+    assert sc.pr_template_record_lines({}, []) == []  # sibling
+
+
+@pytest.mark.parametrize(
+    ("run", "want"),
+    [
+        ("dbt --log-format json build", ["dbt build"]),
+        ("dbt \\\n  --no-use-colors \\\n  test", ["dbt test"]),
+        ("dbt ls --resource-type test", []),
+        # v0.6.0 group A review: a flag without a value never takes the next word as its value
+        ("dbt --quiet ls --resource-type test", []),
+        ("dbt -q --no-use-colors ls --select test", []),
+        ("dbt -t prod --log-level=warn run", ["dbt run"]),
+        ("dbt --target test build", ["dbt build"]),
+    ],
+)
+def test_dbt_ci_workflows_reads_flag_values_and_continuations(tmp_path, run, want):
+    """Minor 6: a global flag with its own value, and a backslash line continuation."""
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text(_workflow(run))
+    got = sc.dbt_ci_workflows(tmp_path)
+    assert got == ({".github/workflows/ci.yml": want} if want else {})
+
+
+def test_dbt_ci_workflows_follows_a_braced_make(tmp_path):
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text(_workflow("make ci"))
+    (tmp_path / "Makefile").write_text("ci:\n\t${MAKE} test\n\ntest:\n\tdbt test\n")
+    assert sc.dbt_ci_workflows(tmp_path) == {
+        ".github/workflows/ci.yml": ["make ci (runs dbt test)"]
+    }

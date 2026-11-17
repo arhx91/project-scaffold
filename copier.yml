@@ -113,6 +113,16 @@ base_branch:
   # block scalar keeps YAML from reading the backslashes; Jinja turns `\\Z` into `\Z`.
   validator: >-
     {% if not (base_branch | regex_search('^[A-Za-z0-9][A-Za-z0-9._/-]*\\Z')) or '..' in base_branch or '//' in base_branch or base_branch.endswith(('/', '.', '.lock')) %}base_branch must be a branch name: letters, digits and . _ / -, starting with a letter or digit, without '..' or '//', and not ending in '/', '.' or '.lock'{% endif %}
+# v0.6.0 (Hardening 34): scripts/scaffold.py adopt answers false when the team keeps its own pull request template in
+# another place GitHub reads (docs/, the root, another case, a PULL_REQUEST_TEMPLATE/ folder). GitHub shows one
+# template, so the block source is then not rendered and sync_blocks creates no second template. The answer is
+# stored, so an update keeps the choice.
+pr_template_block:
+  type: bool
+  default: true
+  help: Add the scaffold checklist block to .github/PULL_REQUEST_TEMPLATE.md. Answer no when the team keeps its own pull request template in another place
+  # never asked: adopt detects it. copier 9.19.1 still stores the answer (9.18.2 ignores the key)
+  ask: false
 # Computed, never asked or stored. Must NOT start with `_`: copier treats `_` keys as settings and renders
 # them empty, which would silently disable every task (spec §1.5, decision 0002 P4). Relies on copier's
 # private temp-dir prefix, so copier stays exact-pinned. No path separator: the prefix is on the basename.
