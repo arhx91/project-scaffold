@@ -118,7 +118,7 @@ fabric_sql_host:
 fabric_query_timeout:
   type: int
   default: 1200
-  help: "The most seconds one CI statement can run (default 1200, at most 1200). A longer statement stops"
+  help: "The most seconds one dbt statement of the CI profile can run (default 1200, at most 1200). A longer statement stops"
   when: "{{ 'dbt' in packs and dbt_billed_tier and dbt_adapter == 'fabric' }}"
   validator: >-
     {% if dbt_billed_tier and dbt_adapter == 'fabric' and (fabric_query_timeout < 1 or fabric_query_timeout > 1200) %}fabric_query_timeout must be between 1 and 1200 seconds{% endif %}

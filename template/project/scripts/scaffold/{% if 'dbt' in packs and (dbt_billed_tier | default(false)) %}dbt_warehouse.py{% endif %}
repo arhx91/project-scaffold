@@ -123,7 +123,8 @@ def fabric_login(env: Mapping[str, str]) -> str:
     """The login of the profile and of the client, one rule for both (design §6.3). A GitHub job with an OIDC token
     (ACTIONS_ID_TOKEN_REQUEST_URL) logs in as the CI app: workload_identity. Every other run uses the az session:
     CLI. That covers the scaffold-ci job, which sets GITHUB_ACTIONS but has no token. A job with a token never falls
-    back to CLI: without the Fabric variables it stops."""
+    back to CLI: without the Fabric variables it stops. Build, cleanup and sweep use this rule. The guard does not:
+    it only parses, so it always writes CLI (Hardening 27)."""
     if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip():
         return "CLI"
     if missing := [v for v in FABRIC_VARS if not env.get(v, "").strip()]:
@@ -135,16 +136,18 @@ def fabric_login(env: Mapping[str, str]) -> str:
     return "workload_identity"
 
 
-def _fabric_output(w: WConfig, database: str, schema: str) -> dict:
-    # findings R8: always set host. Without it, dbt-fabric looks up the workspace and takes its first warehouse
+def _fabric_output(w: WConfig, database: str, schema: str, parse_only: bool = False) -> dict:
+    # findings R8: always set host. Without it, dbt-fabric looks up the workspace and takes its first warehouse.
+    # query_timeout is the cost limit: each dbt statement of the CI profile stops after this many seconds.
+    # Hardening 27: a parse-only profile (the guard) never connects, so it needs no login and no Fabric variables
     out = {
         "type": "fabric",
         "host": w.sql_host,
         "database": database,
         "schema": schema,
         "threads": THREADS,
-        "query_timeout": w.query_timeout,  # the cost limit: each CI statement stops after this many seconds
-        "authentication": fabric_login(os.environ),
+        "query_timeout": w.query_timeout,
+        "authentication": "CLI" if parse_only else fabric_login(os.environ),
     }
     if out["authentication"] == "workload_identity":
         # vendor facts §2: env_var() calls, resolved by dbt at run time. The file never holds a token or an id
@@ -161,7 +164,7 @@ def _fabric_output(w: WConfig, database: str, schema: str) -> dict:
 class Adapter:
     """The parts of the billed tier that differ per warehouse (decision B4). A later adapter adds one entry."""
 
-    output: Callable[[WConfig, str, str], dict]  # one profile output for (database, schema)
+    output: Callable[[WConfig, str, str, bool], dict]  # one profile output for (database, schema, parse_only)
     ci_database: Callable[[WConfig], str]  # the database name dbt reports for the CI relations
     connect: Callable[[WConfig], object]  # the warehouse client of Task 2
     cost_errors: Callable[[Any, WConfig, str, Path], list[str]]  # (cfg, w, proj, profiles): the cost limit check
@@ -174,7 +177,7 @@ class Adapter:
 ADAPTERS: dict[str, Adapter] = {
     # the lambdas look the functions up at call time, so a test can replace one
     "bigquery": Adapter(
-        output=lambda w, d, s: _bigquery_output(w, d, s),
+        output=lambda w, d, s, p: _bigquery_output(w, d, s),  # one profile for parse and build
         ci_database=lambda w: w.ci_database,
         connect=lambda w: BigQueryWarehouse(w),
         cost_errors=lambda cfg, w, proj, profiles: _bigquery_cost_errors(cfg, w, proj, profiles),
@@ -184,7 +187,7 @@ ADAPTERS: dict[str, Adapter] = {
         clone=True,
     ),
     "duckdb": Adapter(
-        output=lambda w, d, s: _duckdb_output(w, d, s),
+        output=lambda w, d, s, p: _duckdb_output(w, d, s),
         ci_database=lambda w: Path(w.ci_database).stem,
         connect=lambda w: DuckDBWarehouse(w.ci_database),
         cost_errors=lambda cfg, w, proj, profiles: [],
@@ -194,7 +197,7 @@ ADAPTERS: dict[str, Adapter] = {
         clone=True,
     ),
     "fabric": Adapter(
-        output=lambda w, d, s: _fabric_output(w, d, s),
+        output=lambda w, d, s, p: _fabric_output(w, d, s, p),
         ci_database=lambda w: w.ci_database,
         connect=lambda w: FabricWarehouse(w),
         cost_errors=lambda cfg, w, proj, profiles: _fabric_cost_errors(cfg, w, proj, profiles),
@@ -230,24 +233,31 @@ DENY_DOC = "apply the DENY in docs/packs/dbt.md (section 'The CI identity on Fab
 CI_ONLY = "The Fabric build runs only in CI: a developer login has no DENY."
 
 
-def _risk_records(root: Path, commit: str, folder: str) -> list[tuple[int, str]]:
-    """(number, path) of each Fabric CI risk record at the commit `commit`. A git error or a record without a number
-    stops the run."""
+def _records(root: Path, commit: str, folder: str, suffix: str, kind: str) -> list[tuple[int, str]]:
+    """(number, path) of each record whose name ends in `suffix` at the commit `commit`. The newest record is the
+    max: the highest number, as a number, so 10000 comes after 9999 (Hardening 28). A git error or a record without
+    a number stops the run. `kind` names the records in the messages, for example `risk` or `egress`."""
     r = _git(root, "ls-tree", "-z", "--name-only", commit, "--", f"{folder}/" if folder else ".")
     if r.returncode:
-        raise gates.GateError(f"cannot list the risk records at {commit[:12]}: {r.stderr.strip()}")
+        raise gates.GateError(f"cannot list the {kind} records at {commit[:12]}: {r.stderr.strip()}")
     numbered = []
-    for path in (n for n in r.stdout.split("\0") if n.rsplit("/", 1)[-1].endswith(RISK_SUFFIX)):
+    for path in (n for n in r.stdout.split("\0") if n.rsplit("/", 1)[-1].endswith(suffix)):
         if not (m := RECORD_NUMBER.match(path.rsplit("/", 1)[-1])):
-            raise gates.GateError(f"the risk record {path} has no record number: name it NNNN{RISK_SUFFIX}")
+            raise gates.GateError(f"the {kind} record {path} has no record number: name it NNNN{suffix}")
         numbered.append((int(m[1]), path))
     return numbered
 
 
+def _risk_records(root: Path, commit: str, folder: str) -> list[tuple[int, str]]:
+    """(number, path) of each Fabric CI risk record at the commit `commit`."""
+    return _records(root, commit, folder, RISK_SUFFIX, "risk")
+
+
 def risk_record_status(root: Path, base: str, decisions_dir: str) -> tuple[str, str]:
-    """D7: (status, path) of the newest Fabric CI risk record at the commit `base`, never at HEAD or in the working
-    tree. The newest record has the highest number. A git error, no record or an odd status line stops the run.
-    HEAD only picks the stop message: on the pull request that turns the tier on, the record is at HEAD only."""
+    """D7: (status, path) of the newest Fabric CI risk record at the commit `base`. The status always comes from
+    `base`, never from HEAD or the working tree. The newest record has the highest number. A git error, no record
+    or an odd status line stops the run. When `base` holds no record, HEAD picks the stop message, and nothing else:
+    on the pull request of the first turn-on, the record is at HEAD only."""
     folder = decisions_dir.strip().strip("/")
     numbered = _risk_records(root, base, folder)
     if not numbered:
@@ -351,8 +361,9 @@ def _slug(proj: str) -> str:
     return "root" if proj == "." else proj.replace("/", "__")
 
 
-def write_warehouse_profiles(root: Path, cfg, w: WConfig, proj: str, pr: str) -> Path:
-    """Two outputs per project: prod (the deferred state) and ci (the pull request's schemas, the default target)."""
+def write_warehouse_profiles(root: Path, cfg, w: WConfig, proj: str, pr: str, parse_only: bool = False) -> Path:
+    """Two outputs per project: prod (the deferred state) and ci (the pull request's schemas, the default target).
+    `parse_only`: the profile only parses and never connects (the guard)."""
     adapter = adapter_for(cfg)
     prod = w.prod_targets[proj]
     name = str(gates._dbt_project(root, proj).get("profile"))
@@ -360,8 +371,8 @@ def write_warehouse_profiles(root: Path, cfg, w: WConfig, proj: str, pr: str) ->
         name: {
             "target": "ci",
             "outputs": {
-                "prod": adapter.output(w, prod["database"], prod["schema"]),
-                "ci": adapter.output(w, adapter.ci_database(w), ci_schema(w, proj, pr)),
+                "prod": adapter.output(w, prod["database"], prod["schema"], parse_only),
+                "ci": adapter.output(w, adapter.ci_database(w), ci_schema(w, proj, pr), parse_only),
             },
         }
     }
@@ -662,16 +673,17 @@ def with_owner(entries: list[dict], member: str) -> list[dict] | None:
     return None if owner in entries else [*entries, owner]
 
 
-def _prepare(root: Path, cfg, w: WConfig, pr: str, errors: list[str]) -> dict[str, Path]:
+def _prepare(root: Path, cfg, w: WConfig, pr: str, errors: list[str], parse_only: bool = False) -> dict[str, Path]:
     """The profiles of every project that has a production target and a cost limit, in dependency order. The
-    problems of the other projects go to errors. A30, A24: guard and build check the cost limit before any dbt call."""
+    problems of the other projects go to errors. A30, A24: guard and build check the cost limit before any dbt call.
+    `parse_only`: the guard's profiles, which never connect."""
     profiles: dict[str, Path] = {}
     for proj in gates.project_order(root, cfg.projects):
         if proj not in w.prod_targets:
             errors.append(_no_target(proj))
             continue
         try:
-            folder = write_warehouse_profiles(root, cfg, w, proj, pr)
+            folder = write_warehouse_profiles(root, cfg, w, proj, pr, parse_only)
         except gates.GateError as e:
             errors.append(_project_error(proj, e))
             continue
@@ -698,23 +710,20 @@ def _record_adapter(text: str) -> str:
 
 
 def _egress_errors(root: Path, cfg, w: WConfig) -> list[str]:
-    """P5: the newest egress record at HEAD must be for the current adapter. copier update can change dbt_adapter
-    without scaffold.py, so no new record names the new warehouse. No record at HEAD passes: scaffold.py writes one
-    when the tier turns on. A repository without a commit (an unborn HEAD) passes too. Every other git error stops
-    the run, also a HEAD that names a missing object: rev-parse does not peel HEAD, so ls-tree reports that."""
+    """P5: the newest egress record at HEAD (the highest number) must be for the current adapter. copier update can
+    change dbt_adapter without scaffold.py, so no new record names the new warehouse. No record at HEAD passes:
+    scaffold.py writes one when the tier turns on. A repository without a commit (an unborn HEAD) passes too. Every
+    other git error stops the run, also a HEAD that names a missing object: rev-parse does not peel HEAD, so ls-tree
+    reports that. A record without a number stops the run too, as a risk record does."""
     if _git(root, "rev-parse", "--verify", "--quiet", "HEAD").returncode:
         repo = _git(root, "rev-parse", "--git-dir")
         if repo.returncode:
             raise gates.GateError(f"cannot list the egress records at HEAD: {repo.stderr.strip()}")
         return []  # no commit yet: nothing is recorded at HEAD
-    folder = w.decisions_dir.strip().strip("/")
-    r = _git(root, "ls-tree", "-z", "--name-only", "HEAD", "--", f"{folder}/" if folder else ".")
-    if r.returncode:
-        raise gates.GateError(f"cannot list the egress records at HEAD: {r.stderr.strip()}")
-    records = sorted(n for n in r.stdout.split("\0") if n.rsplit("/", 1)[-1].endswith(EGRESS_SUFFIX))
+    records = _records(root, "HEAD", w.decisions_dir.strip().strip("/"), EGRESS_SUFFIX, "egress")
     if not records:
         return []
-    newest = records[-1]
+    newest = max(records)[1]  # Hardening 28: by number, as risk_record_status
     shown = _git(root, "show", f"HEAD:{newest}")
     if shown.returncode:
         raise gates.GateError(f"cannot read the egress record {newest} at HEAD: {shown.stderr.strip()}")
@@ -766,7 +775,8 @@ def guard(root: Path, cfg, w: WConfig, run=gates.RUN) -> list[str]:
             else:
                 print(f"scaffold-dbt-guard: {proj}: skipped, because another project in this repository uses dbt mesh")
         return []
-    profiles = _head_deps(root, cfg, _prepare(root, cfg, w, GUARD_PR, errors), run, errors)
+    # Hardening 27: the guard only parses, so its profiles need no login (on Fabric: CLI, also in a job with a token)
+    profiles = _head_deps(root, cfg, _prepare(root, cfg, w, GUARD_PR, errors, parse_only=True), run, errors)
     states = base_states(root, cfg, profiles, "prod", run)
     for proj, folder in profiles.items():
         try:
@@ -1223,7 +1233,9 @@ def sweep(root: Path, cfg, w: WConfig, open_prs: set[str], connect=None) -> list
         pattern = re.compile(rf"^{re.escape(w.prod_targets[proj]['schema'])}_pr_([0-9]+)(?:_.*)?$")
         closed += [s for s in names if (m := pattern.match(s)) and m[1] not in open_prs]
     dropped, failed = _drop(client, database, sorted(set(closed)))
-    print(f"scaffold-dbt-sweep: dropped {len(dropped)} schema(s) of closed pull requests")
+    # Hardening 30: name each dropped schema, as cleanup does, so an audit of the sweep needs no warehouse read
+    listed = f": {', '.join(dropped)}" if dropped else ""
+    print(f"scaffold-dbt-sweep: dropped {len(dropped)} schema(s) of closed pull requests{listed}")
     return errors + failed
 
 

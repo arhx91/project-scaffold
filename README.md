@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.5.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.5.1) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -407,9 +407,15 @@ Adopt at v0.2.1 added no pack, so these lines cover only the owned files of a co
 
 The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_host`, `fabric_query_timeout`, `decisions_dir` and `duckdb_version`. They render with defaults for every adapter.
 
-- Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs the new keys. A half-applied update stops every dbt gate with `run the scaffold update to render it`. For example, a resolved conflict can drop a new line of `dbt.yml`.
+- Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating a v0.5.0 project with the billed tier
+
+- Each egress record must start with its number, for example `0007-scaffold-warehouse-egress.md`. From v0.5.1, a record without a number prefix stops the billed build and the guard `scaffold-dbt-guard`. This applies on BigQuery and on Fabric. The guard is one of the free gates of `scaffold-ci`, so the free gates stop too. The message is `the egress record <path> has no record number: name it NNNN-scaffold-warehouse-egress.md`. The scaffold always writes the number, so only a record that the team renamed by hand stops. Give it its number back.
+- The newest egress record is now the one with the highest number, as for the risk record. The two differ only from record 10000 on.
+- On Fabric, apply the lakehouse DENY on the SQL endpoint of each lakehouse in the workspace. See [The CI identity on Fabric](docs/packs/dbt.md#the-ci-identity-on-fabric). Records that v0.5.0 wrote do not name it, because the scaffold writes a record once.
 
 ## Ownership and extension points
 

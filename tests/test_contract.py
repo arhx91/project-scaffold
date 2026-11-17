@@ -989,6 +989,18 @@ def test_the_dbt_guide_deny_lists_every_name_of_the_deny_set():
     assert [n.strip().upper() for n in names.split(",")] == [n for n in deny_set]
 
 
+def test_the_dbt_guide_holds_the_lakehouse_deny_of_the_records():
+    """v0.5.1 review M1, M2: the egress record and the risk record name the lakehouse DENY in the words of the
+    guide. It names CREATE SCHEMA next to ALTER, as the warehouse set does, and it says that it is untested."""
+    text = _load_scaffold_py().LAKEHOUSE_DENY
+    assert (
+        "`DENY ALTER, CREATE SCHEMA, CREATE VIEW ON DATABASE::<lakehouse> TO [<CI app>]`"
+        in text
+    )
+    assert "The scaffold did not test a DENY on a lakehouse SQL endpoint." in text
+    assert text in _guide_section("The CI identity on Fabric")
+
+
 def test_the_duckdb_pin_matches_the_lock():
     """R-AC: every rendered DuckDB run installs pins.yml's duckdb_pin. The e2e harness reads the warehouse files
     with the DuckDB of this repository's uv.lock. So the two must be the same version."""
@@ -998,3 +1010,24 @@ def test_the_duckdb_pin_matches_the_lock():
     lock = tomllib.loads((REPO / "uv.lock").read_text())
     [locked] = [p["version"] for p in lock["package"] if p["name"] == "duckdb"]
     assert pin == locked
+
+
+def test_the_guide_names_the_warehouse_client_pins():
+    """Hardening 25: pins.yml holds the DuckDB and the two Fabric client versions. The guide's pins sentence and its
+    `uv run --with` sentence name the same versions, so a bump in pins.yml without the guide fails here."""
+    pins = yaml.safe_load((REPO / "template/pins.yml").read_text())
+    duck, mssql, azure = (
+        pins[k]["default"]
+        for k in ("duckdb_pin", "mssql_python_pin", "azure_identity_pin")
+    )
+    text = DBT_GUIDE.read_text()
+    [sentence] = [
+        ln for ln in text.splitlines() if ln.startswith("The scaffold pins are ")
+    ]
+    for name, pin in (
+        ("DuckDB", duck),
+        ("mssql-python", mssql),
+        ("azure-identity", azure),
+    ):
+        assert f"{name} {pin}" in sentence, name
+    assert f"--with 'mssql-python=={mssql}' --with 'azure-identity=={azure}'" in text
