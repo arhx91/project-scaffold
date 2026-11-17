@@ -63,6 +63,15 @@ sql_formatter_version:
   when: "{{ 'dbt' in packs }}"
   validator: >-
     {% if not (sql_formatter_version | regex_search('^\\d+\\.\\d+\\.\\d+\\Z')) %}sql_formatter_version must be an exact version X.Y.Z{% endif %}
+# v0.6.0 (Hardening 35): scripts/scaffold.py adopt answers false when the team's pre-commit config already has a hook
+# whose id starts with sqlfluff. The answer is stored, so an update keeps the choice. The lint gate stays.
+dbt_lint_hook:
+  type: bool
+  default: true
+  help: "Add the scaffold's sqlfluff commit hook scaffold-dbt-lint (sqlfluff teams only). Answer no when the team's pre-commit config already runs sqlfluff"
+  # never asked: adopt and add-pack detect it. copier 9.19.1 still stores the answer (9.18.2 ignores the key)
+  ask: false
+  when: "{{ 'dbt' in packs }}"
 # The billed tier (v0.4.0, spec §4). The validators mirror scripts/scaffold.py billed_errors (parity tests).
 # Each validator repeats its question's `when` condition: copier still validates a hidden question whose
 # key is in --data, and billed_errors skips that answer.

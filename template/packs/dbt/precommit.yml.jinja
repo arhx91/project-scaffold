@@ -1,4 +1,4 @@
-{%- if sql_formatter == 'sqlfluff' %}
+{%- if sql_formatter == 'sqlfluff' and dbt_lint_hook %}
   - repo: local
     hooks:
       # the same exact-pinned sqlfluff the lint gate runs (scripts/scaffold/dbt.yml): one pin source, and no
@@ -11,6 +11,8 @@
 {%- if '.' not in dbt_projects %}
         files: ^({% for p in dbt_projects %}{{ p | replace('.', '\\.') }}/{{ '|' if not loop.last }}{% endfor %})
 {%- endif %}
+{%- elif sql_formatter == 'sqlfluff' %}
+  # dbt: sqlfluff runs through the team's own sqlfluff hook, so the scaffold adds none (dbt_lint_hook: false)
 {%- else %}
   # dbt: sqlfmt formats through the team's own sqlfmt hook; the scaffold adds none
 {%- endif %}
