@@ -419,7 +419,7 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 
 An update alone keeps two old behaviours for a project adopted before v0.6.0. Both new answers default to true, so the update does not detect again.
 
-- A sqlfluff team still gets the scaffold's `scaffold-dbt-lint` commit hook next to its own sqlfluff hook, so each commit lints its SQL twice. To stop this, write `{"dbt_lint_hook": false}` to a file outside the repository. Run `scaffold.py update --dest . --answers <file> --dry-run`, then the same command without `--dry-run`. `/scaffold:update-project` does this for you. The run rewrites the `scaffold:dbt` block of `.pre-commit-config.yaml` without the hook. The lint gate `make scaffold-dbt-lint` stays.
+- A sqlfluff team still gets the scaffold's `scaffold-dbt-lint` commit hook next to its own sqlfluff hook, so each commit lints its SQL twice. To stop this, write `{"dbt_lint_hook": false}` to a file outside the repository. Run `scaffold.py update --dest . --answers <file> --dry-run`, then the same command without `--dry-run`. `/scaffold:update-project` does this for you. The run rewrites the `scaffold:dbt` block of `.pre-commit-config.yaml` without the hook. The dbt lint gate `scaffold-dbt-lint` stays.
 - A team that keeps its own pull request template in another place still has the scaffold's `.github/PULL_REQUEST_TEMPLATE.md`. GitHub shows one template only, so the team's template can stop showing. The change mode does not take this core answer. After the update to v0.6.0, run copier yourself on a clean tree:
 
   ```bash
