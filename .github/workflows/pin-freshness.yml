@@ -12,38 +12,15 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      issues: write  # opens, updates or closes the one pin-freshness issue
+      issues: write  # creates, edits, comments on, reopens or closes the one pin-freshness issue
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
       - run: uv sync --locked
-      - name: compare the pins with PyPI
-        id: check
-        shell: bash
-        run: |
-          rc=0
-          uv run python .github/scripts/pin_freshness.py > "$RUNNER_TEMP/report.md" || rc=$?
-          cat "$RUNNER_TEMP/report.md"
-          # exit 2 is an error (PyPI down, a pin that does not parse): fail the run, never report "current"
-          if [ "$rc" -ge 2 ]; then exit "$rc"; fi
-          if [ "$rc" = 1 ]; then echo "behind=true" >> "$GITHUB_OUTPUT"; else echo "behind=false" >> "$GITHUB_OUTPUT"; fi
-      - name: open, update or close the issue
-        shell: bash
+      # the script lists, creates, edits, comments on, reopens or closes the one issue (its docstring has the rules);
+      # a PyPI or pins.yml error exits 2 before the issue is touched
+      - name: compare the pins with PyPI and update the issue
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          BEHIND: ${{ steps.check.outputs.behind }}
-        run: |
-          title="Team pins in template/pins.yml are behind PyPI"
-          number=$(gh issue list --repo "$REPO" --state open --search "in:title pins.yml behind PyPI" \
-            --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
-          if [ "$BEHIND" = true ]; then
-            if [ -n "$number" ]; then
-              gh issue edit "$number" --repo "$REPO" --body-file "$RUNNER_TEMP/report.md"
-            else
-              gh issue create --repo "$REPO" --title "$title" --body-file "$RUNNER_TEMP/report.md"
-            fi
-          elif [ -n "$number" ]; then
-            gh issue close "$number" --repo "$REPO" --comment "Every watched team pin is current again."
-          fi
+        run: uv run python .github/scripts/pin_freshness.py --sync-issue
