@@ -173,6 +173,12 @@ def test_report_labels_and_orders_the_rows():
         for ln in table
     )
     assert out.rstrip().endswith("<!-- pin-freshness-signature: ruff_version=9.0 -->")
+    # the paragraph states the rules of decide(): only a pin that enters the set is news
+    assert (
+        "comments when one does (a pin falls behind, or its latest major.minor moves)"
+        in out
+    )
+    assert "it stays closed until a new pin falls behind." in out
 
 
 def test_the_signature_ignores_a_new_patch_and_a_0_0_x_bump():
