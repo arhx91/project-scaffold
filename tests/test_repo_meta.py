@@ -249,7 +249,8 @@ def test_make_lint_checks_the_line_length_of_template_scripts():
         (REPO / "Makefile").read_text().split("\nlint:\n", 1)[1].split("\ntest:", 1)[0]
     )
     assert (
-        "uv run ruff check $(wildcard scripts) template/project/scripts tests" in lint
+        "uv run ruff check $(wildcard scripts) .github/scripts template/project/scripts tests"
+        in lint
     )  # presence sibling
     assert (
         "uv run ruff check --line-length 120 --extend-select E501 template/project/scripts"

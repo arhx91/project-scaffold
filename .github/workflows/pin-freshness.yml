@@ -1,0 +1,26 @@
+name: pin-freshness
+# Weekly: compare the team pins in template/pins.yml with PyPI and keep one issue up to date (backlog Idea 25).
+# Dependabot cannot read pins.yml, and raising a pin needs a human decision (Hardening 32), so this job never edits code.
+on:
+  schedule: [{cron: "17 6 * * 1"}]  # Mondays 06:17 UTC
+  workflow_dispatch: {}
+permissions: {}
+concurrency: {group: "${{ github.workflow }}", cancel-in-progress: false}
+jobs:
+  pins:
+    name: team pins against PyPI
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write  # creates, edits, comments on, reopens or closes the one pin-freshness issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - run: uv sync --locked
+      # the script lists, creates, edits, comments on, reopens or closes the one issue (its docstring has the rules);
+      # a PyPI or pins.yml error exits 2 before the issue is touched
+      - name: compare the pins with PyPI and update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run python .github/scripts/pin_freshness.py --sync-issue
