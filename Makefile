@@ -6,10 +6,10 @@ PACK_SCRIPTS := "template/project/scripts/scaffold/{% if 'python' in packs %}bum
 	"template/project/scripts/scaffold/{% if 'dbt' in packs and (dbt_billed_tier | default(false)) %}dbt_warehouse.py{% endif %}" \
 	"template/project/scripts/scaffold/{% if 'dbt' in packs and (orchestration | default('self-hosted')) == 'platform' %}dbt_jobs.py{% endif %}"
 lint:
-	uv run ruff check $(wildcard scripts) template/project/scripts tests $(PACK_SCRIPTS)
+	uv run ruff check $(wildcard scripts) .github/scripts template/project/scripts tests $(PACK_SCRIPTS)
 	# template scripts ship into projects whose ruff.toml sets line-length = 120: a long line fails here first
 	uv run ruff check --line-length 120 --extend-select E501 template/project/scripts $(PACK_SCRIPTS)
-	uv run ruff format --check $(wildcard scripts) tests
+	uv run ruff format --check $(wildcard scripts) .github/scripts tests
 	# template scripts ship into projects whose ruff.toml sets line-length = 120
 	uv run ruff format --check --line-length 120 template/project/scripts $(PACK_SCRIPTS)
 test:
