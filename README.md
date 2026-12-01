@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.7.1) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.7.2) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -414,6 +414,14 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating to v0.7.2
+
+- Python projects: the update bumps ruff to 0.17.6 and ty to 0.0.108 in `uv.lock`. A tool that the lock already has at a higher version stays as it is. ty 0.0.108 warns on a `@contextmanager` function with the return type `-> Iterator[...]`. Change the return type to `-> Generator[...]`. The typecheck gate treats a warning as a failure. ty 0.0.108 also renamed the rule `unresolved-import` to `import-not-found`. A `# ty: ignore[unresolved-import]` comment, or an `unresolved-import` entry in the project's ty configuration, now gets a warning, and the typecheck gate fails. Use the new name `import-not-found`. ruff 0.17.6 needs no change. A probe on a real project with long pragma lines found no new finding and no reformat.
+- Existing projects keep their stored dbt tool versions. New adopts and add-packs get dbt-core 1.12.7, dbt-oss 2.0.11, dbt-bouncer 4.8.0, sqlfluff 4.5.0 and sqlfmt 0.32.0.
+- These pins move on update for existing projects: pre-commit 4.7.0 and setup-uv v10.4.0 in the scaffold workflows (every project), dbt-jobs-as-code 1.23.0 (platform projects), and azure-identity 1.27.0 and mssql-python 1.18.0 (Fabric billed tier).
+- Databricks: a resolver check installed dbt-core 1.12.7 with dbt-databricks 1.13.1. dbt-databricks 1.12.6 refuses dbt-core 1.12.7, because it accepts only dbt-core versions below 1.12.6. The adopt pin check refuses that pair.
+- DuckDB stays at 1.5.6. DuckDB 2.0.1 writes storage version 999, and dbt-oss 2.0.11 reads only versions 64 to 68.
 
 ### Updating to v0.7.1
 

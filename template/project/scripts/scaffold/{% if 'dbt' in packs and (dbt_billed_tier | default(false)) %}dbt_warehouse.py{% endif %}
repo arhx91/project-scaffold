@@ -917,8 +917,8 @@ def _fabric_line(e: Exception) -> str:
 @contextmanager
 def _fabric_errors() -> Generator[None]:
     """A driver error or an Entra error (no az session, a federated login that fails) is one error line. At
-    mssql-python 1.17.0, Warning and ConnectionStringParseError are not subclasses of Error, and the driver wraps a
-    failed get_token in OperationalError."""
+    mssql-python 1.17.0 and 1.18.0, Warning and ConnectionStringParseError are not subclasses of Error, and the driver
+    wraps a failed get_token in OperationalError."""
     import mssql_python
     from azure.core.exceptions import (
         ClientAuthenticationError,  # CredentialUnavailableError is a subclass
