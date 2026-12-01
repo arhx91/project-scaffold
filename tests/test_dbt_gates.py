@@ -1060,6 +1060,10 @@ def test_load_jconfig_reads_the_platform_keys_and_names_a_missing_one(repo):
         g.load_jconfig(repo)
 
 
+# the rendered dbt.yml carries the pin from template/pins.yml, so the expectation reads it there too
+JOBS_AS_CODE_PIN = SCAFFOLD.PINS["dbt_jobs_as_code_pin"]["default"]
+
+
 @pytest.mark.parametrize(
     ("answers", "want"),
     [
@@ -1067,7 +1071,7 @@ def test_load_jconfig_reads_the_platform_keys_and_names_a_missing_one(repo):
             PLATFORM_ANSWERS,
             {
                 "orchestration": "platform",
-                "jobs_as_code_version": "1.21.0",
+                "jobs_as_code_version": JOBS_AS_CODE_PIN,
                 "platform_host": "ab123.us1.dbt.com",
                 "platform_plan": "starter",
                 "jobs_sync": "workflow",
@@ -1077,7 +1081,7 @@ def test_load_jconfig_reads_the_platform_keys_and_names_a_missing_one(repo):
             DBT_ANSWERS,  # presence sibling: the keys exist with the platform off
             {
                 "orchestration": "self-hosted",
-                "jobs_as_code_version": "1.21.0",
+                "jobs_as_code_version": JOBS_AS_CODE_PIN,
                 "platform_host": "",
                 "platform_plan": "",
                 "jobs_sync": "manual",

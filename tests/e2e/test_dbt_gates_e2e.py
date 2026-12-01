@@ -207,7 +207,8 @@ def test_the_gates_leave_no_telemetry_file(tmp_path):
     [
         ("bigquery", "1.12.1"),
         ("snowflake", "1.12.0"),
-        ("databricks", "1.12.6"),
+        # dbt-databricks caps dbt-core tightly: 1.12.6 needs <1.12.6, 1.13.1 needs <1.12.8 (dbt_core_pin 1.12.7)
+        ("databricks", "1.13.1"),
         ("postgres", "1.11.0"),
         ("fabric", "1.12.0"),
     ],

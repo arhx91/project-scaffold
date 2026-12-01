@@ -65,6 +65,11 @@ _migrations:
   - version: v0.2.2
     command: >-
       uv run --script "{{ _copier_conf.src_path }}/scripts/migrate.py" after --version v0.2.2
+  # v0.7.2 pin refresh: ruff 0.17.6 and ty 0.0.108. Dependabot ignores both tools in a project, so this update
+  # raises them, with the same command as the v0.2.0 entry (C3). It runs only on an update across v0.7.2.
+  - version: v0.7.2
+    when: "{{ _stage == 'after' and 'python' in packs }}"
+    command: uv run --script scripts/scaffold/bump_tools.py "ty=={{ ty_version }}" "ruff=={{ ruff_version }}"
 
 project_name:
   type: str

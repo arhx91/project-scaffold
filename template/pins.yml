@@ -1,34 +1,34 @@
-ty_version: {type: str, default: "0.0.84", when: false}
+ty_version: {type: str, default: "0.0.108", when: false}
 uv_audit_enabled: {type: bool, default: true, when: false}
 gitleaks_version: {type: str, default: "v8.30.1", when: false}
 gitleaks_rev: {type: str, default: "83d9cd684c87d95d656c1458ef04895a7f1cbd8e", when: false}
 gitleaks_go_module: {type: str, default: "github.com/zricethezav/gitleaks/v8", when: false}
-ruff_version: {type: str, default: "0.16.9", when: false}
-pre_commit_version: {type: str, default: "4.6.2", when: false}
+ruff_version: {type: str, default: "0.17.6", when: false}
+pre_commit_version: {type: str, default: "4.7.0", when: false}
 copier_version: {type: str, default: "9.19.1", when: false}
 # sources docs/scaffold/about.md and scripts/scaffold.py treat as published; anything else is a local checkout
 remote_src_prefixes: {type: yaml, default: ["gh:", "https://", "git@"], when: false}
 checkout_version: {type: str, default: "v7.0.1", when: false}
 checkout_sha: {type: str, default: "3d3c42e5aac5ba805825da76410c181273ba90b1", when: false}
-setup_uv_version: {type: str, default: "v10.2.0", when: false}
-setup_uv_sha: {type: str, default: "c18668ad3cf93ea998bef934396af7bb5c839dc7", when: false}
+setup_uv_version: {type: str, default: "v10.4.0", when: false}
+setup_uv_sha: {type: str, default: "1db35dd8eee11c5894872e0b383ae6c406cf738d", when: false}
 structlog_min: {type: str, default: "25.1", when: false}
 pydantic_settings_min: {type: str, default: "2.10", when: false}
 runner_image: {type: str, default: "ubuntu-24.04", when: false}
-dbt_core_pin: {type: str, default: "1.12.5", when: false}
-dbt_oss_pin: {type: str, default: "2.0.5", when: false}
-dbt_bouncer_pin: {type: str, default: "4.0.0", when: false}
-sqlfluff_pin: {type: str, default: "4.3.0", when: false}
-sqlfmt_pin: {type: str, default: "0.28.2", when: false}
+dbt_core_pin: {type: str, default: "1.12.7", when: false}
+dbt_oss_pin: {type: str, default: "2.0.11", when: false}
+dbt_bouncer_pin: {type: str, default: "4.8.0", when: false}
+sqlfluff_pin: {type: str, default: "4.5.0", when: false}
+sqlfmt_pin: {type: str, default: "0.32.0", when: false}
 dbt_loom_pin: {type: str, default: "0.9.6", when: false}
 # R-AC: every rendered DuckDB run (the dbt env and the warehouse script) installs this DuckDB. It equals the DuckDB
 # of uv.lock, which the e2e tests read the files with (parity test in tests/test_contract.py).
 duckdb_pin: {type: str, default: "1.5.6", when: false}
 # Hardening 25: the Fabric clients that the make line of the warehouse script installs (uv run --with). No lock
 # holds them, so a render test keeps the make line equal to these pins, and a contract test keeps the guide equal.
-mssql_python_pin: {type: str, default: "1.17.0", when: false}
-azure_identity_pin: {type: str, default: "1.26.0", when: false}
-dbt_jobs_as_code_pin: {type: str, default: "1.21.0", when: false}
+mssql_python_pin: {type: str, default: "1.18.0", when: false}
+azure_identity_pin: {type: str, default: "1.27.0", when: false}
+dbt_jobs_as_code_pin: {type: str, default: "1.23.0", when: false}
 cache_version: {type: str, default: "v6.1.0", when: false}
 cache_sha: {type: str, default: "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", when: false}
 google_auth_version: {type: str, default: "v3.0.0", when: false}
