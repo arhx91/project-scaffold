@@ -215,9 +215,10 @@ def report(rows: list[Row]) -> str:
         (
             "Raising a pin changes what every adopted team runs. Read the release notes first: a ruff or sqlfluff "
             "bump can change lint results and needs a migration (backlog Hardening 32). The weekly workflow "
-            "`pin-freshness.yml` edits this issue silently while the list stays the same, comments when it changes, "
-            "and closes the issue when no pin is behind. To hold these pins on purpose, close the issue as "
-            '"not planned": it stays closed until the list changes.'
+            "`pin-freshness.yml` edits this issue silently while no new pin falls behind. It comments when one "
+            "does (a pin falls behind, or its latest major.minor moves), not when a pin is raised. It closes the "
+            "issue when no pin is behind. To hold these pins on purpose, close the issue as "
+            '"not planned": it stays closed until a new pin falls behind.'
         ),
         "",
         f"<!-- pin-freshness-signature: {' '.join(signature(rows))} -->",
