@@ -140,8 +140,8 @@ def load_config(root: Path) -> Config:
     missing = [x.name for x in fields(Config) if x.name not in data]
     if missing:
         raise GateError(f"{CONFIG} lacks {', '.join(missing)}: run the scaffold update to render it")
-    values = {x.name: data[x.name] for x in fields(Config)}
-    return Config(**{k: [str(p) for p in v] if k == "projects" else str(v) for k, v in values.items()})
+    values = {x.name: str(data[x.name]) for x in fields(Config) if x.name != "projects"}
+    return Config(projects=[str(p) for p in data["projects"]], **values)
 
 
 # dbt platform orchestration (v0.4.2): read only by the jobs validate step and dbt_jobs.py, so Config stays as it is
@@ -608,7 +608,7 @@ def formatter_argv(cfg: Config) -> list[str]:
 def _owner(rel: str, projects: list[str]) -> str | None:
     """The project a repo-relative path belongs to: the deepest listed folder that holds it (. holds everything)."""
     holders = [p for p in projects if p == "." or rel.startswith(f"{p}/")]
-    return max(holders, key=lambda p: (p != ".", len(p)), default=None)
+    return max(holders, key=lambda p: (p != ".", len(p))) if holders else None
 
 
 def _sql_inputs(root: Path, cfg: Config, proj: str, names: list[str]) -> list[str]:

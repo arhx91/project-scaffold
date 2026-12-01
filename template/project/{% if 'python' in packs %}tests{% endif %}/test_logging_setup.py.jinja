@@ -1,13 +1,44 @@
-{% if observability == 'logfire' %}import logging
+import json
+import logging
 
-import logfire
+{% if observability == 'logfire' %}import logfire
+{% endif %}import pytest
 import structlog
-{% endif %}from structlog.testing import capture_logs
+from structlog.testing import capture_logs
 
-from {{ pkg }}._scaffold.logging_setup import {% if observability == 'logfire' %}configure_logging, {% endif %}get_logger, load_scrub_keys, scrub_processor
-{%- if observability == 'logfire' %}
+from {{ pkg }}._scaffold.logging_setup import (
+    configure_logging,
+    get_logger,
+    load_scrub_keys,
+    require_scrub_keys,
+    scrub_processor,
+)
 from {{ pkg }}.settings import Settings
+
+
+@pytest.fixture
+def isolated_logging(monkeypatch):
+    """configure_logging changes process-wide state: the root handlers, the root level and structlog's config."""
+{%- if observability == 'logfire' %}
+    # a second logfire.configure would replace the test's own Logfire setup (capfire's exporter)
+    monkeypatch.setattr(logfire, "configure", lambda **_: None)
+    # without capfire nothing configured Logfire: its processor would warn, depending on the test order
+    monkeypatch.setenv("LOGFIRE_IGNORE_NO_CONFIG", "1")
 {%- endif %}
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    yield
+    structlog.reset_defaults()
+
+
+def _log_a_value_error(marker: str) -> None:
+    """Log a ValueError raised in a frame whose local holds a value that only a dump of the locals shows."""
+    frame_marker = "-".join(["marker", "value", marker])  # built at run time, so the source line never shows it
+    try:
+        raise ValueError(f"a value of {len(frame_marker)} characters")
+    except ValueError:
+        get_logger("demo").exception("parse failed")
 
 
 def test_error_path_logs():
@@ -35,8 +66,41 @@ def test_load_scrub_keys_lowercases_and_skips_blank_lines(tmp_path):
     assert load_scrub_keys(keys) == frozenset({"password", "token", "api_key"})
 
 
-def test_load_scrub_keys_missing_file_is_empty(tmp_path):
+def test_load_scrub_keys_is_unchanged_for_a_missing_file(tmp_path):
+    """Older projects call load_scrub_keys and keep their own test of this; require_scrub_keys is the strict one."""
     assert load_scrub_keys(tmp_path / "absent.txt") == frozenset()
+
+
+def test_require_scrub_keys_raises_on_a_missing_file(tmp_path):
+    """An entry point started from another folder would find no list and log every value unmasked."""
+    missing = tmp_path / "scrub_keys.txt"
+    with pytest.raises(FileNotFoundError) as raised:
+        require_scrub_keys(missing)
+    assert str(missing) in str(raised.value)
+    assert "create an empty file" in str(raised.value)
+
+
+def test_require_scrub_keys_reads_an_existing_file(tmp_path):  # sibling of the test above
+    keys = tmp_path / "scrub_keys.txt"
+    keys.write_text("Password\n")
+    assert require_scrub_keys(keys) == frozenset({"password"})
+
+
+def test_json_log_carries_the_traceback(capsys, isolated_logging):
+    configure_logging(Settings(log_format="json"))
+    _log_a_value_error("2")
+    err = capsys.readouterr().err
+    line = json.loads(err.strip().splitlines()[-1])
+    assert "ValueError" in line.get("exception", "")
+    assert "marker-value-2" not in err
+
+
+def test_console_log_shows_no_locals(capsys, isolated_logging):
+    configure_logging(Settings(log_format="console"))
+    _log_a_value_error("1")
+    err = capsys.readouterr().err
+    assert "ValueError" in err
+    assert "marker-value-1" not in err
 {%- if observability == 'logfire' %}
 
 
@@ -63,4 +127,12 @@ def test_configure_logging_passes_the_send_switch_to_logfire(monkeypatch):
     finally:
         structlog.reset_defaults()
     assert captured["send_to_logfire"] is False
+
+
+def test_logfire_receives_the_exception(capfire, isolated_logging):
+    """Logfire's processor runs before format_exc_info, so it gets exc_info and exports a structured event."""
+    configure_logging(Settings(log_format="json"))
+    _log_a_value_error("3")
+    events = [e for span in capfire.exporter.exported_spans for e in span.events if e.name == "exception"]
+    assert [(e.attributes or {}).get("exception.type") for e in events] == ["ValueError"]
 {%- endif %}

@@ -166,7 +166,7 @@ class Adapter:
 
     output: Callable[[WConfig, str, str, bool], dict]  # one profile output for (database, schema, parse_only)
     ci_database: Callable[[WConfig], str]  # the database name dbt reports for the CI relations
-    connect: Callable[[WConfig], object]  # the warehouse client of Task 2
+    connect: Callable[[WConfig], Any]  # the warehouse client of Task 2 (three classes with no shared base)
     cost_errors: Callable[[Any, WConfig, str, Path], list[str]]  # (cfg, w, proj, profiles): the cost limit check
     member: Callable[[Mapping[str, str] | None], str | None]  # the CI identity that owns the pull request schemas
     member_note: bool  # print NO_MEMBER when member is None
@@ -588,7 +588,8 @@ def _unit_test(proj: str, d: dict, line: str) -> Node:
     required. Every other resource type keeps the strict checks, which catch an engine change."""
     if "unique_id" not in d:
         raise gates.GateError(f"{proj}: dbt ls left out unique_id (an engine change?): {line[:200]}")
-    config = d.get("config") if isinstance(d.get("config"), dict) else {}
+    raw = d.get("config")
+    config = raw if isinstance(raw, dict) else {}
     return Node(
         str(d["unique_id"]),
         "unit_test",
@@ -1267,7 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     root = Path.cwd()
 
-    def config():
+    def config() -> tuple[Any, WConfig]:  # a fixed pair, so `*config()` fills exactly two parameters
         return gates.load_config(root), load_wconfig(root)
 
     commands: dict[str, Callable[[], list[str]]] = {

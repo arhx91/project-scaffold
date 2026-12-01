@@ -6,7 +6,7 @@ SCAFFOLD_AUDIT_TARGETS += scaffold-python-audit
 scaffold-python-sync:
 	uv sync --locked
 scaffold-python-lint: scaffold-python-sync ## Ruff lint + format check
-	@uv run --script scripts/scaffold/inputs.py ruff ':(glob)**/*.py' ':(glob)**/*.pyi'
+	@uv run --script scripts/scaffold/inputs.py ruff ':(glob)**/*.py' ':(glob)**/*.pyi' ':(glob)**/*.md' ':(glob)**/*.ipynb'
 	uv run ruff check .
 	uv run ruff format --check .
 scaffold-python-typecheck: scaffold-python-sync ## ty over src and tests (includes the canary)

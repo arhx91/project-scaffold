@@ -1794,6 +1794,60 @@ def test_the_python_doctrine_says_where_python_tests_go(py_proj):
     )  # M1 presence sibling
 
 
+def _python_doctrine(project: Path) -> str:
+    return (
+        (project / "docs/scaffold/testing.md").read_text().split("\n## Python\n", 1)[1]
+    )
+
+
+def test_python_rule_uses_require_scrub_keys(py_proj):
+    """Hardening 40 (a): `Path("scrub_keys.txt")` resolves against the working directory, and `load_scrub_keys`
+    reads a missing file as an empty list, so an entry point started elsewhere masked nothing."""
+    call = 'configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))'
+    rule = (py_proj / ".claude/rules/scaffold-python.md").read_text()
+    for text in (rule, _python_doctrine(py_proj)):
+        assert call in text
+        assert "`REPO_ROOT`" in text and "Path(__file__).resolve().parents[2]" in text
+        assert "load_scrub_keys" not in text  # absence sibling of the call above
+
+
+def test_python_doctrine_names_the_noqa_stopgap_and_the_logging_scope(py_proj):
+    """Hardening 40 (b, c, e): exception text goes around the scrubber, and the logging rules end at the project's
+    own logging. The stopgap line is a suppression the guard reads, so why: and until: sit on that line."""
+    doctrine = _python_doctrine(py_proj)
+    assert "exact top-level keys only" in doctrine
+    stopgap = [ln for ln in doctrine.splitlines() if "noqa: TRY400" in ln]
+    assert len(stopgap) == 1, stopgap
+    assert "why: privacy" in stopgap[0]
+    assert (
+        "until: ruff.toml lets this project ignore TRY400 (Hardening 44)" in stopgap[0]
+    )
+    assert "file descriptors 1 and 2" in doctrine and "subprocess" in doctrine
+    logging_rule = _rule(
+        py_proj, "Log only through `get_logger()`; one place configures logging."
+    )
+    assert "the project's own logging" in logging_rule
+    assert "file descriptors 1 and 2" in logging_rule
+    assert logging_rule.endswith("Enforced by: gate(make scaffold-python-lint).")
+
+
+def test_python_doctrine_names_the_bytecode_trap(py_proj):
+    """Hardening 43 (b): a stale .pyc gave a false pass in a mutation run."""
+    doctrine = _python_doctrine(py_proj)
+    assert "`__pycache__`" in doctrine and "`PYTHONDONTWRITEBYTECODE=1`" in doctrine
+    assert "before a mutation run" in doctrine.lower()
+
+
+def test_ruff_counter_counts_markdown(py_proj):
+    """Hardening 47 (a): `ruff format --check .` also formats Markdown code blocks and notebooks (probed with
+    ruff 0.16.9), so the ruff input count names them."""
+    mk = (py_proj / "scaffold.mk").read_text()
+    counter = mk.split("\nscaffold-python-lint:", 1)[1].split("\n")[1]
+    assert counter.startswith("\t@uv run --script scripts/scaffold/inputs.py ruff ")
+    for spec in ("**/*.py", "**/*.pyi", "**/*.md", "**/*.ipynb"):
+        assert f" ':(glob){spec}'" in counter, spec
+
+
 OLD_SOURCES = {
     "Makefile",
     "gitignore",
