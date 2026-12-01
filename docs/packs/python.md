@@ -34,7 +34,7 @@ Five facts about this setup:
 
 - `ScaffoldSettings` reads `.env` and gives you `log_level` and `log_format`. If `log_format` is `auto`, the output is readable console text in a terminal and JSON everywhere else.
 - `require_scrub_keys` raises an error when `scrub_keys.txt` is missing; create an empty file if no key needs masking. `load_scrub_keys` still exists and returns an empty set for a missing file, so the call of an existing project keeps working until it switches.
-- `scrub_keys.txt` lists the field names that the logger masks: `password`, `secret`, `token`, `authorization` and `api_key`. The logger masks structured fields only. It does not mask a secret inside the message text.
+- `scrub_keys.txt` lists the field names that the logger masks: `password`, `secret`, `token`, `authorization` and `api_key`. The logger masks structured fields only. It does not mask a secret inside the message text, or inside the exception text, which JSON logs now carry.
 - In `src/`, ruff bans `os.environ`, `os.getenv`, `logging.getLogger`, `structlog.configure` and `logfire.configure`. In `src/` and `tests/`, it bans `print()`. Read environment values through `Settings`, and log through `get_logger()`.
 - The `observability` answer adds Logfire or a setting for an OpenTelemetry endpoint. See [Questions the pack asks](#questions-the-pack-asks).
 

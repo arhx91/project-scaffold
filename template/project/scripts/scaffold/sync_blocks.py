@@ -323,8 +323,8 @@ def settings_text(root: Path, warnings: list[str] | None = None) -> str | None:
     """The new `.claude/settings.json` text, or None when it must not be written (spec §1.3b).
 
     Structured merge: drop retired entries, add current ones, touch nothing else. Computes only; `sync` writes.
-    Retired are the entries the scaffold wrote and no longer writes: those of settings.retired.lines (projects
-    older than v0.7.1) and those of the previous render's settings.lines (git HEAD), minus the current ones. An
+    Retired are the entries the scaffold wrote and no longer writes: those of settings.retired.lines (applied on
+    every sync) and those of the previous render's settings.lines (git HEAD), minus the current ones. An
     entry the scaffold never wrote is the team's, so it stays under its own key. Each removal is reported in
     `warnings`."""
     if not (root / SETTINGS_LINES).is_file() and not (root / SETTINGS_RETIRED).is_file():
@@ -355,7 +355,7 @@ def settings_text(root: Path, warnings: list[str] | None = None) -> str | None:
             perms[lst].remove(entry)
             if warnings is not None:
                 warnings.append(
-                    f"{SETTINGS}: removed permissions.{lst} {entry}, which an earlier scaffold version wrote;"
+                    f"{SETTINGS}: removed permissions.{lst} {entry}, which the scaffold wrote before;"
                     " if your team wants it, add it back after you commit this change"
                 )
     for lst, entry in current:

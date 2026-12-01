@@ -71,6 +71,11 @@ The adapter gives these dialects: bigquery, snowflake, databricks, postgres and 
 
 Adopt and add-pack write the seed `.sqlfluff` once. After that day, the file is your team's file. If you change `dbt_adapter` later with an update, the gate keeps the dialect of that file. Change the `dialect` line in `.sqlfluff` yourself, in the same commit.
 
+- Proves: the style and the syntax of the SQL that you changed. This includes singular tests and `analyses/`, because they are `.sql` files too.
+- Does not prove: unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
+
+For a sqlfluff team, `make scaffold-hooks` also installs the pre-commit hook `scaffold-dbt-lint`. It runs the same check on the staged `.sql` files, with the same pinned sqlfluff. A sqlfmt team keeps its own sqlfmt hook, and the pack adds none. If the pre-commit config of the team already has a hook whose id starts with `sqlfluff` (for example `sqlfluff-fix`), adopt adds no `scaffold-dbt-lint` hook, so each commit lints its SQL once. Adopt then stores the answer `dbt_lint_hook: false`, so an update keeps the choice, and the adoption record says why. The lint gate stays. Add-pack does the same. A project that adopted the pack before v0.6.0 switches the hook off with `scaffold.py update --dest . --answers <file>`, where the file holds `{"dbt_lint_hook": false}`.
+
 Three settings in the seed `.sqlfluff` need a word:
 
 - `ignore = templating`: the jinja templater cannot resolve package macros, so sqlfluff drops the templating errors. The layout and parse rules still run. The gate also passes `--ignore templating` itself, so a team file without this line gets the same check.
@@ -82,10 +87,7 @@ Three settings in the seed `.sqlfluff` need a word:
 load_macros_from_path = macros
 ```
 
-- Proves: the style and the syntax of the SQL that you changed. This includes singular tests and `analyses/`, because they are `.sql` files too.
-- Does not prove: unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
-
-For a sqlfluff team, `make scaffold-hooks` also installs the pre-commit hook `scaffold-dbt-lint`. It runs the same check on the staged `.sql` files, with the same pinned sqlfluff. A sqlfmt team keeps its own sqlfmt hook, and the pack adds none. If the pre-commit config of the team already has a hook whose id starts with `sqlfluff` (for example `sqlfluff-fix`), adopt adds no `scaffold-dbt-lint` hook, so each commit lints its SQL once. Adopt then stores the answer `dbt_lint_hook: false`, so an update keeps the choice, and the adoption record says why. The lint gate stays. Add-pack does the same. A project that adopted the pack before v0.6.0 switches the hook off with `scaffold.py update --dest . --answers <file>`, where the file holds `{"dbt_lint_hook": false}`.
+An existing `.sqlfluff` is not rewritten. A project that adopted the pack before v0.7.1 can have the `load_macros_from_path` line without a `macros/` folder. Then sqlfluff crashes. To fix this, delete the `[sqlfluff:templater:jinja]` section with `load_macros_from_path` from `.sqlfluff`. Or create `macros/` and commit a file in it.
 
 ### scaffold-dbt-test
 

@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.7.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.7.1) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -28,7 +28,7 @@ An example: many projects have the rule "every lint suppression must explain its
 ```text
 $ make scaffold-guard
 GUARD: src/demo/sync.py:14: suppression without why:/until:
-review-only rules: 5
+review-only rules: 6
 make: *** [scaffold-guard] Error 1
 ```
 
@@ -414,6 +414,17 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating to v0.7.1
+
+- Python projects: if the scrub-keys file is missing, the new function `require_scrub_keys(path)` raises an error. Change the call at the entry point to `configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))`. [docs/packs/python.md](docs/packs/python.md) shows how to find `REPO_ROOT`. The old `load_scrub_keys` still works, and it still returns an empty set for a missing file. Existing projects do not get the new seed tests, because the update never rewrites a seed.
+- Python projects: JSON logs and console logs now both carry the traceback as plain text, with no local variables. That text includes the exception message, which the scrubber does not mask, and it goes wherever stderr goes. Privacy-bound code logs the exception type only. The Python doctrine shows the pattern with `noqa: TRY400`. Developers no longer see the rich console tracebacks.
+- The scaffold hooks now run at the pre-commit stage only. The `gitleaks-tree` hook stays manual. `make scaffold-hooks` now also installs every hook type that `.pre-commit-config.yaml` uses, and it fails on an invalid config. After this update, run `make scaffold-hooks` again in every clone. A clone that installed only pre-push hooks runs no scaffold hooks until then. A team hook without a stage now also runs at each installed hook type, for example on push.
+- `stages: [pre-commit]` needs pre-commit 3.2 or newer in every tool that reads `.pre-commit-config.yaml`. The scaffold's pinned pre-commit 4.6.2 is new enough. A team's own older pre-commit is not.
+- With `claude_commits: never` or `ask`, `.claude/settings.json` now denies or asks eight ways to make a commit: `git commit`, `git -C <dir> commit`, `git -c <key>=<value> commit`, `git merge`, `git cherry-pick`, `git revert`, `git am` and `git rebase`. The sync of `.claude/settings.json` removes only the entries that the previous scaffold render wrote, and it prints a warning for each entry that it removes. If you switch modes (to `allowed`, or between `never` and `ask`), the sync also removes a team entry that is identical to a scaffold entry. Add it again after the update.
+- dbt projects: if the `macros` folder does not exist, the seed `.sqlfluff` does not name it. The dbt lint gate now reports a sqlfluff crash as a crash, not as lint findings. The update does not rewrite an existing `.sqlfluff`. If your project has no `macros/` folder, delete the `[sqlfluff:templater:jinja]` section with `load_macros_from_path` from `.sqlfluff`. Or create `macros/` and commit a file in it.
+- The copier commands in the guard message and in `scripts/scaffold/dbt.yml` now keep the template version (`--vcs-ref=:current:`). Before, they pulled the newest template.
+- Text changes. The guard's `review-only rules:` count rises by 1, or by 2 with the dbt pack. The constitution rules on naming, suppressions and logging scope have new words. The evidence format in `CLAUDE.md` is now one block per mutation. The ruff input count now includes `.md` and `.ipynb` files. The no-packages line of the dbt audit now ends with "this gate checked nothing".
 
 ### Updating to v0.7.0
 
