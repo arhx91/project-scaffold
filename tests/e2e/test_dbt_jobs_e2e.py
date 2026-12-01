@@ -1,4 +1,4 @@
-"""dbt platform orchestration with the real dbt-jobs-as-code 1.21.0: validate offline, and plan without a token.
+"""dbt platform orchestration with the real dbt-jobs-as-code of pins.yml: validate offline, and plan without a token.
 Network is needed only for the uvx install. plan and sync against an account are release checks (Task 9)."""
 
 import os

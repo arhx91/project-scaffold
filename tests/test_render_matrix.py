@@ -1809,6 +1809,13 @@ def test_python_rule_uses_require_scrub_keys(py_proj):
         assert call in text
         assert "`REPO_ROOT`" in text and "Path(__file__).resolve().parents[2]" in text
         assert "load_scrub_keys" not in text  # absence sibling of the call above
+    # the rule carries the doctrine's packaged-install line word for word, so the two stay in step
+    [packaged] = [
+        ln
+        for ln in _python_doctrine(py_proj).splitlines()
+        if "non-editable install" in ln
+    ]
+    assert packaged in rule.splitlines()
 
 
 def test_python_doctrine_names_the_noqa_stopgap_and_the_logging_scope(py_proj):

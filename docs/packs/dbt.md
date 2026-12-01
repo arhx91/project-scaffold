@@ -53,7 +53,7 @@ A Mesh project on v1 resolves its upstream projects through dbt-loom. The gate r
 
 A `ref` that does not resolve gives `which was not found` on v1 and `DependencyNotFound` on v2-oss.
 
-On success, the gate prints one line per project with the tools it parsed with, for example `scaffold-dbt-typecheck: .: dbt parse passed (dbt-core 1.12.5, dbt-duckdb 1.11.0)`.
+On success, the gate prints one line per project with the tools it parsed with, for example `scaffold-dbt-typecheck: .: dbt parse passed (dbt-core 1.12.7, dbt-duckdb 1.11.0)`.
 
 ### scaffold-dbt-lint
 
@@ -80,7 +80,7 @@ Three settings in the seed `.sqlfluff` need a word:
 
 - `ignore = templating`: the jinja templater cannot resolve package macros, so sqlfluff drops the templating errors. The layout and parse rules still run. The gate also passes `--ignore templating` itself, so a team file without this line gets the same check.
 - ST06 (`structure.column_order`) stays on, because it is a sqlfluff default rule. It wants simple columns before calculations in a `select`. To turn it off, add `exclude_rules = ST06` under `[sqlfluff]` in your `.sqlfluff`.
-- `load_macros_from_path = macros` is in the seed only if the project had a `macros/` folder on the day of adopt or add-pack. sqlfluff 4.3.0 crashes when this setting names a folder that does not exist. When your project creates `macros/` later, add these two lines to its `.sqlfluff`. Git keeps no empty folder, so commit at least one file in `macros/` with them:
+- `load_macros_from_path = macros` is in the seed only if the project had a `macros/` folder on the day of adopt or add-pack. sqlfluff (probed with 4.3.0 and 4.5.0) crashes when this setting names a folder that does not exist. When your project creates `macros/` later, add these two lines to its `.sqlfluff`. Git keeps no empty folder, so commit at least one file in `macros/` with them:
 
 ```ini
 [sqlfluff:templater:jinja]
@@ -184,7 +184,7 @@ Adopt refuses the dbt pack before any change in these cases:
 - `the dbt pins do not install: <command> failed (exit <code>):`, then the last lines of the resolver output, then `Pick versions that install together, then run the command again`.
 - The platform answers break a rule of [The answers](#the-answers), for dbt platform orchestration.
 
-The last check needs network. Before any write, adopt runs `uvx` with `--version` for each pinned tool: dbt with the adapter (or dbt-oss), dbt-bouncer and the SQL formatter. Under dbt platform orchestration, it also runs dbt-jobs-as-code. A version that does not exist fails. A pair that cannot install together also fails, for example dbt-core 1.12.5 with dbt-databricks 1.12.0. The `--dry-run` runs the same check.
+The last check needs network. Before any write, adopt runs `uvx` with `--version` for each pinned tool: dbt with the adapter (or dbt-oss), dbt-bouncer and the SQL formatter. Under dbt platform orchestration, it also runs dbt-jobs-as-code. A version that does not exist fails. A pair that cannot install together also fails, for example dbt-core 1.12.7 with dbt-databricks 1.12.0. The `--dry-run` runs the same check.
 
 ## Add the pack to an adopted repository
 
@@ -222,7 +222,7 @@ If the team has a pre-commit hook `sqlfmt`, or pins `shandy-sqlfmt` in a lock or
 
 When one adapter is pinned, it is the adapter. When several adapters are pinned, the `type:` of a committed `profiles.yml` decides. A pin that is not an exact `X.Y.Z` is skipped, and the skill prints a note for it.
 
-The scaffold pins are dbt-core 1.12.5, dbt-oss 2.0.5, dbt-bouncer 4.0.0, sqlfluff 4.3.0, sqlfmt 0.28.2, dbt-loom 0.9.6 and dbt-jobs-as-code 1.21.0. Three more pins have no team source: DuckDB 1.5.6 on the duckdb adapter, and mssql-python 1.17.0 and azure-identity 1.26.0, the Fabric client of the warehouse script. `template/pins.yml` holds every scaffold pin.
+The scaffold pins are dbt-core 1.12.7, dbt-oss 2.0.11, dbt-bouncer 4.8.0, sqlfluff 4.5.0, sqlfmt 0.32.0, dbt-loom 0.9.6 and dbt-jobs-as-code 1.23.0. Three more pins have no team source: DuckDB 1.5.6 on the duckdb adapter, and mssql-python 1.18.0 and azure-identity 1.27.0, the Fabric client of the warehouse script. `template/pins.yml` holds every scaffold pin.
 
 ## The adoption record
 
@@ -457,7 +457,7 @@ With `rejected`, the build stays blocked. Turn the billed tier off, or close the
 
 `make scaffold-dbt-warehouse` runs the billed build. The workflow sets `SCAFFOLD_PR` to the number of the pull request.
 
-The make targets add the warehouse client to the script with `uv run --with`. To run the script directly with `uv run --script`, add the same packages. On BigQuery, that is `--with 'google-cloud-bigquery>=3,<4'`. On Fabric, it is `--with 'mssql-python==1.17.0' --with 'azure-identity==1.26.0'`.
+The make targets add the warehouse client to the script with `uv run --with`. To run the script directly with `uv run --script`, add the same packages. On BigQuery, that is `--with 'google-cloud-bigquery>=3,<4'`. On Fabric, it is `--with 'mssql-python==1.18.0' --with 'azure-identity==1.27.0'`.
 
 On BigQuery, you can run the build on your own machine. Log in with your Google Application Default Credentials. Then set `SCAFFOLD_PR` to the number of an open pull request, and run the target. The build then bills your CI project. A local run creates the pull request datasets under your own account, and the nightly sweep cannot drop them. The build prints a note about this. Drop them with `make scaffold-dbt-cleanup` and the same `SCAFFOLD_PR`. If you run the build locally before CI builds the same pull request, CI cannot use your datasets and fails with a 403. Drop your datasets first.
 
@@ -501,7 +501,7 @@ The billed tier adds three rules to the constitution:
 
 ## dbt platform orchestration
 
-With `orchestration: platform`, dbt platform runs the dbt jobs, and the repository keeps them as code. The pack uses dbt-jobs-as-code 1.21.0 for this. It is new in v0.4.2, and it is optional. The decisions behind it are in [decision 0010](../decisions/0010-v0.4.2-dbt-platform.md).
+With `orchestration: platform`, dbt platform runs the dbt jobs, and the repository keeps them as code. The pack uses dbt-jobs-as-code for this, at the version in `template/pins.yml`. It is new in v0.4.2, and it is optional. The decisions behind it are in [decision 0010](../decisions/0010-v0.4.2-dbt-platform.md).
 
 The platform adds these parts:
 
@@ -741,7 +741,7 @@ They do not prove that the data is correct. No free gate runs a model or reads a
 
 ### A dbt-core upgrade fails to resolve. Why?
 
-Some adapters accept only a narrow range of dbt-core versions. For example, dbt-databricks 1.12.0 refuses dbt-core 1.12.5, and dbt-databricks 1.12.6 accepts it. So a dbt-core upgrade can need an adapter upgrade in the same change. Adopt and add-pack check this before any write, and refuse a pair that does not install. The scaffold's own end-to-end tests run dbt-core 1.12.5 with adapters that include dbt-databricks 1.12.6 and dbt-postgres 1.11.0.
+Some adapters accept only a narrow range of dbt-core versions. For example, dbt-databricks 1.12.6 refuses dbt-core 1.12.7, and dbt-databricks 1.13.1 accepts it. So a dbt-core upgrade can need an adapter upgrade in the same change. Adopt and add-pack check this before any write, and refuse a pair that does not install. The scaffold's own end-to-end tests run dbt-core 1.12.7 with adapters that include dbt-databricks 1.13.1 and dbt-postgres 1.11.0.
 
 ### I edited an answer in `.copier-answers.scaffold.yml` by hand, and the update fails. Why?
 
@@ -777,7 +777,7 @@ dbt-oss rewrites a `package-lock.yml` that dbt-core wrote. Adopt then stops at t
 Yes, since v0.4.1. Change the answers `engine`, `dbt_version` and `dbt_adapter_version` with copier, as the header of `scripts/scaffold/dbt.yml` says. For example, to switch to v2-oss:
 
 ```bash
-copier update -a .copier-answers.scaffold.yml --trust --defaults --vcs-ref v<version> -d engine=v2-oss -d dbt_version=2.0.5 -d dbt_adapter_version=
+copier update -a .copier-answers.scaffold.yml --trust --defaults --vcs-ref v<version> -d engine=v2-oss -d dbt_version=2.0.11 -d dbt_adapter_version=
 ```
 
 `v<version>` is the template release of your project, the `_commit` value in `.copier-answers.scaffold.yml`. `--vcs-ref` keeps that template version, so the pull request holds only the engine switch. This run has no preview and no rollback (decision 0008, A36). Copier refuses a tree with uncommitted changes, so commit your work first. The engine keys in `dbt.yml` then change with the answers.

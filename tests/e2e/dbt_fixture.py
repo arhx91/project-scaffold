@@ -16,9 +16,28 @@ ADOPT_BASE = {
     "audience": "personal",
     "claude_commits": "never",
 }
+# v0.7.2: the e2e dbt runs take their tool versions from pins.yml, so make e2e runs the tools that a new adopt gets.
+# DBT_ANSWERS stays a literal unit fixture; dbt_adapter_version has no pin, so it keeps the value DBT_ANSWERS sets.
+PINS = {
+    k: v["default"]
+    for k, v in yaml.safe_load((REPO / "template/pins.yml").read_text()).items()
+}
+PINNED_DBT = {
+    **DBT_ANSWERS,
+    "dbt_version": PINS["dbt_core_pin"],
+    "dbt_bouncer_version": PINS["dbt_bouncer_pin"],
+    "sql_formatter_version": PINS["sqlfluff_pin"],
+}
 # S43: the v2-oss row (dbt-oss ships its adapters) and the sqlfmt row
-V2_OSS_ANSWERS = {"engine": "v2-oss", "dbt_version": "2.0.5", "dbt_adapter_version": ""}
-SQLFMT_ANSWERS = {"sql_formatter": "sqlfmt", "sql_formatter_version": "0.28.2"}
+V2_OSS_ANSWERS = {
+    "engine": "v2-oss",
+    "dbt_version": PINS["dbt_oss_pin"],
+    "dbt_adapter_version": "",
+}
+SQLFMT_ANSWERS = {
+    "sql_formatter": "sqlfmt",
+    "sql_formatter_version": PINS["sqlfmt_pin"],
+}
 # decision 0005 P7: stable substrings of the tools' failure output
 P7_UNRESOLVED_REF = {
     "v1": "depends on a node named 'no_such_model' which was not found",
@@ -83,7 +102,7 @@ def team_repo_files(root: Path) -> None:
 def _lock(project: Path, name: str) -> None:
     """A real `dbt deps --lock` (network: hub.getdbt.com) writes package-lock.yml. Its profile and .user.yml stay in
     a scratch folder outside the repo."""
-    pins = DBT_ANSWERS
+    pins = PINNED_DBT
     with tempfile.TemporaryDirectory() as profiles:
         Path(profiles, "profiles.yml").write_text(
             f"{name}:\n  target: ci\n  outputs:\n    ci: {{type: duckdb, path: ':memory:', threads: 1}}\n"
@@ -195,7 +214,7 @@ def adopted_dbt_repo(
     sh(["git", "config", "maintenance.auto", "false"], fx)
     sh(["git", "add", "-A"], fx)
     sh(["git", "commit", "-qm", "existing dbt repo"], fx)
-    r = _adopt(tmp_path, fx, {**ADOPT_BASE, **DBT_ANSWERS, **answers})
+    r = _adopt(tmp_path, fx, {**ADOPT_BASE, **PINNED_DBT, **answers})
     assert r.returncode == 0, r.stdout + r.stderr
     sh(["git", "add", "-A"], fx)
     sh(["git", "commit", "-qm", "adopt project-scaffold"], fx)
@@ -237,7 +256,7 @@ def warehouse_project(
 
 
 def billed_duckdb(tmp_path: Path) -> dict:
-    """The billed answers on DuckDB. The adapter and its version come from DBT_ANSWERS
+    """The billed answers on DuckDB. The adapter and its version come from PINNED_DBT
     (v1) or V2_OSS_ANSWERS (v2-oss), so they are not repeated here."""
     return {
         "dbt_adapter": "duckdb",
@@ -249,23 +268,29 @@ def billed_duckdb(tmp_path: Path) -> dict:
 
 # R-AC: the DuckDB that the rendered dbt env pins. The production build here writes wh.duckdb with it, and the
 # pull request build reads that file, on either engine.
-DUCKDB_PIN = yaml.safe_load((REPO / "template/pins.yml").read_text())["duckdb_pin"][
-    "default"
-]
+DUCKDB_PIN = PINS["duckdb_pin"]
 
 
 def dbt_cmd(engine: str) -> list[str]:
+    uvx = ["uvx", "--python", "3.12", "--from"]
     if engine == "v2-oss":
-        return ["uvx", "--python", "3.12", "--from", "dbt-oss==2.0.5", "dbt"]
-    return [
-        *("uvx", "--python", "3.12", "--from", "dbt-core==1.12.5"),
-        *("--with", "dbt-duckdb==1.11.0", "--with", f"duckdb=={DUCKDB_PIN}", "dbt"),
-    ]
+        return [*uvx, f"dbt-oss=={V2_OSS_ANSWERS['dbt_version']}", "dbt"]
+    core, adapter = PINNED_DBT["dbt_version"], PINNED_DBT["dbt_adapter_version"]
+    duckdb = ("--with", f"dbt-duckdb=={adapter}", "--with", f"duckdb=={DUCKDB_PIN}")
+    return [*uvx, f"dbt-core=={core}", *duckdb, "dbt"]
 
 
 ENGINE_KEYS = {
-    "v1": {"engine": "v1", "dbt_version": "1.12.5", "adapter_version": "1.11.0"},
-    "v2-oss": {"engine": "v2-oss", "dbt_version": "2.0.5", "adapter_version": ""},
+    "v1": {
+        "engine": "v1",
+        "dbt_version": PINNED_DBT["dbt_version"],
+        "adapter_version": PINNED_DBT["dbt_adapter_version"],
+    },
+    "v2-oss": {
+        "engine": "v2-oss",
+        "dbt_version": V2_OSS_ANSWERS["dbt_version"],
+        "adapter_version": "",
+    },
 }
 
 

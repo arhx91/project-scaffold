@@ -1074,24 +1074,42 @@ def test_the_duckdb_pin_matches_the_lock():
     assert pin == locked
 
 
+# the guide's name for each dbt tool pin of pins.yml (Hardening 48 (g))
+GUIDE_PIN_NAMES = {
+    "dbt_core_pin": "dbt-core",
+    "dbt_oss_pin": "dbt-oss",
+    "dbt_bouncer_pin": "dbt-bouncer",
+    "sqlfluff_pin": "sqlfluff",
+    "sqlfmt_pin": "sqlfmt",
+    "dbt_loom_pin": "dbt-loom",
+    "dbt_jobs_as_code_pin": "dbt-jobs-as-code",
+    "duckdb_pin": "DuckDB",
+    "mssql_python_pin": "mssql-python",
+    "azure_identity_pin": "azure-identity",
+}
+
+
 def test_the_guide_names_the_warehouse_client_pins():
-    """Hardening 25: pins.yml holds the DuckDB and the two Fabric client versions. The guide's pins sentence and its
-    `uv run --with` sentence name the same versions, so a bump in pins.yml without the guide fails here."""
+    """Hardening 25 and 48 (g): the guide's pins sentence names every `*_pin` of pins.yml with its version, and its
+    `uv run --with` sentence names the two Fabric client versions. So a bump in pins.yml without the guide fails here,
+    and so does a new pin that the sentence does not name."""
     pins = yaml.safe_load((REPO / "template/pins.yml").read_text())
-    duck, mssql, azure = (
-        pins[k]["default"]
-        for k in ("duckdb_pin", "mssql_python_pin", "azure_identity_pin")
-    )
+    assert {k for k in pins if k.endswith("_pin")} == set(GUIDE_PIN_NAMES)
     text = DBT_GUIDE.read_text()
     [sentence] = [
         ln for ln in text.splitlines() if ln.startswith("The scaffold pins are ")
     ]
-    for name, pin in (
-        ("DuckDB", duck),
-        ("mssql-python", mssql),
-        ("azure-identity", azure),
-    ):
-        assert f"{name} {pin}" in sentence, name
+    # one version in the sentence for each pin, so the sentence names no version that no pin backs
+    assert len(re.findall(r"\d+\.\d+\.\d+", sentence)) == len(GUIDE_PIN_NAMES)
+    for key, name in GUIDE_PIN_NAMES.items():
+        pin = pins[key]["default"]
+        # the version is not the start of a longer one: 2.0.1 must not match 2.0.11
+        assert re.search(
+            rf"(?<![\w-]){re.escape(name)} {re.escape(pin)}(?!\d)", sentence
+        ), (name, pin)
+    mssql, azure = (
+        pins[k]["default"] for k in ("mssql_python_pin", "azure_identity_pin")
+    )
     assert f"--with 'mssql-python=={mssql}' --with 'azure-identity=={azure}'" in text
 
 

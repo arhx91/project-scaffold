@@ -5,8 +5,8 @@ import json
 import re
 
 import pytest
-from dbt_fixture import ADOPT_BASE
-from helpers import DBT_ANSWERS, MANAGED, REPO
+from dbt_fixture import ADOPT_BASE, PINNED_DBT
+from helpers import MANAGED, REPO
 from support import SCAFFOLD, TEAM, _adopt, _fixture, commit_working_tree, sh
 
 pytestmark = pytest.mark.e2e
@@ -260,7 +260,7 @@ def test_adopt_with_the_dbt_pack_writes_the_framework_files_and_scaffold_ci_pass
     tmp_path,
 ):
     fx = _fixture(tmp_path)  # TEAM is already a dbt repo
-    r = _adopt(tmp_path, fx, {**ADOPT_BASE, **DBT_ANSWERS, "dbt_adapter": "duckdb"})
+    r = _adopt(tmp_path, fx, {**ADOPT_BASE, **PINNED_DBT, "dbt_adapter": "duckdb"})
     assert r.returncode == 0, r.stdout + r.stderr
     assert (fx / ".dbt-bouncer-baseline.json").is_file()
     assert (
@@ -269,7 +269,9 @@ def test_adopt_with_the_dbt_pack_writes_the_framework_files_and_scaffold_ci_pass
     record = next(
         (fx / "docs/decisions").glob("*-adopt-project-scaffold.md")
     ).read_text()
-    assert "- dbt-bouncer: 4.0.0 (scaffold pin)" in record
+    assert (
+        f"- dbt-bouncer: {PINNED_DBT['dbt_bouncer_version']} (scaffold pin)" in record
+    )
     sh(["git", "add", "-A"], fx)
     sh(["git", "commit", "-qm", "adopt"], fx)
     ci = sh(["make", "scaffold-ci"], fx)
@@ -282,19 +284,20 @@ def test_adopt_with_the_dbt_pack_writes_the_framework_files_and_scaffold_ci_pass
 
 def test_adopt_refuses_dbt_pins_that_do_not_install_before_any_change(tmp_path):
     """R1 (spec §3.1 trial resolve): dbt-databricks 1.12.0 caps dbt-core below 1.11.9, so uv cannot resolve it with
-    dbt-core 1.12.5. Adopt refuses with the resolver's text before the branch or any file exists."""
+    the pinned dbt-core. Adopt refuses with the resolver's text before the branch or any file exists."""
     fx = _fixture(tmp_path)
     answers = {
         **ADOPT_BASE,
-        **DBT_ANSWERS,
+        **PINNED_DBT,
         "dbt_adapter": "databricks",
         "dbt_adapter_version": "1.12.0",
     }
     r = _adopt(tmp_path, fx, answers)
     assert r.returncode == 2, r.stdout + r.stderr
     assert (
-        "the dbt pins do not install: uvx --python 3.12 --from dbt-core==1.12.5"
-        " --with dbt-databricks==1.12.0" in r.stderr
+        "the dbt pins do not install: uvx --python 3.12 --from"
+        f" dbt-core=={PINNED_DBT['dbt_version']} --with dbt-databricks==1.12.0"
+        in r.stderr
     )
     assert (
         "dbt-core" in r.stderr.split("failed (exit", 1)[1]
@@ -371,7 +374,7 @@ def test_add_pack_to_a_core_adopt_keeps_old_sql_debt_baselined(tmp_path):
     )  # the core adopt merged: the ratchet's base has the baseline
     answers = tmp_path / "dbt.json"
     answers.write_text(
-        json.dumps({k: v for k, v in DBT_ANSWERS.items() if k != "packs"})
+        json.dumps({k: v for k, v in PINNED_DBT.items() if k != "packs"})
     )
     r = sh(
         [
