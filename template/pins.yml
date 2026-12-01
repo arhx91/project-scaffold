@@ -1,17 +1,17 @@
-ty_version: {type: str, default: "0.0.84", when: false}
+ty_version: {type: str, default: "0.0.108", when: false}
 uv_audit_enabled: {type: bool, default: true, when: false}
 gitleaks_version: {type: str, default: "v8.30.1", when: false}
 gitleaks_rev: {type: str, default: "83d9cd684c87d95d656c1458ef04895a7f1cbd8e", when: false}
 gitleaks_go_module: {type: str, default: "github.com/zricethezav/gitleaks/v8", when: false}
-ruff_version: {type: str, default: "0.16.9", when: false}
+ruff_version: {type: str, default: "0.17.6", when: false}
 pre_commit_version: {type: str, default: "4.6.2", when: false}
 copier_version: {type: str, default: "9.19.1", when: false}
 # sources docs/scaffold/about.md and scripts/scaffold.py treat as published; anything else is a local checkout
 remote_src_prefixes: {type: yaml, default: ["gh:", "https://", "git@"], when: false}
 checkout_version: {type: str, default: "v7.0.1", when: false}
 checkout_sha: {type: str, default: "3d3c42e5aac5ba805825da76410c181273ba90b1", when: false}
-setup_uv_version: {type: str, default: "v10.2.0", when: false}
-setup_uv_sha: {type: str, default: "c18668ad3cf93ea998bef934396af7bb5c839dc7", when: false}
+setup_uv_version: {type: str, default: "v10.4.0", when: false}
+setup_uv_sha: {type: str, default: "1db35dd8eee11c5894872e0b383ae6c406cf738d", when: false}
 structlog_min: {type: str, default: "25.1", when: false}
 pydantic_settings_min: {type: str, default: "2.10", when: false}
 runner_image: {type: str, default: "ubuntu-24.04", when: false}

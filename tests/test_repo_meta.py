@@ -304,3 +304,82 @@ def test_copier_pin_matches_the_template_pin():
         "default"
     ]
     assert pins[0] == f"copier=={template_pin}"
+
+
+# Idea 33: Dependabot raises the pins of the repository's own workflows and .pre-commit-config.yaml. It never
+# raises template/pins.yml, so the template would ship an older pin than the repository runs. These two tests
+# make such a Dependabot pull request fail until pins.yml has the same pins. The key prefix of each action in
+# pins.yml (<prefix>_sha and <prefix>_version):
+ACTION_PIN_KEYS = {
+    "actions/checkout": "checkout",
+    "astral-sh/setup-uv": "setup_uv",
+    "actions/cache": "cache",
+    "google-github-actions/auth": "google_auth",
+}
+PIN_PARITY_HINT = "update template/pins.yml in this Dependabot pull request"
+
+
+def _template_pins() -> dict:
+    return {
+        k: v["default"]
+        for k, v in load_yaml_docs(REPO / "template/pins.yml")[0].items()
+    }
+
+
+def test_template_action_pins_match_the_repo_workflows():
+    """Idea 33: for each action that the repository's workflows use, the SHA and the version equal pins.yml."""
+    pins = _template_pins()
+    # every action pin of the template has a mapping here, so a new one is not left out of the comparison
+    assert {k for k in pins if k.endswith("_sha")} == {
+        f"{prefix}_sha" for prefix in ACTION_PIN_KEYS.values()
+    }
+    used: dict[str, set[tuple[str, str]]] = {}
+    for wf in sorted((REPO / ".github/workflows").glob("*.yml")):
+        for ln in wf.read_text().splitlines():
+            if not re.match(r"\s*(- )?uses:", ln):
+                continue
+            uses = ln.split("uses:", 1)[1].strip()
+            m = re.fullmatch(
+                r"([\w.-]+/[\w.-]+)@([0-9a-f]{40})  # (v\d+\.\d+\.\d+)", uses
+            )
+            assert m, (
+                f"{wf.name}: action not pinned as <owner>/<name>@<sha>  # <version>: {uses}"
+            )
+            used.setdefault(m[1], set()).add((m[2], m[3]))
+    unmapped = sorted(set(used) - set(ACTION_PIN_KEYS))
+    assert unmapped == [], (
+        f"add these actions to ACTION_PIN_KEYS (and to pins.yml): {unmapped}"
+    )
+    compared = [
+        (
+            action,
+            pin,
+            (
+                pins[f"{ACTION_PIN_KEYS[action]}_sha"],
+                pins[f"{ACTION_PIN_KEYS[action]}_version"],
+            ),
+        )
+        for action, repo_pins in used.items()
+        for pin in repo_pins
+    ]
+    assert compared  # presence sibling: at least one action was compared
+    mismatched = [
+        (action, repo, tmpl) for action, repo, tmpl in compared if repo != tmpl
+    ]
+    assert mismatched == [], (
+        f"{PIN_PARITY_HINT}: (action, repo pin, template pin) {mismatched}"
+    )
+
+
+def test_template_gitleaks_pin_matches_the_repo_hook():
+    """Idea 33: the gitleaks hook of the template has the rev and the version of the repository's own hook."""
+    pins = _template_pins()
+    text = (REPO / ".pre-commit-config.yaml").read_text()
+    rev = re.search(
+        r"repo: https://github.com/gitleaks/gitleaks\n\s*rev: \"([0-9a-f]{40})\"", text
+    )
+    assert rev, "no gitleaks rev"
+    assert (pins["gitleaks_rev"], pins["gitleaks_version"]) == (
+        rev[1],
+        _gitleaks_frozen_version(),
+    ), PIN_PARITY_HINT

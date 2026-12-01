@@ -691,6 +691,8 @@ def test_every_uv_ignored_tool_has_a_bump_migration(tmp_path):
     for m in runs:
         for tool, key in bump.TOOLS.items():
             assert f'"{tool}=={{{{ {key} }}}}"' in m["command"], (tool, m)
+        # after-stage: bump_tools.py is in the new render; only a Python project has it and a uv lock
+        assert m.get("when") == "{{ _stage == 'after' and 'python' in packs }}", m
 
 
 def test_a_changed_tool_pin_ships_a_bump_migration():
@@ -1103,7 +1105,7 @@ OWNED_SCRIPTS = {
     # the warehouse clients are not in the dev environment; every other rule still applies
     "dbt_warehouse": (
         "{% if 'dbt' in packs and (dbt_billed_tier | default(false)) %}dbt_warehouse.py{% endif %}",
-        ["--ignore", "unresolved-import"],
+        ["--ignore", "import-not-found"],
     ),
     "dbt_jobs": (
         "{% if 'dbt' in packs and (orchestration | default('self-hosted')) == 'platform' %}dbt_jobs.py{% endif %}",
