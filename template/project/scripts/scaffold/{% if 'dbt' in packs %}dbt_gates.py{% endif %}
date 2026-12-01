@@ -140,8 +140,8 @@ def load_config(root: Path) -> Config:
     missing = [x.name for x in fields(Config) if x.name not in data]
     if missing:
         raise GateError(f"{CONFIG} lacks {', '.join(missing)}: run the scaffold update to render it")
-    values = {x.name: data[x.name] for x in fields(Config)}
-    return Config(**{k: [str(p) for p in v] if k == "projects" else str(v) for k, v in values.items()})
+    values = {x.name: str(data[x.name]) for x in fields(Config) if x.name != "projects"}
+    return Config(projects=[str(p) for p in data["projects"]], **values)
 
 
 # dbt platform orchestration (v0.4.2): read only by the jobs validate step and dbt_jobs.py, so Config stays as it is
@@ -490,7 +490,11 @@ def audit(root: Path, cfg: Config, run: Runner = RUN, jobs: JConfig | None = Non
     for proj in project_order(root, cfg.projects):
         d = root / proj
         if not _packages_declared(d):
-            print(f"scaffold-dbt-audit: {proj}: no packages declared; lock check skipped")
+            # Hardening 42 (e): a skip line alone reads as a pass
+            print(
+                f"scaffold-dbt-audit: {proj}: no packages declared; lock check skipped,"
+                " so for packages this gate checked nothing"
+            )
             continue
         lock = d / "package-lock.yml"
         if not lock.is_file():
@@ -604,7 +608,7 @@ def formatter_argv(cfg: Config) -> list[str]:
 def _owner(rel: str, projects: list[str]) -> str | None:
     """The project a repo-relative path belongs to: the deepest listed folder that holds it (. holds everything)."""
     holders = [p for p in projects if p == "." or rel.startswith(f"{p}/")]
-    return max(holders, key=lambda p: (p != ".", len(p)), default=None)
+    return max(holders, key=lambda p: (p != ".", len(p))) if holders else None
 
 
 def _sql_inputs(root: Path, cfg: Config, proj: str, names: list[str]) -> list[str]:
@@ -642,6 +646,16 @@ def sqlfluff_config(root: Path, proj: str) -> str | None:
     return None
 
 
+# Hardening 42 (c): sqlfluff lint exits 1 on findings. A crash exits 1 too (4.3.0 probe: load_macros_from_path names a
+# missing folder) and Python prints the traceback; any other exit is no finding either (as dbt-bouncer, K4).
+SQLFLUFF_FINDINGS = 1
+TRACEBACK = "Traceback (most recent call last)"
+
+
+def _sqlfluff_crashed(code: int, output: str) -> bool:
+    return code != SQLFLUFF_FINDINGS or TRACEBACK in output
+
+
 def _format_check(root: Path, cfg: Config, proj: str, files: list[str], run: Runner) -> list[str]:
     argv = formatter_argv(cfg)
     if cfg.sql_formatter == "sqlfluff":
@@ -651,10 +665,13 @@ def _format_check(root: Path, cfg: Config, proj: str, files: list[str], run: Run
         if sqlfluff_config(root, proj) is None:  # R5: the team's own dialect wins wherever its config applies
             argv += ["--dialect", SQLFLUFF_DIALECT[cfg.adapter]]
     r = run([*argv, *files], root, ENV)
-    if r.returncode:
-        print(_output(r))
-        return [f"{proj}: {cfg.sql_formatter} found issues in {len(files)} checked files (exit {r.returncode})"]
-    return []
+    if not r.returncode:
+        return []
+    output = _output(r)
+    print(output)
+    if cfg.sql_formatter == "sqlfluff" and _sqlfluff_crashed(r.returncode, output):
+        return [f"{proj}: sqlfluff crashed (exit {r.returncode}); the output above names the cause"]
+    return [f"{proj}: {cfg.sql_formatter} found issues in {len(files)} checked files (exit {r.returncode})"]
 
 
 def lint(root: Path, cfg: Config, before: str | None = None, run: Runner = RUN) -> list[str]:

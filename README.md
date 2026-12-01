@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.7.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.7.1) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -28,7 +28,7 @@ An example: many projects have the rule "every lint suppression must explain its
 ```text
 $ make scaffold-guard
 GUARD: src/demo/sync.py:14: suppression without why:/until:
-review-only rules: 5
+review-only rules: 6
 make: *** [scaffold-guard] Error 1
 ```
 
@@ -49,7 +49,7 @@ The checks cost setup time and some friction on every commit. That cost pays bac
 | A new Python tool, CLI, service or LLM backend that you will maintain | Yes, `audience: personal` | You get the full agent layer, the personal review skill and every gate from the first commit. |
 | A new Python repository for a client, and the client team will inherit it | Yes, `audience: client` | The client gets the core, which works without Claude Code. The agent layer (`CLAUDE.md` and `.claude/`) is optional, and personal rules never enter the repository. |
 | A client repository that you build with Claude Code, but the client does not use it | Yes, `client` with `agent_layer: yes` and `personal_overlay: yes` | You keep your review skill on your machine, and git ignores it. |
-| A project where an agent writes most of the code | Yes, with the agent layer on and `claude_commits: never` or `ask` | The guard, the isolated reviewer and the commit permission catch much of what an agent skips. The commit permission is not a lock: an agent can work around it. |
+| A project where an agent writes most of the code | Yes, with the agent layer on and `claude_commits: never` or `ask` | The guard, the isolated reviewer and the commit permission catch much of what an agent skips. The commit permission is not a lock. It covers `git commit` and the usual other ways to make a commit. Other spellings stay open. Examples are `git pull` (it can make a merge commit), a full path to git and a script that runs git. |
 | An experiment that you expect to grow into a tool | Yes, at the start | The gates are cheapest on the first commit. |
 | An existing repository | Yes, with /scaffold:adopt | You get the constitution, the guard, the isolated reviewer, the decision ledger and the secret scan. Your Makefile targets, your CI and your files outside the scaffold blocks do not change. The Python pack cannot be adopted in this release. |
 | An existing dbt project | Yes, with /scaffold:adopt and the dbt pack | You get four free dbt gates: lint, typecheck, test and audit. They need no warehouse and no credentials. A baseline holds today's debt, so the gates judge only what changes after adoption. Optional: a billed tier on BigQuery or Fabric that builds the changed models of each pull request ([the billed tier](docs/packs/dbt.md#the-billed-tier)). Or: your dbt platform jobs as code in `jobs/*.yml`, with a plan comment on each pull request ([dbt platform orchestration](docs/packs/dbt.md#dbt-platform-orchestration)). See [docs/packs/dbt.md](docs/packs/dbt.md). |
@@ -233,7 +233,7 @@ The skill asks you one question at a time. It writes your answers to a temporary
 | `packs` | The stack packs. For a new project, only `python` in this release. A new project needs at least one pack. |
 | `audience` | `personal` or `client`. A client repository never receives personal rules. The render tests search every client render for personal markers. |
 | `agent_layer` | The skill asks it only for `client`. For personal projects the answer is always yes. Yes renders `CLAUDE.md` and `.claude/` (reviewer agent, `/isolated-review` skill, rules, rubric and `settings.json`). No gives a repository without agent files. |
-| `claude_commits` | If the agent layer is on, the skill asks this question. `never` (the default) and `ask` both add the constitution rule "Claude does not commit". `.claude/settings.json` then contains a `deny` or an `ask` permission on `Bash(git commit *)`, and nothing else. A personal `settings.local.json` cannot remove these prompts, because deny wins over ask, and ask wins over allow. `allowed` adds neither. |
+| `claude_commits` | If the agent layer is on, the skill asks this question. `never` (the default) and `ask` both add the constitution rule "Claude does not commit". `.claude/settings.json` then contains eight `deny` or eight `ask` entries, one for each usual way to make a commit: `Bash(git commit *)`, `Bash(git -C * commit *)`, `Bash(git -c * commit *)`, `Bash(git merge *)`, `Bash(git cherry-pick *)`, `Bash(git revert *)`, `Bash(git am *)` and `Bash(git rebase *)`. The scaffold adds nothing else. A personal `settings.local.json` cannot remove these prompts, because deny wins over ask, and ask wins over allow. `allowed` adds neither. |
 | `personal_overlay` | If the audience is `client` and the agent layer is on, the skill asks this question (default no). Yes writes the git-ignored `/isolated-review-personal` skill. Personal projects always get it. This answer goes to the skill only, not to copier. |
 | `decisions_dir` | The decisions folder. The default is `docs/decisions`. If you want a different folder, the skill asks for it. |
 | Python pack questions | `python_version` and `observability`: [docs/packs/python.md](docs/packs/python.md#questions-the-pack-asks). |
@@ -414,6 +414,17 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating to v0.7.1
+
+- Python projects: if the scrub-keys file is missing, the new function `require_scrub_keys(path)` raises an error. Change the call at the entry point to `configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))`. [docs/packs/python.md](docs/packs/python.md) shows how to find `REPO_ROOT`. The old `load_scrub_keys` still works, and it still returns an empty set for a missing file. Existing projects do not get the new seed tests, because the update never rewrites a seed.
+- Python projects: JSON logs and console logs now both carry the traceback as plain text, with no local variables. That text includes the exception message, which the scrubber does not mask, and it goes wherever stderr goes. Privacy-bound code logs the exception type only. The Python doctrine shows the pattern with `noqa: TRY400`. Developers no longer see the rich console tracebacks.
+- The scaffold hooks now run at the pre-commit stage only. The `gitleaks-tree` hook stays manual. `make scaffold-hooks` now also installs every hook type that `.pre-commit-config.yaml` uses, and it fails on an invalid config. After this update, run `make scaffold-hooks` again in every clone. A clone that installed only pre-push hooks runs no scaffold hooks until then. A team hook without a stage now also runs at each installed hook type, for example on push.
+- `stages: [pre-commit]` needs pre-commit 3.2 or newer in every tool that reads `.pre-commit-config.yaml`. The scaffold's pinned pre-commit 4.6.2 is new enough. A team's own older pre-commit is not.
+- With `claude_commits: never` or `ask`, `.claude/settings.json` now denies or asks eight ways to make a commit: `git commit`, `git -C <dir> commit`, `git -c <key>=<value> commit`, `git merge`, `git cherry-pick`, `git revert`, `git am` and `git rebase`. The sync of `.claude/settings.json` removes only the entries that the previous scaffold render wrote, and it prints a warning for each entry that it removes. If you switch modes (to `allowed`, or between `never` and `ask`), the sync also removes a team entry that is identical to a scaffold entry. Add it again after the update.
+- dbt projects: if the `macros` folder does not exist, the seed `.sqlfluff` does not name it. The dbt lint gate now reports a sqlfluff crash as a crash, not as lint findings. The update does not rewrite an existing `.sqlfluff`. If your project has no `macros/` folder, delete the `[sqlfluff:templater:jinja]` section with `load_macros_from_path` from `.sqlfluff`. Or create `macros/` and commit a file in it.
+- The copier commands in the guard message and in `scripts/scaffold/dbt.yml` now keep the template version (`--vcs-ref=:current:`). Before, they pulled the newest template.
+- Text changes. The guard's `review-only rules:` count rises by 1, or by 2 with the dbt pack. The constitution rules on naming, suppressions and logging scope have new words. The evidence format in `CLAUDE.md` is now one block per mutation. The ruff input count now includes `.md` and `.ipynb` files. The no-packages line of the dbt audit now ends with "this gate checked nothing".
 
 ### Updating to v0.7.0
 

@@ -1093,6 +1093,49 @@ def test_the_guide_names_the_warehouse_client_pins():
     assert f"--with 'mssql-python=={mssql}' --with 'azure-identity=={azure}'" in text
 
 
+SCAFFOLD_SCRIPTS = REPO / "template/project/scripts/scaffold"
+# the owned scripts a project's ty gate could read, with the extra ty arguments of each
+OWNED_SCRIPTS = {
+    "guard": ("guard.py", []),
+    "inputs": ("inputs.py", []),
+    "sync_blocks": ("sync_blocks.py", []),
+    "dbt_gates": ("{% if 'dbt' in packs %}dbt_gates.py{% endif %}", []),
+    # the warehouse clients are not in the dev environment; every other rule still applies
+    "dbt_warehouse": (
+        "{% if 'dbt' in packs and (dbt_billed_tier | default(false)) %}dbt_warehouse.py{% endif %}",
+        ["--ignore", "unresolved-import"],
+    ),
+    "dbt_jobs": (
+        "{% if 'dbt' in packs and (orchestration | default('self-hosted')) == 'platform' %}dbt_jobs.py{% endif %}",
+        [],
+    ),
+    "bump_tools": ("{% if 'python' in packs %}bump_tools.py{% endif %}", []),
+}
+
+
+@pytest.mark.matrix
+@pytest.mark.parametrize(
+    ("name", "args"), OWNED_SCRIPTS.items(), ids=list(OWNED_SCRIPTS)
+)
+def test_owned_scripts_pass_ty(name, args):
+    """Hardening 47 (b): the template ships these scripts, so they pass the type checker it pins for projects."""
+    script, extra = args
+    path = SCAFFOLD_SCRIPTS / script
+    assert path.is_file(), name
+    ty = yaml.safe_load((REPO / "template/pins.yml").read_text())["ty_version"][
+        "default"
+    ]
+    # FileNotFoundError without uvx: red, never skipped
+    r = subprocess.run(
+        ["uvx", f"ty@{ty}", "check", "--python", ".venv", *extra, str(path)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def _is_subsequence(old: list[str], new: list[str]) -> bool:
     rest = iter(new)
     return all(p in rest for p in old)

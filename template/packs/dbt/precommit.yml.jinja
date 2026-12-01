@@ -8,6 +8,7 @@
         language: system
         entry: uv run --python 3.12 --script scripts/scaffold/dbt_gates.py lint-files
         types: [sql]
+        stages: [pre-commit]
 {%- if '.' not in dbt_projects %}
         files: ^({% for p in dbt_projects %}{{ p | replace('.', '\\.') }}/{{ '|' if not loop.last }}{% endfor %})
 {%- endif %}

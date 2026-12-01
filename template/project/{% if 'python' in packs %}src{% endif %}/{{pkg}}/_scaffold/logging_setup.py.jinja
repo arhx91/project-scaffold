@@ -22,6 +22,13 @@ def load_scrub_keys(path: Path) -> frozenset[str]:
     return frozenset(ln.strip().lower() for ln in path.read_text().splitlines() if ln.strip())
 
 
+def require_scrub_keys(path: Path) -> frozenset[str]:
+    """load_scrub_keys for an entry point: a missing list is an error, not an empty list that masks nothing."""
+    if not path.exists():
+        raise FileNotFoundError(f"{path} is missing: create an empty file there if no key needs masking")
+    return load_scrub_keys(path)
+
+
 def scrub_processor(keys: frozenset[str]) -> Processor:
     """Return a structlog processor that masks the values of the listed keys (case-insensitive) with "***"."""
 
@@ -38,7 +45,13 @@ def configure_logging(settings: ScaffoldSettings, scrub_keys: frozenset[str] = f
     fmt = settings.log_format
     if fmt == "auto":
         fmt = "console" if sys.stderr.isatty() else "json"
-    renderer: Any = structlog.dev.ConsoleRenderer() if fmt == "console" else structlog.processors.JSONRenderer()
+    # plain_traceback is a backup. format_exc_info runs first in the shared chain, so the renderer gets a string.
+    # If a raw exc_info ever reaches it, plain_traceback keeps the locals out (rich would print every frame's locals)
+    renderer: Any = (
+        structlog.dev.ConsoleRenderer(exception_formatter=structlog.dev.plain_traceback)
+        if fmt == "console"
+        else structlog.processors.JSONRenderer()
+    )
     shared: list[Any] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
@@ -48,8 +61,10 @@ def configure_logging(settings: ScaffoldSettings, scrub_keys: frozenset[str] = f
 {%- if observability == 'logfire' %}
     token = settings.logfire_token.get_secret_value() if settings.logfire_token else None
     logfire.configure(send_to_logfire=settings.logfire_send_to_logfire, token=token)
-    shared.append(logfire.StructlogProcessor())
+    shared.append(logfire.StructlogProcessor())  # reads exc_info itself, so it runs before format_exc_info
 {%- endif %}
+    # last: the traceback becomes the `exception` string, with no locals (dict_tracebacks would show them)
+    shared.append(structlog.processors.format_exc_info)
     structlog.configure(
         processors=[*shared, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),

@@ -4,7 +4,11 @@
 - Guard tests go in `tests/guards/`; the type canary is `tests/canary/typegate.py`.
 - Build broken fixtures inside the test, in pytest's `tmp_path`.
 - Assert logs with `structlog.testing.capture_logs()`{% if observability == 'logfire' %} and spans with Logfire's `capfire` fixture{% endif %}.
-- Call `configure_logging(Settings(), load_scrub_keys(Path("scrub_keys.txt")))` once at the entry point, before any logger is used (loggers cache on first use).
+- Call `configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))` once at the entry point, before any logger is used (loggers cache on first use). Find `REPO_ROOT` from the entry point's own file, not the working directory: `Path(__file__).resolve().parents[2]` when the entry point is `src/{{ pkg }}/__main__.py`.
+- A non-editable install puts the package in site-packages. There, `Path(__file__).resolve().parents[n]` points into site-packages, not to the repository. So a packaged deployment passes the scrub-keys path explicitly, for example from `Settings`.
+- The scrubber masks exact top-level keys only. Exception text goes around it, so privacy-bound code logs the exception type only: `log.error("load failed", error_type=type(exc).__name__)  # noqa: TRY400 why: privacy, the exception text can hold personal data; until: ruff.toml lets this project ignore TRY400 (Hardening 44)`.
+- These logging rules cover the project's own logging, not a library that writes to file descriptors 1 and 2 itself. A subprocess test checks that case: run the entry point with `subprocess.run(..., capture_output=True)` and assert that no listed value is in its stdout or stderr.
+- Before a mutation run, clear `__pycache__` or set `PYTHONDONTWRITEBYTECODE=1`: a stale `.pyc` can run the code from before the mutation and give a false pass.
 - Every error path logs: a test asserts the error event is present (presence sibling).
 - pytest-randomly shuffles test order; an order-dependent test fails intermittently — fix it, don't pin the seed.
 - The type canary in `tests/canary/typegate.py` has two mutations per case: make a line well-typed (red via `unused-ignore-comment`), or drop its comment (red via the error code).

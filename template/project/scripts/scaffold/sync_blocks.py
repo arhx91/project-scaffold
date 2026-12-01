@@ -10,7 +10,9 @@ file, named `<name>.blocks`: the suffix goes last, so prettier, check-yaml and e
 never parse it as YAML or markdown. A source holds `@@ <part> @@` sections; the optional `@@ preamble @@` is written
 once, when the file is created. A source that was not rendered (agent layer off) is skipped, so no file is created
 for it. `.claude/settings.json` has no comments, so it gets a structured merge from settings.lines instead
-(spec §1.3b). A refusal is atomic: every target's new content is computed and validated before any file is written."""
+(spec §1.3b). A refusal is atomic: every target's new content is computed and validated before any file is written.
+
+`sync_blocks.py hook-types` syncs nothing: it prints the git hook types `make scaffold-hooks` installs."""
 
 import json
 import re
@@ -267,16 +269,36 @@ def apply(text: str, target: Target, parts: dict[str, str]) -> tuple[str, list[s
     return new, warnings
 
 
-def _setting_entries(path: Path) -> list[tuple[str, str]]:
+def _parse_entries(text: str, where: object) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    for ln in path.read_text().splitlines() if path.is_file() else []:
+    for ln in text.splitlines():
         if not ln.strip():
             continue
         key, _, entry = ln.strip().partition(" ")
         if not key.startswith("permissions.") or not entry:
-            raise _fail(f"{path}: expected 'permissions.<list> <entry>', got {ln!r}")
+            raise _fail(f"{where}: expected 'permissions.<list> <entry>', got {ln!r}")
         out.append((key.split(".", 1)[1], entry))
     return out
+
+
+def _setting_entries(path: Path) -> list[tuple[str, str]]:
+    return _parse_entries(path.read_text(), path) if path.is_file() else []
+
+
+def _previous_entries(root: Path) -> list[tuple[str, str]]:
+    """The entries the previous render wrote: its settings.lines in git HEAD. Update and adopt need a clean,
+    committed tree, so HEAD holds the previous render. No git, no commit or no such file in HEAD gives none."""
+    try:
+        r = subprocess.run(
+            ["git", "show", f"HEAD:./{SETTINGS_LINES.as_posix()}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:  # git is not installed
+        return []
+    return _parse_entries(r.stdout, f"HEAD:{SETTINGS_LINES}") if r.returncode == 0 else []
 
 
 def _json(value: object, depth: int = 0, used: int = 0, tail: int = 0) -> str:
@@ -297,14 +319,23 @@ def _json(value: object, depth: int = 0, used: int = 0, tail: int = 0) -> str:
     return json.dumps(value)
 
 
-def settings_text(root: Path) -> str | None:
+def settings_text(root: Path, warnings: list[str] | None = None) -> str | None:
     """The new `.claude/settings.json` text, or None when it must not be written (spec §1.3b).
 
-    Structured merge: drop retired entries, add current ones, touch nothing else. Computes only; `sync` writes."""
+    Structured merge: drop retired entries, add current ones, touch nothing else. Computes only; `sync` writes.
+    Retired are the entries the scaffold wrote and no longer writes: those of settings.retired.lines (applied on
+    every sync) and those of the previous render's settings.lines (git HEAD), minus the current ones. An
+    entry the scaffold never wrote is the team's, so it stays under its own key. Each removal is reported in
+    `warnings`."""
     if not (root / SETTINGS_LINES).is_file() and not (root / SETTINGS_RETIRED).is_file():
         return None  # agent layer off: the scaffold never reads or writes the team's settings.json (plan R19)
     target = root / SETTINGS
-    retired, current = _setting_entries(root / SETTINGS_RETIRED), _setting_entries(root / SETTINGS_LINES)
+    current = _setting_entries(root / SETTINGS_LINES)
+    retired = [
+        e
+        for e in dict.fromkeys(_setting_entries(root / SETTINGS_RETIRED) + _previous_entries(root))
+        if e not in current
+    ]
     if not current and not target.exists():
         return None  # nothing to add and nothing to clean: never create an empty settings.json
     old = target.read_text() if target.exists() else None
@@ -322,6 +353,11 @@ def settings_text(root: Path) -> str | None:
     for lst, entry in retired:
         if entry in perms.get(lst, []):
             perms[lst].remove(entry)
+            if warnings is not None:
+                warnings.append(
+                    f"{SETTINGS}: removed permissions.{lst} {entry}, which the scaffold wrote before;"
+                    " if your team wants it, add it back after you commit this change"
+                )
     for lst, entry in current:
         if entry not in perms.setdefault(lst, []):
             perms[lst].append(entry)
@@ -365,7 +401,7 @@ def sync(root: Path) -> list[str]:
         warnings += warns
         if new != old:
             writes.append((path, new, crlf))
-    settings = settings_text(root)
+    settings = settings_text(root, warnings)
     if settings is not None:
         writes.append((root / SETTINGS, settings, _read(root / SETTINGS)[1]))
     for path, text, crlf in writes:
@@ -385,9 +421,73 @@ def _migrating(root: Path) -> bool:
     return r.returncode == 0 and (Path(r.stdout.strip()) / MIGRATING).is_file()
 
 
+PRECOMMIT_CONFIG = Path(".pre-commit-config.yaml")
+HOOK_TYPES_COMMAND = "hook-types"
+# the git hook types pre-commit installs; a stage outside this set (`manual`) installs nothing
+HOOK_TYPES = (
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-checkout",
+    "post-commit",
+    "post-merge",
+    "post-rewrite",
+    "pre-rebase",
+)
+LEGACY_STAGES = {"commit": "pre-commit", "merge-commit": "pre-merge-commit", "push": "pre-push"}
+
+
+def _stages(value: object, where: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
+        raise _fail(f"{PRECOMMIT_CONFIG}: {where} must be a list of stage names")
+    return value
+
+
+def hook_types(config: dict) -> list[str]:
+    """Every git hook type that a hook's `stages` or `default_stages` names, plus `pre-commit`, sorted.
+
+    The plain `pre-commit install` installs only the team's `default_install_hook_types`; the scaffold's own hooks
+    run on `pre-commit`, so that type is always included. A hook a remote repository's manifest gives a stage is
+    not seen here: only the config's own text is read."""
+    if not isinstance(config, dict):
+        raise _fail(f"{PRECOMMIT_CONFIG}: expected a mapping at the top level")
+    stages = list(_stages(config.get("default_stages"), "default_stages"))  # a copy: the config stays as read
+    repos = config.get("repos") or []
+    if not isinstance(repos, list):
+        raise _fail(f"{PRECOMMIT_CONFIG}: repos must be a list")
+    for repo in repos:
+        hooks = repo.get("hooks") if isinstance(repo, dict) else None
+        if not isinstance(hooks, list) or not all(isinstance(h, dict) for h in hooks):
+            raise _fail(f"{PRECOMMIT_CONFIG}: every repo needs a list of hooks")
+        for hook in hooks:
+            stages += _stages(hook.get("stages"), f"the stages of hook {hook.get('id')!r}")
+    named = {LEGACY_STAGES.get(s, s) for s in stages}
+    return sorted((named & set(HOOK_TYPES)) | {"pre-commit"})
+
+
+def _print_hook_types(root: Path) -> int:
+    f = root / PRECOMMIT_CONFIG
+    if not f.is_file():
+        raise _fail(f"{PRECOMMIT_CONFIG}: not found; run make scaffold-hooks at the repository root")
+    try:
+        config = yaml.safe_load(f.read_text())
+    except yaml.YAMLError as e:
+        raise _fail(f"{PRECOMMIT_CONFIG}: not valid YAML ({e}); fix it and re-run") from e
+    for hook_type in hook_types(config):
+        print(hook_type)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     root = Path.cwd()
+    # make scaffold-hooks: print the hook types to install and nothing else; it never syncs
+    if args[:1] == [HOOK_TYPES_COMMAND]:
+        return _print_hook_types(root)
     # copier runs _tasks between the v0.2.0 migration's stages, on the v0.1.x tree: syncing there only warns,
     # and the after-stage throws that work away and syncs itself
     if COPIER_TASK in args and _migrating(root):

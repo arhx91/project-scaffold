@@ -56,7 +56,19 @@ def test_core_only_adopt_keeps_the_team_content_and_passes_scaffold_ci(tmp_path)
             ln for ln in TEAM[rel].splitlines() if ln.strip()
         ], rel
     assert json.loads((fx / ".claude/settings.json").read_text()) == {
-        "permissions": {"allow": ["Bash(dbt *)"], "deny": ["Bash(git commit *)"]}
+        "permissions": {
+            "allow": ["Bash(dbt *)"],
+            "deny": [
+                "Bash(git commit *)",
+                "Bash(git -C * commit *)",
+                "Bash(git -c * commit *)",
+                "Bash(git merge *)",
+                "Bash(git cherry-pick *)",
+                "Bash(git revert *)",
+                "Bash(git am *)",
+                "Bash(git rebase *)",
+            ],
+        }
     }
     assert (
         "ci: scaffold-ci" not in (fx / "Makefile").read_text()

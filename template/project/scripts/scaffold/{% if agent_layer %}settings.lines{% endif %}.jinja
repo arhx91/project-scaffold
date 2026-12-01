@@ -1,3 +1,3 @@
-{% if claude_commits == 'never' %}permissions.deny Bash(git commit *)
-{% elif claude_commits == 'ask' %}permissions.ask Bash(git commit *)
-{% endif -%}
+{% set mode = {'never': 'deny', 'ask': 'ask'}.get(claude_commits) -%}
+{% if mode %}{% for spelling in ['git commit *', 'git -C * commit *', 'git -c * commit *', 'git merge *', 'git cherry-pick *', 'git revert *', 'git am *', 'git rebase *'] %}permissions.{{ mode }} Bash({{ spelling }})
+{% endfor %}{% endif -%}

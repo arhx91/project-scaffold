@@ -365,6 +365,18 @@ def test_audit_skips_a_project_without_packages(repo, capsys):
     assert "no packages declared" in capsys.readouterr().out
 
 
+def test_audit_says_it_checked_nothing_without_packages(repo, capsys):
+    """Hardening 42 (e): a skip line alone reads as a pass; it says that the lock check proved nothing."""
+    project(repo, ".", "jaffle")
+    assert gates(repo).audit(repo, _cfg(gates(repo), ["."]), run=Fake()) == []
+    (line,) = [
+        ln
+        for ln in capsys.readouterr().out.splitlines()
+        if "no packages declared" in ln
+    ]
+    assert line.endswith("this gate checked nothing")
+
+
 def test_every_tool_call_turns_telemetry_off(repo):
     project(repo, ".", "jaffle", packages=True)  # packages: deps runs as well as parse
     (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
@@ -715,6 +727,50 @@ def test_lint_files_runs_sqlfmt_as_a_check(repo):
         argv[-3:] == ["--check", "--diff", "models/a.sql"] and "--templater" not in argv
     )
     assert errors == [".: sqlfmt found issues in 1 checked files (exit 1)"]
+
+
+TRACEBACK = (
+    "Traceback (most recent call last):\n"
+    '  File "jinja.py", line 194, in _extract_macros_from_path\n'
+    "ValueError: Path does not exist: macros\n"
+)
+
+
+def _sqlfluff_lint(repo, code: int, stdout: str, stderr: str) -> list[str]:
+    """lint_files on one model, with a runner that answers (code, stdout, stderr)."""
+    project(repo, ".", "jaffle")
+
+    def runner(argv, cwd, env):
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    return gates(repo).lint_files(
+        repo, _cfg(gates(repo), ["."]), ["models/a.sql"], run=runner
+    )
+
+
+CRASH = ".: sqlfluff crashed (exit {}); the output above names the cause"
+
+
+def test_lint_files_reports_a_crash_with_exit_1_as_a_crash(repo, capsys):
+    """Hardening 42 (c): sqlfluff 4.3.0 exits 1 on a crash too (probe: load_macros_from_path names a missing
+    folder), and Python prints the traceback on stderr. Exit 1 alone is no finding."""
+    assert _sqlfluff_lint(repo, 1, "", TRACEBACK) == [CRASH.format(1)]
+    assert "Path does not exist: macros" in capsys.readouterr().out
+
+
+def test_lint_files_reports_a_crash_with_another_exit_as_a_crash(repo):
+    """Any exit other than 0 and 1 is no lint finding (as dbt-bouncer, K4)."""
+    assert _sqlfluff_lint(repo, 2, "", "Error: no such option") == [CRASH.format(2)]
+
+
+def test_lint_files_still_reports_findings(repo, capsys):
+    findings = (
+        "== [models/a.sql] FAIL\nL:   1 | P:   9 | LT01 | Expected only single space.\n"
+    )
+    assert _sqlfluff_lint(repo, 1, findings, "") == [
+        ".: sqlfluff found issues in 1 checked files (exit 1)"
+    ]
+    assert "LT01" in capsys.readouterr().out
 
 
 def test_lint_files_gives_each_file_to_its_deepest_project(repo):

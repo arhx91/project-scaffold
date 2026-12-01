@@ -1,4 +1,4 @@
-# Rendered by the dbt pack from the copier answers; change it with copier update -d <answer>=<value>.
+# Rendered by the dbt pack from the copier answers; change one with copier update --vcs-ref=:current: -a .copier-answers.scaffold.yml --trust --defaults -d <answer>=<value>, which keeps the template version (without --vcs-ref=:current: copier pulls the newest template). The DuckDB pin moves only with a scaffold release.
 projects: {{ dbt_projects | tojson }}
 engine: {{ engine }}
 adapter: {{ dbt_adapter }}

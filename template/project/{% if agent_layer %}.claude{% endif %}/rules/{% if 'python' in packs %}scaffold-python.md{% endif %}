@@ -5,5 +5,5 @@ paths:
 ---
 - Parse at the IO border; add config fields to `Settings` in `src/*/settings.py`.
 - Log with `get_logger()`; never configure logging elsewhere.
-- Call `configure_logging(Settings(), load_scrub_keys(Path("scrub_keys.txt")))` once at the entry point, before any logger is used (loggers cache on first use).
+- Call `configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))` once at the entry point, before any logger is used (loggers cache on first use). Find `REPO_ROOT` from the entry point's own file, not the working directory: `Path(__file__).resolve().parents[2]` when the entry point is `src/<package>/__main__.py`.
 - Never delete `tests/canary/typegate.py` lines; a canary line that stops being flagged is a finding.

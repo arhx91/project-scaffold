@@ -14,8 +14,9 @@ SCAFFOLD_AUDIT_TARGETS := scaffold-core-audit
 scaffold-help: ## List the scaffold's targets
 	@grep -hE '^scaffold-[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "%-28s %s\n", $$1, $$2}' | sort
 
-scaffold-hooks: ## Install the git pre-commit hooks (run once after cloning)
+scaffold-hooks: ## Install the git hooks: the team's default types, then each type the config's stages name (run once after cloning)
 	uvx pre-commit@{{ pre_commit_version }} install
+	types=$$(uv run --script scripts/scaffold/sync_blocks.py hook-types) || exit 1; for t in $$types; do uvx pre-commit@{{ pre_commit_version }} install --hook-type $$t || exit 1; done
 
 scaffold-lint: $(SCAFFOLD_LINT_TARGETS) ## Lint all packs
 

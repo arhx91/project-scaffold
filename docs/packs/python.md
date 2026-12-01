@@ -22,16 +22,19 @@ class Settings(ScaffoldSettings):
 ```
 
 ```python
-# At your entry point, once, before any logger is used:
-configure_logging(Settings(), load_scrub_keys(Path("scrub_keys.txt")))
+# At your entry point, once, before any logger is used. Find REPO_ROOT from the entry point's own file, not the
+# working directory (here the entry point is src/<pkg>/__main__.py).
+REPO_ROOT = Path(__file__).resolve().parents[2]
+configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))
 log = get_logger(__name__)
 log.info("sync_started", source="orders", password="hunter2")  # password is written as "***"
 ```
 
-Four facts about this setup:
+Five facts about this setup:
 
 - `ScaffoldSettings` reads `.env` and gives you `log_level` and `log_format`. If `log_format` is `auto`, the output is readable console text in a terminal and JSON everywhere else.
-- `scrub_keys.txt` lists the field names that the logger masks: `password`, `secret`, `token`, `authorization` and `api_key`. The logger masks structured fields only. It does not mask a secret inside the message text.
+- `require_scrub_keys` raises an error when `scrub_keys.txt` is missing; create an empty file if no key needs masking. `load_scrub_keys` still exists and returns an empty set for a missing file, so the call of an existing project keeps working until it switches.
+- `scrub_keys.txt` lists the field names that the logger masks: `password`, `secret`, `token`, `authorization` and `api_key`. The logger masks structured fields only. It does not mask a secret inside the message text, or inside the exception text, which JSON logs now carry.
 - In `src/`, ruff bans `os.environ`, `os.getenv`, `logging.getLogger`, `structlog.configure` and `logfire.configure`. In `src/` and `tests/`, it bans `print()`. Read environment values through `Settings`, and log through `get_logger()`.
 - The `observability` answer adds Logfire or a setting for an OpenTelemetry endpoint. See [Questions the pack asks](#questions-the-pack-asks).
 
