@@ -60,7 +60,7 @@ On success, the gate prints one line per project with the tools it parsed with, 
 The gate checks only the `.sql` files that changed against the base branch. A file that the change deletes is not checked. The gate prints `scaffold-dbt-lint: <project>: <formatter>: N changed of M files`. At zero files (M), it fails. At zero changed files (N), it passes, so a change without SQL passes.
 
 - For a sqlfmt team, the gate runs `sqlfmt --check --diff`. A failure prints `failed formatting check.` and the diff. sqlfmt also formats the code inside Jinja tags, so it can change `'a'` to `"a"` inside `{{ }}`.
-- For a sqlfluff team, the gate runs `sqlfluff lint --templater jinja --ignore templating`. A failure names the rule code, for example `LT01`. Files that the project's `.sqlfluffignore` lists are not counted and not checked.
+- For a sqlfluff team, the gate runs `sqlfluff lint --templater jinja --ignore templating`. A failure names the rule code, for example `LT01`. Files that the project's `.sqlfluffignore` lists are not counted and not checked. If sqlfluff stops with a Python traceback, or with an exit code other than 0 or 1, the gate fails with `sqlfluff crashed (exit <code>); the output above names the cause`. That is an error in the setup, not a finding in your SQL.
 
 Two facts apply to a sqlfluff team:
 
@@ -70,6 +70,17 @@ Two facts apply to a sqlfluff team:
 The adapter gives these dialects: bigquery, snowflake, databricks, postgres and duckdb keep their names, and fabric becomes `tsql`.
 
 Adopt and add-pack write the seed `.sqlfluff` once. After that day, the file is your team's file. If you change `dbt_adapter` later with an update, the gate keeps the dialect of that file. Change the `dialect` line in `.sqlfluff` yourself, in the same commit.
+
+Three settings in the seed `.sqlfluff` need a word:
+
+- `ignore = templating`: the jinja templater cannot resolve package macros, so sqlfluff drops the templating errors. The layout and parse rules still run. The gate also passes `--ignore templating` itself, so a team file without this line gets the same check.
+- ST06 (`structure.column_order`) stays on, because it is a sqlfluff default rule. It wants simple columns before calculations in a `select`. To turn it off, add `exclude_rules = ST06` under `[sqlfluff]` in your `.sqlfluff`.
+- `load_macros_from_path = macros` is in the seed only if the project had a `macros/` folder on the day of adopt or add-pack. sqlfluff 4.3.0 crashes when this setting names a folder that does not exist. When your project creates `macros/` later, add these two lines to its `.sqlfluff`. Git keeps no empty folder, so commit at least one file in `macros/` with them:
+
+```ini
+[sqlfluff:templater:jinja]
+load_macros_from_path = macros
+```
 
 - Proves: the style and the syntax of the SQL that you changed. This includes singular tests and `analyses/`, because they are `.sql` files too.
 - Does not prove: unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
@@ -87,7 +98,7 @@ Then the gate runs the ratchet on the baseline file. The ratchet compares the nu
 
 ### scaffold-dbt-audit
 
-For each project with declared packages, the gate checks that `package-lock.yml` exists and is committed. Then it runs `dbt deps --lock`. If that command changes the lock, the lock is stale, and the gate fails. A project without packages prints `no packages declared; lock check skipped`.
+For each project with declared packages, the gate checks that `package-lock.yml` exists and is committed. Then it runs `dbt deps --lock`. If that command changes the lock, the lock is stale, and the gate fails. A project without packages prints `no packages declared; lock check skipped, so for packages this gate checked nothing`.
 
 - Proves: the lock is consistent with `packages.yml` and `dependencies.yml`.
 - Does not prove: that a lock body that someone edited by hand is correct, because the hash covers the package specifications only. It also does not prove that the packages are safe or maintained.

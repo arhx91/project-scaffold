@@ -898,14 +898,22 @@ SQLFLUFF_SEED = (
 templater = jinja
 dialect = @DIALECT@
 ignore = templating
-
-[sqlfluff:templater:jinja]
-load_macros_from_path = macros
-
+@MACROS@
 [sqlfluff:templater:jinja:macros]
 env_var_stub = {% macro env_var(k, d='') %}{{ d or 'env' }}{% endmacro %}
 """
 )
+SQLFLUFF_MACROS = "\n[sqlfluff:templater:jinja]\nload_macros_from_path = macros\n"
+
+
+def sqlfluff_seed(dialect: str, has_macros: bool) -> str:
+    """The seed .sqlfluff for one project. Hardening 42 (a): sqlfluff 4.3.0 crashes (exit 1, a traceback) when
+    load_macros_from_path names a missing folder, so the line is there only when the project has macros/."""
+    return SQLFLUFF_SEED.replace("@DIALECT@", dialect).replace(
+        "@MACROS@", SQLFLUFF_MACROS if has_macros else ""
+    )
+
+
 BOUNCER_BASELINE_TARGET = "scaffold-dbt-bouncer-baseline"
 DBT_DIR = (
     ".scaffold/dbt/"  # the gates write profiles.yml there: it must stay ignored (S30)
@@ -1153,8 +1161,9 @@ def _dbt_seeds(dest: Path, answers: dict) -> dict[str, str]:
             answers.get("sql_formatter") == "sqlfluff"
             and sqlfluff_config(dest, p) is None
         ):
-            files[SQLFLUFF_CONFIG] = SQLFLUFF_SEED.replace(
-                "@DIALECT@", SQLFLUFF_DIALECT[answers["dbt_adapter"]]
+            files[SQLFLUFF_CONFIG] = sqlfluff_seed(
+                SQLFLUFF_DIALECT[answers["dbt_adapter"]],
+                (dest / p / "macros").is_dir(),
             )
         for name, text in files.items():
             if not (dest / p / name).exists():

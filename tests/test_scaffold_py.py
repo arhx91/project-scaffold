@@ -4359,6 +4359,27 @@ def test_write_dbt_framework_writes_no_sqlfluff_for_a_sqlfmt_team(
     assert not (repo / ".sqlfluff").exists()
 
 
+def test_sqlfluff_seed_names_macros_only_when_the_folder_exists(tmp_path):
+    """Hardening 42 (a): sqlfluff 4.3.0 crashes (exit 1, a traceback) on load_macros_from_path when the folder is
+    missing, so the seed names macros/ only when the project has it. The seed writes no macros/ folder itself."""
+    stub = "env_var_stub = {% macro env_var(k, d='') %}{{ d or 'env' }}{% endmacro %}\n"
+    without = sc.sqlfluff_seed("duckdb", has_macros=False)
+    assert "load_macros_from_path" not in without
+    # no section that held only that line
+    assert "[sqlfluff:templater:jinja]\n" not in without
+    assert stub in without and "dialect = duckdb\n" in without
+    with_macros = sc.sqlfluff_seed("duckdb", has_macros=True)
+    assert "[sqlfluff:templater:jinja]\nload_macros_from_path = macros\n" in with_macros
+    assert stub in with_macros
+    # the caller asks each project folder: the root has macros/, transform/ has none
+    repo, answers = _two_projects(tmp_path)
+    (repo / "macros").mkdir()
+    seeds = sc._dbt_seeds(repo, answers)
+    assert "load_macros_from_path = macros\n" in seeds[".sqlfluff"]
+    assert "load_macros_from_path" not in seeds["transform/.sqlfluff"]
+    assert not (repo / "transform/macros").exists()
+
+
 DBT_FILES = {
     "README.md": "# team\n",
     "dbt_project.yml": "name: jaffle\nprofile: jaffle\n",
