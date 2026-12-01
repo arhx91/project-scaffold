@@ -1,5 +1,6 @@
 import itertools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -647,6 +648,65 @@ def test_constitution_rules_have_enforcement(proj):
     assert all("Enforced by:" in ln for ln in lines)
 
 
+def _rule(project: Path, title: str) -> str:
+    """The one constitution rule line that starts with the bold title."""
+    text = (project / "docs/scaffold/constitution.md").read_text()
+    found = [ln for ln in text.splitlines() if ln.startswith(f"- **{title}**")]
+    assert len(found) == 1, (title, found)
+    return found[0]
+
+
+def test_naming_rule_is_enforced_by_review(dbt_proj):
+    """Hardening 41 (a): the test gate checks descriptions only, so the naming half is a review rule that says how a
+    project makes it a gate."""
+    described = _rule(dbt_proj, "Every model has a description.")
+    assert described.endswith("Enforced by: gate(make scaffold-dbt-test).")
+    naming = _rule(dbt_proj, "Every model follows the project's naming convention.")
+    assert naming.endswith("Enforced by: review.")
+    assert "`check_model_names`" in naming
+
+
+def test_suppression_rule_names_the_markers_the_guard_reads(proj):
+    """Hardening 41 (b): the guard reads four inline markers; config-file ignores and fmt: skip are left to review."""
+    inline = _rule(proj, "Every inline suppression carries `why:` and `until:`.")
+    for marker in ("`noqa`", "`type: ignore`", "`ty: ignore`", "`eslint-disable`"):
+        assert marker in inline, marker
+    assert inline.endswith("Enforced by: gate(make scaffold-guard).")
+    other = _rule(proj, "Every other suppression carries a reason.")
+    assert "`# fmt: skip`" in other and "config" in other
+    assert other.endswith("Enforced by: review.")
+
+
+def test_dbt_yml_header_keeps_the_template_version(dbt_proj):
+    """Hardening 12: a plain copier update pulls the newest template; `--vcs-ref=:current:` changes answers only."""
+    first = (dbt_proj / "scripts/scaffold/dbt.yml").read_text().splitlines()[0]
+    assert "copier update" in first and "--vcs-ref=:current:" in first
+    assert "DuckDB pin moves only with a scaffold release" in first
+    # the change mode takes only the billed-tier and platform answers (line 13 names it)
+    assert "scaffold.py update --answers" not in first
+
+
+def _says_one_block_per_mutation(text: str) -> None:
+    assert "one block per mutation" in text
+    assert "`### test: <ids>`" in text
+    assert "without line numbers" in text
+
+
+def test_claude_block_asks_one_block_per_mutation(proj):
+    """Hardening 43 (a): the managed CLAUDE.md block and the doctrine ask for the format the guard accepts."""
+    _says_one_block_per_mutation((proj / "CLAUDE.md").read_text())
+
+
+def test_doctrine_asks_one_block_per_mutation(proj):
+    _says_one_block_per_mutation((proj / "docs/scaffold/testing.md").read_text())
+
+
+def test_review_skill_names_unpushed_commits(proj):
+    """Hardening 47 (d): review-diff.sh diffs from the merge base with origin/<base>."""
+    skill = (proj / ".claude/skills/isolated-review/SKILL.md").read_text()
+    assert "Commits not yet on `origin/<base>` enter the review" in skill
+
+
 def test_template_owned_rule_exempts_copier_update(proj):
     """copier update rewrites template-owned files; the rule must not forbid the update itself."""
     text = (proj / "docs/scaffold/constitution.md").read_text()
@@ -701,8 +761,59 @@ def test_agent_layer_on_renders_agent_files(tmp_path):  # presence sibling
         p / ".claude/skills/isolated-review/SKILL.md"
     ).exists()
     assert json.loads((p / ".claude/settings.json").read_text()) == {
-        "permissions": {"ask": ["Bash(git commit *)"]}
+        "permissions": {"ask": COMMIT_SPELLINGS}
     }
+
+
+# Hardening 46 (a): every usual spelling that makes a commit. A `*` in the middle of a rule matches too
+# (code.claude.com/docs/en/permissions, "A `*` can go anywhere in the rule").
+COMMIT_SPELLINGS = [
+    "Bash(git commit *)",
+    "Bash(git -C * commit *)",
+    "Bash(git -c * commit *)",
+    "Bash(git merge *)",
+    "Bash(git cherry-pick *)",
+    "Bash(git revert *)",
+    "Bash(git am *)",
+    "Bash(git rebase *)",
+]
+
+
+@pytest.mark.parametrize(
+    ("commits", "expected"),
+    [
+        ("never", {"permissions": {"deny": COMMIT_SPELLINGS}}),
+        ("ask", {"permissions": {"ask": COMMIT_SPELLINGS}}),
+        ("allowed", None),
+    ],
+)
+def test_commit_spellings_are_denied(tmp_path, commits, expected):
+    p = render(tmp_path / "p", sync=True, packs=[], claude_commits=commits)
+    settings = p / ".claude/settings.json"
+    if expected is None:  # allowed: no entry, so sync writes no settings file
+        assert (p / "scripts/scaffold/settings.lines").read_text() == ""
+        assert (p / ".claude").is_dir()  # presence: the agent layer rendered
+        assert not settings.exists()
+    else:
+        assert json.loads(settings.read_text()) == expected
+
+
+def test_retired_lines_keep_the_commit_entries_of_older_releases(tmp_path):
+    """Fix round 1: the sync retires what the previous render wrote (git HEAD), so settings.retired.lines holds only
+    the entries of a project whose HEAD has no settings.lines: the `git commit` entry in both forms, which both
+    modes still write."""
+    written = set()
+    for commits in ("never", "ask"):
+        p = render(tmp_path / commits, packs=[], claude_commits=commits)
+        lines = (p / "scripts/scaffold/settings.lines").read_text().splitlines()
+        assert len(lines) == len(COMMIT_SPELLINGS), commits  # zero-input rule
+        written |= set(lines)
+    retired = (p / "scripts/scaffold/settings.retired.lines").read_text().splitlines()
+    assert retired == [
+        "permissions.deny Bash(git commit *)",
+        "permissions.ask Bash(git commit *)",
+    ]
+    assert set(retired) <= written
 
 
 def test_rendered_block_sources_sync_cleanly(tmp_path):
@@ -900,6 +1011,99 @@ def test_makefile_has_pinned_hooks_target(proj):
         "scaffold-hooks target missing or not in make scaffold-help"
     )
     assert f"\tuvx pre-commit@{pin} install\n" in text
+
+
+def test_scaffold_hooks_never_run_on_push(tmp_path):
+    """Hardening 47 (c): a hook without `stages` follows the team's `default_stages`, which can name pre-push."""
+    p = render(
+        tmp_path / "p",
+        sync=True,
+        **{**DBT_ANSWERS, "packs": ["python", "dbt"]},
+        dbt_lint_hook=True,
+    )
+    config = yaml.safe_load((p / ".pre-commit-config.yaml").read_text())
+    hooks = {h["id"]: h for repo in config["repos"] for h in repo["hooks"]}
+    assert set(hooks) == {  # presence: every scaffold hook of this render is checked
+        "gitleaks",
+        "gitleaks-tree",
+        "scaffold-ruff-check",
+        "scaffold-ruff-format",
+        "scaffold-dbt-lint",
+    }
+    for hook_id, hook in hooks.items():
+        assert "stages" in hook, hook_id
+        assert not {"pre-push", "push"} & set(hook["stages"]), hook_id
+    assert hooks["gitleaks-tree"]["stages"] == ["manual"]
+    assert all(
+        h["stages"] == ["pre-commit"] for i, h in hooks.items() if i != "gitleaks-tree"
+    )
+
+
+def _make_hooks(
+    project: Path, tmp_path: Path
+) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """`make scaffold-hooks` with a fake uvx first on PATH that records its arguments. The real uv runs the
+    hook-types command."""
+    bin_dir, log = tmp_path / "bin", tmp_path / "uvx.log"
+    bin_dir.mkdir()
+    fake = bin_dir / "uvx"
+    fake.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$FAKE_UVX_LOG"\n')
+    fake.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_UVX_LOG": str(log),
+    }
+    r = subprocess.run(
+        ["make", "scaffold-hooks"],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,  # the invalid-config test expects a failure
+    )
+    return r, log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.matrix
+def test_scaffold_hooks_adds_hook_types_and_keeps_the_team_default(proj, tmp_path):
+    pin = yaml.safe_load((REPO / "template/pins.yml").read_text())[
+        "pre_commit_version"
+    ]["default"]
+    cfg = proj / ".pre-commit-config.yaml"
+    config = yaml.safe_load(cfg.read_text())
+    config["repos"].append(  # a team hook on another stage, outside the scaffold block
+        {
+            "repo": "local",
+            "hooks": [
+                {
+                    "id": "team-push",
+                    "name": "team",
+                    "entry": "true",
+                    "language": "system",
+                    "stages": ["pre-push"],
+                }
+            ],
+        }
+    )
+    cfg.write_text(yaml.safe_dump(config, sort_keys=False))
+    r, calls = _make_hooks(proj, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert calls == [
+        f"pre-commit@{pin} install",  # first: the team's default_install_hook_types
+        f"pre-commit@{pin} install --hook-type pre-commit",
+        f"pre-commit@{pin} install --hook-type pre-push",
+    ]
+
+
+@pytest.mark.matrix
+def test_scaffold_hooks_fails_on_an_invalid_config(proj, tmp_path):
+    (proj / ".pre-commit-config.yaml").write_text("repos: [unclosed\n")
+    r, calls = _make_hooks(proj, tmp_path)
+    assert r.returncode != 0
+    # the hook-types command failed, not make or the fake
+    assert "sync_blocks:" in r.stderr
+    assert calls == [calls[0]] and calls[0].endswith(" install")  # no extra type
 
 
 @pytest.mark.parametrize(

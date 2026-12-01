@@ -1,7 +1,7 @@
 # Testing doctrine
 
 ## From commit one
-- **Mutation prediction.** Each plan task names the break its test must go red against. Perform it, see red, restore, see green, attach the red output as evidence.
+- **Mutation prediction.** Each plan task names the break its test must go red against. Perform it, see red, restore, see green, attach the red output as evidence. Write one block per mutation in `.review/evidence.md`: `### test: <ids>` names every test the one break turned red, and the `red:` line holds the red output without line numbers, so it still matches after the code moves.
 - **Presence siblings.** Every absence check gets a sibling that asserts the thing *is* there when it should be.
 - **Guard, parity and canary files are load-bearing.** Never delete one because it has no obvious feature.
 - **Where does a new test go?** Beside the code it checks.{% if packs %} Each pack below names where its guard and canary files live.{% endif %}

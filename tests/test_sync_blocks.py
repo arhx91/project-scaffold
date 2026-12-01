@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from helpers import PRETTIER, REPO
+from helpers import PRETTIER, REPO, render
 
 SB_PATH = REPO / "template/project/scripts/scaffold/sync_blocks.py"
 
@@ -621,3 +621,187 @@ def test_with_the_agent_layer_off_the_team_settings_file_is_never_opened(tmp_pat
         settings.chmod(0o644)
     assert settings.read_text() == "{}\n"
     assert (root / "Makefile").exists()  # presence sibling: the sync ran
+
+
+# Hardening 47 (c): the git hook types `make scaffold-hooks` installs besides the team's default
+def _hook(stages_yaml: str) -> str:
+    return f"repos:\n  - repo: local\n    hooks:\n      - id: a\n{stages_yaml}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (_hook("        stages: [pre-push]\n"), ["pre-commit", "pre-push"]),
+        (
+            _hook("        stages:\n          - commit-msg\n"),
+            ["commit-msg", "pre-commit"],
+        ),
+        (
+            _hook("        stages: [push, merge-commit, commit, manual]\n"),
+            ["pre-commit", "pre-merge-commit", "pre-push"],
+        ),
+        ("default_stages: [pre-push]\nrepos: []\n", ["pre-commit", "pre-push"]),
+        (
+            "default_stages: [push]\n"
+            + _hook("        stages: [pre-push, post-checkout]\n")
+            + "      - id: b\n        stages:\n          - pre-push\n          - post-checkout\n",
+            ["post-checkout", "pre-commit", "pre-push"],
+        ),
+    ],
+    ids=["flow", "block", "legacy-and-manual", "default-stages", "duplicates"],
+)
+def test_hook_types_read_every_stage_form(text, expected):
+    """Review Focus 2: flow and block style parse to the same list, so the test builds each from real YAML text."""
+    assert sb.hook_types(yaml.safe_load(text)) == expected
+
+
+def test_scaffold_hooks_always_installs_pre_commit():
+    """Review Focus 1: a team default without pre-commit must not leave the scaffold's commit hooks uninstalled."""
+    config = yaml.safe_load(
+        "default_install_hook_types: [pre-push]\n"
+        + _hook("        stages: [pre-push]\n")
+    )
+    assert sb.hook_types(config) == ["pre-commit", "pre-push"]
+    assert sb.hook_types({"repos": []}) == ["pre-commit"]  # also with no stage anywhere
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "repos: [unclosed\n",
+        "- just a list\n",
+        "repos: [{hooks: [{id: a, stages: pre-push}]}]\n",
+    ],
+    ids=["not-yaml", "not-a-mapping", "stages-not-a-list"],
+)
+def test_hook_types_command_refuses_an_invalid_config(
+    tmp_path, monkeypatch, capsys, text
+):
+    (tmp_path / ".pre-commit-config.yaml").write_text(text)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as e:
+        sb.main(["hook-types"])
+    assert e.value.code not in (0, None)
+    assert capsys.readouterr().out == ""  # nothing a recipe could take for a hook type
+
+
+def test_hook_types_command_prints_one_type_per_line_and_never_syncs(
+    tmp_path, monkeypatch, capsys
+):
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        _hook("        stages: [pre-push]\n")
+    )
+    (tmp_path / sb.BLOCKS).mkdir(parents=True)
+    (tmp_path / sb.BLOCKS / ("Makefile" + sb.SUFFIX)).write_text(MAKE_SRC)
+    monkeypatch.chdir(tmp_path)
+    assert sb.main(["hook-types"]) == 0
+    assert capsys.readouterr().out == "pre-commit\npre-push\n"
+    assert not (tmp_path / "Makefile").exists()  # sync() never ran
+
+
+def test_hook_types_command_refuses_a_missing_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as e:
+        sb.main(["hook-types"])
+    assert e.value.code not in (0, None)
+
+
+# Hardening 46 (a), fix round 1: retire by provenance. The previous render's settings.lines (git HEAD) names what
+# the scaffold wrote; an entry it did not write is the team's and stays, under its own key.
+SPELLINGS = [
+    "Bash(git commit *)",
+    "Bash(git -C * commit *)",
+    "Bash(git -c * commit *)",
+    "Bash(git merge *)",
+    "Bash(git cherry-pick *)",
+    "Bash(git revert *)",
+    "Bash(git am *)",
+    "Bash(git rebase *)",
+]
+LINES = "scripts/scaffold/settings.lines"
+
+
+def _rendered_with_head(tmp_path, commits: str, head: str | None, team: dict):
+    """A render of this checkout (its settings.lines and settings.retired.lines) whose git HEAD holds `head` as the
+    previous render's settings.lines; `head=None` commits nothing."""
+    root = render(tmp_path / "p", packs=[], claude_commits=commits)
+    rendered = (root / LINES).read_text()
+    subprocess.run([*G, "init", "-q"], cwd=root, check=True)
+    if head is not None:
+        (root / LINES).write_text(head)
+        subprocess.run([*G, "add", LINES], cwd=root, check=True)
+        subprocess.run([*G, "commit", "-qm", "previous render"], cwd=root, check=True)
+    (root / LINES).write_text(rendered)  # the update's new render, not committed yet
+    (root / ".claude/settings.json").write_text(json.dumps({"permissions": team}))
+    return root
+
+
+@pytest.mark.parametrize(
+    ("commits", "head", "team", "expected"),
+    [
+        (
+            "never",
+            "permissions.deny Bash(git commit *)\n",
+            {"deny": ["Bash(git commit *)", "Bash(git push *)"]},
+            {"deny": ["Bash(git commit *)", "Bash(git push *)", *SPELLINGS[1:]]},
+        ),
+        (
+            "ask",
+            "permissions.ask Bash(git commit *)\n",
+            {"ask": ["Bash(git commit *)"], "deny": ["Bash(git rebase *)"]},
+            {"ask": SPELLINGS, "deny": ["Bash(git rebase *)"]},
+        ),
+        (
+            "allowed",
+            "",
+            {"ask": ["Bash(git rebase *)", "Bash(git push *)"]},
+            {"ask": ["Bash(git rebase *)", "Bash(git push *)"]},
+        ),
+    ],
+)
+def test_update_keeps_a_teams_own_entry_on_a_new_spelling(
+    tmp_path, commits, head, team, expected
+):
+    """The v0.7.0 to v0.7.1 update: the team's own entry on a new spelling is kept, and a deny is never downgraded
+    to ask."""
+    root = _rendered_with_head(tmp_path, commits, head, team)
+    assert sb.sync(root) == []  # nothing was removed, so nothing to warn about
+    assert json.loads((root / ".claude/settings.json").read_text()) == {
+        "permissions": expected
+    }
+
+
+def test_switching_commits_off_retires_the_previous_renders_entries(tmp_path):
+    """Review Focus 5: `never` to `allowed` removes all eight entries the previous render wrote, and says so."""
+    head = "".join(f"permissions.deny {s}\n" for s in SPELLINGS)
+    root = _rendered_with_head(
+        tmp_path, "allowed", head, {"deny": [*SPELLINGS, "Bash(git push *)"]}
+    )
+    assert (root / LINES).read_text() == ""  # the new render: allowed
+    warnings = sb.sync(root)
+    assert json.loads((root / ".claude/settings.json").read_text()) == {
+        "permissions": {"deny": ["Bash(git push *)"]}
+    }
+    assert len(warnings) == len(SPELLINGS)
+    for spelling in SPELLINGS:
+        assert any(f"permissions.deny {spelling}" in w for w in warnings), spelling
+
+
+@pytest.mark.parametrize("head", ["no-git", "no-commits", "no-file-in-head"])
+def test_no_head_retires_nothing_new(tmp_path, head):
+    """Without a previous render in HEAD, only settings.retired.lines (the two git commit lines) is retired."""
+    root = render(tmp_path / "p", packs=[], claude_commits="allowed")
+    if head != "no-git":
+        subprocess.run([*G, "init", "-q"], cwd=root, check=True)
+    if head == "no-file-in-head":
+        subprocess.run(
+            [*G, "commit", "-qm", "c", "--allow-empty"], cwd=root, check=True
+        )
+    (root / ".claude/settings.json").write_text(
+        json.dumps({"permissions": {"deny": SPELLINGS}})
+    )
+    warnings = sb.sync(root)
+    assert json.loads((root / ".claude/settings.json").read_text()) == {
+        "permissions": {"deny": SPELLINGS[1:]}
+    }
+    assert len(warnings) == 1 and "permissions.deny Bash(git commit *)" in warnings[0]

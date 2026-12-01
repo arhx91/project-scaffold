@@ -6,4 +6,4 @@
 
 - Start with `make scaffold-help`. `make scaffold-ci` is the definition of done.
 - Owned scaffold files change only through a template update; managed files (this one too) only inside their `scaffold:` blocks (`docs/scaffold/about.md`).
-- Before asking for review: write `.review/evidence.md` (one block per new or changed test: `### test: <id>`, `broken: <what you broke>`, `red: <red output>`), then run `/isolated-review`.
+- Before asking for review: write `.review/evidence.md` (one block per mutation: `### test: <ids>` names every test the one break turned red, comma-separated, then `broken: <what you broke>` and `red: <red output>`, copied without line numbers), then run `/isolated-review`.

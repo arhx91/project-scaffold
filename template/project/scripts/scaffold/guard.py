@@ -453,7 +453,8 @@ def ratchet(
             f"ratchet: cannot verify: the base branch {base_branch!r} resolves neither as origin/{base_branch} nor"
             f" as {base_branch}. Fetch it (git fetch origin {base_branch}); for a renamed default branch, run the"
             " scaffold update with --base-branch <name>, or"
-            " copier update -a .copier-answers.scaffold.yml --trust --defaults -d base_branch=<name>"
+            " copier update --vcs-ref=:current: -a .copier-answers.scaffold.yml --trust --defaults"
+            " -d base_branch=<name> (--vcs-ref=:current: keeps the template version)"
         )
     if base == head:
         return True, "ratchet: base and HEAD are the same commit; ratchet enforced on pull requests and pushes only"

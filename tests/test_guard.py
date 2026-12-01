@@ -149,7 +149,21 @@ def test_permission_rule_needs_settings(proj):
 
 
 def test_review_only_count(proj):
-    assert load(proj).review_only_count(proj) == 5
+    assert load(proj).review_only_count(proj) == 6
+
+
+def test_evidence_block_may_name_several_tests(proj):
+    """Hardening 43 (a): one block per mutation; its heading names every test the one break turned red."""
+    (proj / ".review").mkdir()
+    (proj / ".review/evidence.md").write_text(
+        "### test: test_a, test_b\nbroken: flipped sign\nred: AssertionError\n"
+    )
+    assert load(proj).check_evidence(proj) == []
+    # presence sibling: the check reads this file
+    (proj / ".review/evidence.md").write_text(
+        "### test: test_a, test_b\nbroken: flipped sign\n"
+    )
+    assert load(proj).check_evidence(proj)
 
 
 def test_malformed_evidence_fails(proj):
@@ -657,8 +671,12 @@ def test_ratchet_cannot_verify_an_unresolvable_base(proj):
     _repo_with_base(proj, baseline_at_base=True)
     ok, msg = load(proj).ratchet(proj, "trunk")
     assert not ok and "cannot verify" in msg and "--base-branch" in msg
-    fix = "copier update -a .copier-answers.scaffold.yml --trust --defaults -d base_branch=<name>"
-    assert fix in msg  # I1: the plugin-less fix
+    fix = (
+        "copier update --vcs-ref=:current: -a .copier-answers.scaffold.yml --trust --defaults"
+        " -d base_branch=<name>"
+    )
+    # I1: the plugin-less fix; Hardening 12: it keeps the template version
+    assert fix in msg
 
 
 def test_ratchet_case_3_passes_when_base_is_head(proj):
