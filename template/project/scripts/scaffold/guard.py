@@ -7,14 +7,25 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import hashlib
+import importlib
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# the sibling import below must not leave a __pycache__ in scripts/scaffold/ (S21)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+inputs = importlib.import_module("inputs")
 
 RULE_FILES = ("docs/scaffold/constitution.md", "docs/scaffold/rules.project.md")
 REF = re.compile(
@@ -33,6 +44,15 @@ SUPPRESSION = re.compile(r"(#|//|--)\s*(" + "|".join(re.escape(m) for m in _MARK
 CONFLICT_PATTERN = "^(" + "<" * 7 + " before updating|" + ">" * 7 + " after updating)"
 EXEMPT_FILE = Path("scripts/scaffold/guard-exempt.lines")
 RULES_FILE = Path("scripts/scaffold/guard-suppressions.lines")
+EVIDENCE_FILE = Path("scripts/scaffold/guard-evidence.lines")
+EVIDENCE = Path(".review/evidence.md")
+ID_TIMEOUT = 300  # seconds for one call of a pack's id checker
+HOW_TO_COPY = "copy ids exactly as the test runner prints them"
+# Hardening 18: an until: value that starts with a date expires. The shape is loose on purpose, so that 2026-12-1 or
+# 2026-13 reaches the strict parse and fails as "not a date". A day-first date (31-12-2026) or a longer number
+# (2026-12-011) does not match, so it stays an event.
+UNTIL_DATE = re.compile(r"until:\s*(\d{4}-\d{1,2}(?:-\d{1,2})?)(?![\d-])")
+STRICT_DATE = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?")
 
 
 @dataclass(frozen=True)
@@ -155,40 +175,260 @@ def review_only_count(root: Path) -> int:
     return sum(1 for _, ln in _rule_lines(root) if (m := REF.search(ln)) and m["review"])
 
 
-def check_evidence(root: Path) -> list[str]:
-    """Validate .review/evidence.md: blocks of `### test: <id>` followed by exactly `broken:` and `red:` lines."""
-    f = root / ".review/evidence.md"
-    if not f.exists():
-        return []
+@dataclass(frozen=True)
+class IdCheck:
+    """One line of the evidence lines file (Hardening 43 e). A pack contributes it, so the core names no test runner.
+    An empty `argv` means the ids are accepted but not checked."""
+
+    pattern: re.Pattern[str]
+    argv: tuple[str, ...]
+    missing: frozenset[int]
+    missing_text: re.Pattern[str] | None
+
+
+@dataclass
+class Block:
+    """One `### test:` block of the evidence file: the line it starts on, its ids, and its keys."""
+
+    start: int
+    ids: list[str]
+    keys: set[str] = field(default_factory=set)
+
+
+def id_checks(root: Path) -> list[IdCheck]:
+    checks = []
+    for ln in _data_lines(root, EVIDENCE_FILE):
+        fields = ln.split("\t")
+        if len(fields) != 4:
+            raise SystemExit(
+                f"guard: {EVIDENCE_FILE}: expected 4 tab-separated fields"
+                f" (id pattern, command, missing exit codes, missing text), got {ln!r}"
+            )
+        pattern, command, codes, text = fields
+        if command == "-" and (codes, text) != ("-", "-"):
+            raise SystemExit(f"guard: {EVIDENCE_FILE}: a line without a command has - in its last two fields: {ln!r}")
+        if command != "-" and "-" in (codes, text):
+            raise SystemExit(f"guard: {EVIDENCE_FILE}: a command needs its missing exit codes and missing text: {ln!r}")
+        try:
+            missing = frozenset(int(c) for c in codes.split(",")) if codes != "-" else frozenset()
+        except ValueError:
+            raise SystemExit(f"guard: {EVIDENCE_FILE}: an exit code is no integer: {ln!r}") from None
+        try:
+            pattern_rx, text_rx = re.compile(pattern), None if text == "-" else re.compile(text)
+        except re.error as e:
+            raise SystemExit(f"guard: {EVIDENCE_FILE}: bad regex: {e}: {ln!r}") from None
+        argv = () if command == "-" else tuple(shlex.split(command))
+        checks.append(IdCheck(pattern_rx, argv, missing, text_rx))
+    return checks
+
+
+def split_ids(text: str) -> list[str]:
+    """The ids of a `### test:` header: comma-separated, but a comma inside `[...]` belongs to the id (a test
+    parameter such as `t[a, b]`)."""
+    ids, part, depth = [], "", 0
+    for ch in text:
+        if ch == "," and depth == 0:
+            ids.append(part)
+            part = ""
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth:
+            depth -= 1
+        part += ch
+    ids.append(part)
+    return [i.strip() for i in ids if i.strip()]
+
+
+def _evidence_blocks(text: str) -> tuple[list[Block], list[str]]:
+    """The blocks of the evidence file and its format errors: each block has `broken:` and `red:` once each, and
+    `superseded:` at most once."""
     required = {"broken", "red"}
+    allowed = required | {"superseded"}
+    blocks: list[Block] = []
     errors: list[str] = []
-    seen: set[str] | None = None  # None = no block started yet
-    start = 0
+    seen: set[str] = set()  # the keys of the open block that have a value
 
     def close_block() -> None:
-        if seen is not None and seen != required:
+        if blocks and not required <= seen:
             missing = ", ".join(sorted(required - seen))
-            errors.append(f"evidence block at line {start}: missing {missing}")
+            errors.append(f"evidence block at line {blocks[-1].start}: missing {missing}")
 
-    for n, raw in enumerate(f.read_text().splitlines(), start=1):
+    for n, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
         if not line:
             continue
         if line.startswith("### test:"):
             close_block()
-            seen, start = set(), n
-            if not line.removeprefix("### test:").strip():
+            ids = split_ids(line.removeprefix("### test:"))
+            blocks.append(Block(n, ids))
+            seen = set()
+            if not ids:
                 errors.append(f"evidence line {n}: '### test:' needs an id")
             continue
         key, _, value = line.partition(":")
-        if seen is not None and key in required and value.strip():
+        if not blocks or key not in allowed:
+            errors.append(f"evidence line {n}: only 'broken:', 'red:' and 'superseded:' lines are allowed: {line[:60]}")
+            continue
+        block = blocks[-1]
+        if key in block.keys:  # counted with or without a value: a second one is a duplicate
+            errors.append(f"evidence block at line {block.start}: duplicate '{key}:'")
+        elif value.strip():
             seen.add(key)
-        elif seen is not None and key in required:
-            errors.append(f"evidence line {n}: empty value for '{key}'")
         else:
-            errors.append(f"evidence line {n}: only 'broken:' and 'red:' lines are allowed: {line[:60]}")
+            errors.append(f"evidence line {n}: empty value for '{key}'")
+        block.keys.add(key)
     close_block()
-    return errors
+    return blocks, errors
+
+
+def _last_line(r: subprocess.CompletedProcess) -> str:
+    """The last non-empty stderr line, else the last non-empty stdout line."""
+    for stream in (r.stderr, r.stdout):
+        lines = [ln.strip() for ln in (stream or "").splitlines() if ln.strip()]
+        if lines:
+            return lines[-1]
+    return ""
+
+
+def _run_ids(
+    check: IdCheck, ids: list[str], root: Path, run: Callable[..., subprocess.CompletedProcess]
+) -> subprocess.CompletedProcess | str:
+    """One call of the pack's checker. Returns the result, or the reason it gave none."""
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}  # the checker uses the project's own env
+    try:
+        return run(
+            [*check.argv, *ids],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=ID_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"timed out after {ID_TIMEOUT}s"
+    except OSError as e:
+        return f"could not start: {e}"
+
+
+def _cannot_check(check: IdCheck, result: subprocess.CompletedProcess | str, test_id: str | None = None) -> str:
+    """One "cannot check" error. `test_id` names the id when the failing call checked that id alone."""
+    command = shlex.join(check.argv)
+    which = f" (id: {test_id})" if test_id else ""
+    if isinstance(result, str):
+        return f"evidence ids: cannot check: {command} {result}{which}"
+    return f"evidence ids: cannot check: {command} exited {result.returncode}: {_last_line(result)}{which}"
+
+
+def _missing_ids(
+    check: IdCheck, ids: list[str], root: Path, run: Callable[..., subprocess.CompletedProcess]
+) -> tuple[list[str], str | None]:
+    """The ids the pack's checker reports missing, and one "cannot check" error when it could not answer. All ids go
+    in one call. Only when that call exits with a missing code does each id get its own call. An id is missing only
+    when its call exits with a missing code and prints the missing text: the same code can also mean a usage error."""
+    batch = _run_ids(check, ids, root, run)
+    if isinstance(batch, str):
+        return [], _cannot_check(check, batch)
+    if batch.returncode == 0:
+        return [], None
+    if batch.returncode not in check.missing:
+        return [], _cannot_check(check, batch)
+    missing: list[str] = []
+    for i in ids:
+        r = _run_ids(check, [i], root, run)
+        if isinstance(r, str):
+            return missing, _cannot_check(check, r, i)
+        if r.returncode == 0:
+            continue
+        says_missing = check.missing_text is not None and check.missing_text.search(f"{r.stdout}\n{r.stderr}")
+        if r.returncode not in check.missing or not says_missing:
+            # a usage error, or a failure the checker does not explain: stop at the first one
+            return missing, _cannot_check(check, r, i)
+        missing.append(i)
+    if not missing:  # every id exists on its own, so the batch failed for another reason
+        return [], _cannot_check(check, batch)
+    return missing, None
+
+
+def _owner(checks: list[IdCheck], test_id: str) -> IdCheck | None:
+    return next((c for c in checks if c.pattern.search(test_id)), None)
+
+
+def _changed(root: Path, base: str | None, base_branch: str | None, blocks: int) -> tuple[set[str] | None, str]:
+    """The files this change touches, and the diff part of the status line. None when the diff cannot be read, or
+    when no block names an id that a command checks (`blocks` is that number), so there is nothing to compare."""
+    if base is None:
+        return None, f"diff not checked ({'base branch not found' if base_branch else 'no base branch'})"
+    if not blocks:
+        return None, "diff not checked (no checked ids)"
+    try:
+        return set(inputs.changed(root, [], base)), "diff checked"
+    except SystemExit:
+        return None, "diff not checked (no merge base with the base branch)"
+
+
+def check_evidence(
+    root: Path,
+    base: str | None = None,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    *,
+    base_branch: str | None = None,
+) -> tuple[list[str], str]:
+    """Validate .review/evidence.md (Hardening 18, 43 d and e): the block format, then each id against the pack line
+    that owns it, then the diff. A block with `superseded:` is checked for its keys only. Returns the errors and one
+    status line. `base` is the commit the change is diffed against. None leaves the diff unchecked. `base_branch` is
+    the branch `base` was resolved from: with a branch but no base, the status says the branch was not found."""
+    f = root / EVIDENCE
+    if not f.exists():
+        return [], f"evidence: not checked (no {EVIDENCE})"
+    blocks, errors = _evidence_blocks(f.read_text())
+    live = [b for b in blocks if "superseded" not in b.keys]
+    head = f"evidence: {len(blocks)} blocks ({len(blocks) - len(live)} superseded)"
+    checks = id_checks(root)
+    if not checks:
+        return errors, f"{head}, ids not checked (no pack knows test ids), diff not checked"
+    owned: dict[int, list[str]] = {}  # index of the owning check -> its ids, in order and once each
+    unchecked: set[str] = set()
+    commanded: dict[int, list[str]] = {}  # block start -> its ids that a command checks
+    where: dict[str, list[int]] = {}  # id -> the start lines of the live blocks that name it
+    for b in live:
+        for i in b.ids:
+            owner = _owner(checks, i)
+            if owner is None:
+                errors.append(
+                    f"evidence block at line {b.start}: {i} is not a test id this project's packs know ({HOW_TO_COPY})"
+                )
+            elif not owner.argv:
+                unchecked.add(i)
+            else:
+                ids = owned.setdefault(checks.index(owner), [])
+                if i not in ids:
+                    ids.append(i)
+                commanded.setdefault(b.start, []).append(i)
+                where.setdefault(i, []).append(b.start)
+    for index, ids in owned.items():
+        missing, failure = _missing_ids(checks[index], ids, root, run)
+        for i in missing:
+            for start in where[i]:
+                errors.append(
+                    f"evidence block at line {start}: test id not found: {i} ({HOW_TO_COPY}, escapes included)"
+                )
+        if failure:
+            errors.append(failure)
+    changed, diff = _changed(root, base, base_branch, len(commanded))
+    if changed is not None:
+        for start, ids in commanded.items():
+            if not {i.split("::", 1)[0] for i in ids} & changed:
+                errors.append(
+                    f"evidence block at line {start}: names no test from a file this change touches; replace the"
+                    " block, or add superseded: <why> if a fix round made it stale"
+                )
+    checked = sum(len(ids) for ids in owned.values())
+    status = f"{head}, {checked} ids checked"
+    if unchecked:
+        status += f", {len(unchecked)} not checked (no pack checks them)"
+    return errors, f"{status}, {diff}"
 
 
 def _data_lines(root: Path, rel: Path) -> list[str]:
@@ -227,7 +467,50 @@ def rules_for(rel: str, rules: list[Rule]) -> list[Rule]:
     return own or [CORE_RULE]
 
 
-def suppression_violations(root: Path) -> list[Violation]:
+def until_day(value: str) -> date | None:
+    """The last day a dated `until:` covers: the day itself, or the last day of a `YYYY-MM` month. None when the value
+    is no real date (`2026-02-30`, `2026-13`, or a one-digit month or day such as `2026-12-1`)."""
+    m = STRICT_DATE.fullmatch(value)
+    if not m:
+        return None
+    year, month = int(m[1]), int(m[2])
+    try:
+        if m[3]:
+            return date(year, month, int(m[3]))
+        date(year, month, 1)  # raises for a month or year that does not exist
+        return date(year, month, calendar.monthrange(year, month)[1])
+    except ValueError:
+        return None
+
+
+def until_violation(rel: str, n: int, line: str, hit: re.Match[str], today: date) -> Violation | None:
+    """The date check of a compliant suppression (Hardening 18). `hit` is the rule's match on the line. The date is read
+    after the marker, so a string literal earlier on the line cannot supply it. Only when no `until:` follows the
+    marker does the search start at the last `why:` before it, because a SQL suppression puts its `why:` and `until:`
+    in a block comment before the marker. A value that does not start with a date names an event, and review checks
+    it."""
+    region = line[hit.end() :]
+    if "until:" not in region:
+        why = line.rfind("why:", 0, hit.start())
+        if why < 0:
+            return None
+        region = line[why:]
+    m = UNTIL_DATE.search(region)
+    if not m:
+        return None
+    value = m[1]
+    last = until_day(value)
+    if last is None:
+        return Violation(rel, n, "until-date", f"until: {value} is not a date (YYYY-MM-DD or YYYY-MM)", line.strip())
+    if last < today:
+        message = f"suppression expired: until: {value} is past (UTC); fix the debt or set a new until:"
+        return Violation(rel, n, "until-date", message, line.strip())
+    return None
+
+
+def suppression_violations(root: Path, today: date | None = None) -> list[Violation]:
+    """`today` is the UTC date that dated `until:` values are compared with. None means the current UTC date."""
+    today = today or datetime.now(UTC).date()
     # tracked plus untracked-but-not-ignored: a suppression must not escape the guard until `git add`
     files = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -247,9 +530,16 @@ def suppression_violations(root: Path) -> list[Violation]:
             continue
         applicable = rules_for(rel, rules)
         for n, line in enumerate(text.splitlines(), 1):
+            dated: Violation | None = None
             for r in applicable:
-                if r.match.search(line) and not (r.unless and r.unless.search(line)):
+                if not (hit := r.match.search(line)):
+                    continue
+                if not (r.unless and r.unless.search(line)):
                     found.append(Violation(rel, n, r.id, r.message, line.strip()))
+                elif dated is None:  # a compliant suppression: its until: date is checked, once per line
+                    dated = until_violation(rel, n, line, hit, today)
+            if dated:
+                found.append(dated)
     return found
 
 
@@ -301,9 +591,10 @@ def read_baseline(root: Path) -> dict[Key, int] | None:
     return parse_baseline(f.read_text()) if f.is_file() else None
 
 
-def check_suppressions(root: Path) -> list[str]:
-    """A violation fails above its baseline count; a baseline entry above the current count is stale (spec §2.2)."""
-    found = suppression_violations(root)
+def check_suppressions(root: Path, today: date | None = None) -> list[str]:
+    """A violation fails above its baseline count; a baseline entry above the current count is stale (spec §2.2).
+    `today`: as in `suppression_violations`."""
+    found = suppression_violations(root, today)
     allowed = read_baseline(root) or {}
     current = tally(found)
     errors: list[str] = []
@@ -533,7 +824,10 @@ def main(argv: list[str] | None = None) -> int:
             f"guard: rebaselined {BASELINE} for pack {args.rebaseline_pack}: {n} baselined suppression(s) in its files"
         )
         return 0
-    errors = check_rules(root) + check_evidence(root) + check_suppressions(root) + check_conflicts(root)
+    base = inputs.resolve_base(root, args.base_branch, args.before or None) if args.base_branch else None
+    evidence_errors, evidence_status = check_evidence(root, base, base_branch=args.base_branch)
+    print(evidence_status)
+    errors = check_rules(root) + evidence_errors + check_suppressions(root) + check_conflicts(root)
     if args.base_branch:
         ok, message = ratchet(root, args.base_branch, args.before or None)
         if ok:

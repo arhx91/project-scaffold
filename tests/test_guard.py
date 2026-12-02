@@ -2,10 +2,13 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+from datetime import date
 from pathlib import Path
 
+import jinja2
 import pytest
 import yaml
 from helpers import DBT_ANSWERS, REPO, load_module, render
@@ -107,11 +110,32 @@ def add_rule(proj: Path, line: str) -> None:
     f.write_text(f.read_text().replace("## Rules\n", f"## Rules\n{line}\n", 1))
 
 
+class FakeRun:
+    """Stands in for subprocess.run in check_evidence: records each call and answers with the next (code, stdout,
+    stderr), or raises it when the answer is an exception. The last answer repeats."""
+
+    def __init__(self, *answers: tuple[int, str, str] | BaseException):
+        self.answers = list(answers) or [(0, "", "")]
+        self.calls: list[tuple[list[str], dict]] = []
+
+    def __call__(self, argv, **kwargs):
+        answer = self.answers[min(len(self.calls), len(self.answers) - 1)]
+        self.calls.append((list(argv), kwargs))
+        if isinstance(answer, BaseException):
+            raise answer
+        code, out, err = answer
+        return subprocess.CompletedProcess(argv, code, out, err)
+
+
+def _exits_0(argv, **kwargs):
+    return subprocess.CompletedProcess(argv, 0, "", "")
+
+
 def test_clean_render_passes(proj):  # positive sibling for every negative below
     g = load(proj)
     assert (
         g.check_rules(proj) == []
-        and g.check_evidence(proj) == []
+        and g.check_evidence(proj)[0] == []
         and g.check_suppressions(proj) == []
         and g.check_conflicts(proj) == []
     )
@@ -156,14 +180,14 @@ def test_evidence_block_may_name_several_tests(proj):
     """Hardening 43 (a): one block per mutation; its heading names every test the one break turned red."""
     (proj / ".review").mkdir()
     (proj / ".review/evidence.md").write_text(
-        "### test: test_a, test_b\nbroken: flipped sign\nred: AssertionError\n"
+        "### test: tests/x.py::test_a, tests/x.py::test_b\nbroken: flipped sign\nred: AssertionError\n"
     )
-    assert load(proj).check_evidence(proj) == []
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == []
     # presence sibling: the check reads this file
     (proj / ".review/evidence.md").write_text(
-        "### test: test_a, test_b\nbroken: flipped sign\n"
+        "### test: tests/x.py::test_a, tests/x.py::test_b\nbroken: flipped sign\n"
     )
-    assert load(proj).check_evidence(proj)
+    assert load(proj).check_evidence(proj, run=_exits_0)[0]
 
 
 def test_malformed_evidence_fails(proj):
@@ -171,7 +195,7 @@ def test_malformed_evidence_fails(proj):
     (proj / ".review/evidence.md").write_text(
         "### test: tests/x.py::t\nbroken: flipped sign\nI think it is fine\n"
     )
-    assert load(proj).check_evidence(proj)
+    assert load(proj).check_evidence(proj, run=_exits_0)[0]
 
 
 def test_free_text_in_complete_block_fails(proj):
@@ -180,8 +204,9 @@ def test_free_text_in_complete_block_fails(proj):
     (proj / ".review/evidence.md").write_text(
         "### test: tests/x.py::t\nbroken: flipped sign\nred: AssertionError\nI think it is fine\n"
     )
-    errors = load(proj).check_evidence(proj)
+    errors = load(proj).check_evidence(proj, run=_exits_0)[0]
     assert len(errors) == 1 and "line 4" in errors[0]
+    assert "only 'broken:', 'red:' and 'superseded:' lines are allowed" in errors[0]
 
 
 def test_text_before_first_block_fails(proj):
@@ -189,7 +214,7 @@ def test_text_before_first_block_fails(proj):
     (proj / ".review/evidence.md").write_text(
         "preamble\n### test: tests/x.py::t\nbroken: a\nred: b\n"
     )
-    assert any("line 1" in e for e in load(proj).check_evidence(proj))
+    assert any("line 1" in e for e in load(proj).check_evidence(proj, run=_exits_0)[0])
 
 
 def test_wellformed_evidence_passes(proj):
@@ -197,13 +222,13 @@ def test_wellformed_evidence_passes(proj):
     (proj / ".review/evidence.md").write_text(
         "### test: tests/x.py::t\nbroken: flipped sign\nred: AssertionError\n"
     )
-    assert load(proj).check_evidence(proj) == []
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == []
 
 
 def test_test_header_without_id_fails(proj):
     (proj / ".review").mkdir()
     (proj / ".review/evidence.md").write_text("### test:\nbroken: a\nred: b\n")
-    errors = load(proj).check_evidence(proj)
+    errors = load(proj).check_evidence(proj, run=_exits_0)[0]
     assert errors == ["evidence line 1: '### test:' needs an id"]
 
 
@@ -212,9 +237,348 @@ def test_empty_value_is_reported_as_empty(proj):
     (proj / ".review/evidence.md").write_text(
         "### test: tests/x.py::t\nbroken:\nred: AssertionError\n"
     )
-    errors = load(proj).check_evidence(proj)
+    errors = load(proj).check_evidence(proj, run=_exits_0)[0]
     assert "evidence line 2: empty value for 'broken'" in errors
-    assert not any("only 'broken:' and 'red:'" in e for e in errors)
+    assert not any("only 'broken:', 'red:' and 'superseded:'" in e for e in errors)
+
+
+def test_duplicate_broken_in_one_block_fails(proj):
+    """Hardening 18: each key once per block (superseded: at most once), so a second line cannot hide in a set."""
+    (proj / ".review").mkdir()
+    f = proj / ".review/evidence.md"
+    block = "### test: tests/x.py::t\nbroken: a\nred: b\n"
+    for key in ("broken", "red"):
+        f.write_text(f"{block}{key}: d\n")
+        assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
+            f"evidence block at line 1: duplicate '{key}:'"
+        ]
+    f.write_text(f"{block}superseded: c\nsuperseded: d\n")
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
+        "evidence block at line 1: duplicate 'superseded:'"
+    ]
+    # presence sibling: one superseded: is allowed
+    f.write_text(f"{block}superseded: c\n")
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == []
+
+
+EVIDENCE_LINES = Path("scripts/scaffold/guard-evidence.lines")
+
+
+def _pack_evidence_lines(*packs: str) -> str:
+    """The packs' evidence lines as a render with exactly these packs gives them (a fragment can hold Jinja)."""
+    return "".join(
+        jinja2.Template(
+            (REPO / "template/packs" / p / "guard-evidence.lines").read_text()
+        ).render(packs=list(packs))
+        + "\n"
+        for p in packs
+    )
+
+
+def _data_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+def _evidence(proj: Path, text: str, *packs: str) -> None:
+    """Write .review/evidence.md. With `packs`, the evidence lines file holds those packs' lines only."""
+    (proj / ".review").mkdir(exist_ok=True)
+    (proj / ".review/evidence.md").write_text(text)
+    if packs:
+        (proj / EVIDENCE_LINES).write_text(_pack_evidence_lines(*packs))
+
+
+BLOCK = "broken: flipped sign\nred: AssertionError\n"
+HOW = "(copy ids exactly as the test runner prints them, escapes included)"
+
+
+def test_no_evidence_file_says_not_checked(proj):
+    """Hardening 43 (d, e): the evidence file is local, so CI has none, and the guard says it checked nothing."""
+    assert load(proj).check_evidence(proj) == (
+        [],
+        "evidence: not checked (no .review/evidence.md)",
+    )
+
+
+def test_split_ids_respects_brackets(proj):
+    ids = "tests/a.py::t[a, b], tests/a.py::u, tests/a.py::v[[br]]"
+    assert load(proj).split_ids(ids) == [
+        "tests/a.py::t[a, b]",
+        "tests/a.py::u",
+        "tests/a.py::v[[br]]",
+    ]
+
+
+def test_all_ids_go_in_one_call_and_pass_on_exit_0(proj):
+    _evidence(proj, f"### test: tests/a.py::t, tests/b.py::u[x, y]\n{BLOCK}", "python")
+    run = FakeRun((0, "2 tests collected", ""))
+    errors, status = load(proj).check_evidence(proj, run=run)
+    assert errors == []
+    assert len(run.calls) == 1
+    argv, kwargs = run.calls[0]
+    assert argv[-2:] == ["tests/a.py::t", "tests/b.py::u[x, y]"]
+    command = _data_lines(_pack_evidence_lines("python"))[0].split("\t")[1]
+    assert argv[:-2] == shlex.split(command)
+    assert kwargs["cwd"] == proj and kwargs["timeout"] == 300
+    assert kwargs["capture_output"] and kwargs["text"] and kwargs["check"] is False
+    assert status.startswith("evidence: 1 blocks (0 superseded), 2 ids checked")
+
+
+def test_missing_id_is_named_on_the_missing_exit(proj):
+    _evidence(proj, f"### test: tests/a.py::t, tests/a.py::u\n{BLOCK}", "python")
+    run = FakeRun(
+        (4, "", "ERROR: not found: tests/a.py::u\n"),
+        (0, "1 test collected", ""),
+        (
+            4,
+            "",
+            "ERROR: not found: tests/a.py::u\n(no match in any of [<Module a.py>])\n",
+        ),
+    )
+    errors, _ = load(proj).check_evidence(proj, run=run)
+    assert errors == [
+        f"evidence block at line 1: test id not found: tests/a.py::u {HOW}"
+    ]
+    assert [argv[-1] for argv, _ in run.calls[1:]] == ["tests/a.py::t", "tests/a.py::u"]
+
+
+def test_collection_error_is_one_cannot_check_error(proj):
+    _evidence(proj, f"### test: tests/a.py::t, tests/a.py::u\n{BLOCK}", "python")
+    run = FakeRun(
+        (
+            2,
+            "",
+            "E   ImportError: no module\nInterrupted: 1 error during collection\n\n",
+        )
+    )
+    errors, _ = load(proj).check_evidence(proj, run=run)
+    assert len(errors) == 1 and errors[0].startswith("evidence ids: cannot check:")
+    assert errors[0].endswith(
+        "exited 2: Interrupted: 1 error during collection"
+    )  # a batch call names no id
+    assert len(run.calls) == 1
+
+
+def test_usage_error_exit_4_is_one_cannot_check_error(proj):
+    """Exit 4 is also pytest's usage error: without the missing text, no id is reported missing."""
+    _evidence(proj, f"### test: tests/a.py::t, tests/a.py::u\n{BLOCK}", "python")
+    run = FakeRun(
+        (4, "", "ImportError while loading conftest '/p/tests/conftest.py'.\n")
+    )
+    errors, _ = load(proj).check_evidence(proj, run=run)
+    assert len(errors) == 1 and errors[0].startswith("evidence ids: cannot check:")
+    assert "not found" not in errors[0]
+    # the failing call checked one id alone, so the error names it
+    assert errors[0].endswith(
+        "exited 4: ImportError while loading conftest '/p/tests/conftest.py'. (id: tests/a.py::t)"
+    )
+
+
+def test_a_per_id_call_that_times_out_is_one_cannot_check_error_naming_the_id(proj):
+    _evidence(proj, f"### test: tests/a.py::t, tests/a.py::u\n{BLOCK}", "python")
+    run = FakeRun(
+        (4, "", "ImportError while loading conftest '/p/tests/conftest.py'.\n"),
+        subprocess.TimeoutExpired(["uv"], 300),
+    )
+    errors, _ = load(proj).check_evidence(proj, run=run)
+    assert len(errors) == 1 and errors[0].startswith("evidence ids: cannot check:")
+    assert errors[0].endswith("timed out after 300s (id: tests/a.py::t)")
+    assert len(run.calls) == 2  # the batch, then the first id alone
+
+
+def test_ids_no_pack_checks_are_listed_not_failed(proj):
+    _evidence(
+        proj,
+        f"### test: order_status::test_size_big_and_small\n{BLOCK}",
+        "python",
+        "dbt",
+    )
+    run = FakeRun()
+    errors, status = load(proj).check_evidence(proj, run=run)
+    assert errors == [] and run.calls == []
+    assert "1 not checked" in status
+
+
+def test_bare_name_in_a_python_project_is_an_error(proj):
+    _evidence(proj, f"### test: test_a\n{BLOCK}", "python")
+    run = FakeRun()
+    errors, _ = load(proj).check_evidence(proj, run=run)
+    assert errors == [
+        (
+            "evidence block at line 1: test_a is not a test id this project's packs know"
+            " (copy ids exactly as the test runner prints them)"
+        )
+    ]
+    assert run.calls == []
+
+
+def test_an_option_shaped_id_is_no_test_id(proj):
+    """An id that starts with `-` would reach the checker as an option, so no Python line owns it."""
+    _evidence(proj, f"### test: -ktest_a.py\n{BLOCK}", "python")
+    run = FakeRun()
+    errors, _ = load(proj).check_evidence(proj, run=run)
+    assert errors == [
+        (
+            "evidence block at line 1: -ktest_a.py is not a test id this project's packs know"
+            " (copy ids exactly as the test runner prints them)"
+        )
+    ]
+    assert run.calls == []
+    # presence sibling: the same name as a path is a test id
+    _evidence(proj, f"### test: tests/test_a.py\n{BLOCK}")
+    assert load(proj).check_evidence(proj, run=run)[0] == [] and len(run.calls) == 1
+
+
+def test_the_status_says_whether_the_base_branch_was_given_or_not_found(
+    proj, monkeypatch, capsys
+):
+    _evidence(proj, f"### test: order_status::t\n{BLOCK}", "dbt")
+    g = load(proj)
+    assert g.check_evidence(proj)[1].endswith("diff not checked (no base branch)")
+    assert g.check_evidence(proj, base_branch="main")[1].endswith(
+        "diff not checked (base branch not found)"
+    )
+    # the CLI: the repository has no commits, so main resolves to no base
+    monkeypatch.chdir(proj)
+    g.main(["--base-branch", "main"])
+    assert "diff not checked (base branch not found)" in capsys.readouterr().out
+    g.main([])
+    assert "diff not checked (no base branch)" in capsys.readouterr().out
+
+
+def test_a_project_without_evidence_lines_checks_no_ids(proj):
+    """A core-only project: no pack knows test ids, so a bare name passes and the status says ids went unchecked."""
+    _evidence(proj, f"### test: test_a\n{BLOCK}")
+    (proj / EVIDENCE_LINES).write_text("# no pack\n")
+    run = FakeRun()
+    errors, status = load(proj).check_evidence(proj, run=run)
+    assert errors == [] and run.calls == []
+    assert "ids not checked" in status
+
+
+def test_block_outside_the_diff_fails_and_superseded_retires_it(proj):
+    (proj / "tests/a.py").write_text("def test_t():\n    pass\n")
+    _commit(proj, "base")
+    base = _head(proj)
+    (proj / "tests/b.py").write_text("def test_u():\n    pass\n")
+    g = load(proj)
+    _evidence(proj, f"### test: tests/a.py::t\n{BLOCK}", "python")
+    errors, status = g.check_evidence(proj, base, run=_exits_0)
+    assert errors == [
+        (
+            "evidence block at line 1: names no test from a file this change touches; replace the block,"
+            " or add superseded: <why> if a fix round made it stale"
+        )
+    ]
+    assert status.endswith("diff checked")
+    # presence sibling: a block that names a test of the changed file passes
+    _evidence(proj, f"### test: tests/a.py::t, tests/b.py::test_u\n{BLOCK}")
+    assert g.check_evidence(proj, base, run=_exits_0)[0] == []
+    run = FakeRun()
+    _evidence(
+        proj, f"### test: tests/a.py::t\n{BLOCK}superseded: fix round 2 replaced it\n"
+    )
+    errors, status = g.check_evidence(proj, base, run=run)
+    assert errors == [] and run.calls == []
+    assert "(1 superseded)" in status
+    # every block is superseded, so no block was compared with the diff
+    assert status.endswith("diff not checked (no checked ids)")
+
+
+def test_the_diff_is_not_checked_when_no_block_names_a_checked_id(proj):
+    _commit(proj, "base")
+    base = _head(proj)
+    _evidence(proj, f"### test: order_status::t\n{BLOCK}", "dbt")
+    errors, status = load(proj).check_evidence(proj, base, run=_exits_0)
+    assert errors == []
+    assert status.endswith(
+        "1 not checked (no pack checks them), diff not checked (no checked ids)"
+    )
+
+
+def _evidence_render(tmp_path: Path, packs: list[str]) -> Path:
+    p = render(tmp_path / "p", sync=True, **{**DBT_ANSWERS, "packs": packs})
+    subprocess.run(["git", "init", "-q"], cwd=p, check=True)
+    return p
+
+
+def test_a_dbt_only_render_accepts_a_pytest_id_unchecked(tmp_path):
+    """A dbt-only project has no pytest checker, but a pytest id is still a test id there."""
+    p = _evidence_render(tmp_path, ["dbt"])
+    _evidence(p, f"### test: tests/test_a.py::t\n{BLOCK}")
+    run = FakeRun()
+    errors, status = load(p).check_evidence(p, run=run)
+    assert errors == [] and run.calls == []
+    assert "0 ids checked, 1 not checked (no pack checks them)" in status
+
+
+def test_a_python_and_dbt_render_sends_pytest_ids_to_pytest(tmp_path):
+    p = _evidence_render(tmp_path, ["python", "dbt"])
+    # one line owns pytest ids, the Python pack's checker: the dbt fragment adds its unchecked line only without it
+    py_lines = [
+        ln
+        for ln in (p / EVIDENCE_LINES).read_text().splitlines()
+        if ln.startswith(r"^[^\s:-][^\s:]*\.py(::|$)" + "\t")
+    ]
+    assert len(py_lines) == 1 and "pytest --collect-only" in py_lines[0]
+    _evidence(p, f"### test: tests/test_a.py::t, order_status::t\n{BLOCK}")
+    run = FakeRun()
+    errors, status = load(p).check_evidence(p, run=run)
+    assert errors == [] and len(run.calls) == 1
+    assert run.calls[0][0][-1] == "tests/test_a.py::t" and "pytest" in run.calls[0][0]
+    assert "1 ids checked, 1 not checked" in status
+
+
+def test_no_base_leaves_the_diff_unchecked(proj):
+    _evidence(proj, f"### test: tests/a.py::t\n{BLOCK}", "python")
+    errors, status = load(proj).check_evidence(proj, run=_exits_0)
+    assert errors == [] and "diff not checked" in status
+
+
+def test_virtual_env_is_dropped_from_the_checker_env(proj, monkeypatch):
+    monkeypatch.setenv("VIRTUAL_ENV", "/somewhere/.venv")
+    _evidence(proj, f"### test: tests/a.py::t\n{BLOCK}", "python")
+    run = FakeRun()
+    load(proj).check_evidence(proj, run=run)
+    env = run.calls[0][1]["env"]
+    assert "VIRTUAL_ENV" not in env
+    assert (
+        env["PATH"] == os.environ["PATH"]
+    )  # presence sibling: the rest of the environment passes through
+
+
+def test_evidence_line_with_three_fields_raises(proj):
+    _evidence(proj, f"### test: tests/a.py::t\n{BLOCK}")
+    (proj / EVIDENCE_LINES).write_text("^x\tcheck\t4\n")
+    with pytest.raises(
+        SystemExit, match=r"guard-evidence\.lines: expected 4 tab-separated fields"
+    ):
+        load(proj).check_evidence(proj, run=_exits_0)
+
+
+def test_evidence_line_with_a_command_and_no_missing_text_raises(proj):
+    _evidence(proj, f"### test: tests/a.py::t\n{BLOCK}")
+    (proj / EVIDENCE_LINES).write_text("^x\tcheck --ids\t4\t-\n")
+    with pytest.raises(SystemExit, match=r"guard-evidence\.lines: .*a command needs"):
+        load(proj).check_evidence(proj, run=_exits_0)
+
+
+def test_evidence_line_with_a_bad_exit_code_or_regex_raises(proj):
+    _evidence(proj, f"### test: tests/a.py::t\n{BLOCK}")
+    for line, why in (
+        ("^x\tcheck\tfour\tmissing", "exit code"),
+        ("^(x\tcheck\t4\tmissing", "bad regex"),
+    ):
+        (proj / EVIDENCE_LINES).write_text(line + "\n")
+        with pytest.raises(SystemExit, match=why):
+            load(proj).check_evidence(proj, run=_exits_0)
+
+
+def test_core_guard_names_no_pack_tool():
+    """S47: packs reach the core guard through lines files, so the guard's own source names no pack tool."""
+    source = (REPO / "template/project" / GUARD).read_text()
+    assert "def check_evidence" in source  # presence: this is the guard
+    for tool in ("pytest", "sqlfluff", "dbt ", "ruff"):
+        assert tool not in source, tool
 
 
 def _noqa() -> str:
@@ -244,9 +608,93 @@ def test_suppression_without_until_fails(proj):
 
 def test_suppression_with_why_and_until_passes(proj):
     f = proj / "scripts/extra.py"
-    f.write_text(f"x = 1  {_noqa()}: E501 why: long url until: 2027-01\n")
+    f.write_text(f"x = 1  {_noqa()}: E501 why: long url until: 2099-12\n")
     subprocess.run(["git", "add", str(f)], cwd=proj, check=True)
     assert load(proj).check_suppressions(proj) == []
+
+
+# Hardening 18: a dated until: expires. The tests pass `today`, so they do not depend on the day they run.
+TODAY = date(2026, 12, 2)
+
+
+def _until_errors(proj, *lines: str, name: str = "x.py") -> list[str]:
+    (proj / name).write_text("".join(f"{ln}\n" for ln in lines))
+    return load(proj).check_suppressions(proj, today=TODAY)
+
+
+def test_expired_until_names_the_file_line_and_date(proj):
+    errors = _until_errors(
+        proj, "a = 1", "b = 2", f"y = 1  {_noqa()}: E501 why: legacy until: 2026-12-01"
+    )
+    assert len(errors) == 1
+    assert "x.py:3" in errors[0] and "2026-12-01" in errors[0]
+
+
+def test_until_today_and_future_stay_valid(proj):
+    assert _until_errors(proj, f"y = 1  {_noqa()}: E501 why: a until: 2026-12-02") == []
+    assert _until_errors(proj, f"y = 1  {_noqa()}: E501 why: a until: 2099-12-31") == []
+    # presence sibling: the same line with yesterday's date fails
+    assert _until_errors(proj, f"y = 1  {_noqa()}: E501 why: a until: 2026-12-01")
+
+
+def test_event_until_with_a_date_inside_stays_valid(proj):
+    """The doctrine's TRY400 stopgap (Hardening 40 c) names an event, so it must stay green while Hardening 44 waits."""
+    doctrine = (REPO / "template/packs/python/doctrine.md.jinja").read_text()
+    stopgap = re.search(r"`([^`]*no" + r"qa: TRY400[^`]*)`", doctrine)
+    assert stopgap and "until:" in stopgap[1]
+    assert _until_errors(proj, stopgap[1]) == []
+    assert (
+        _until_errors(
+            proj, f"y = 1  {_noqa()}: E501 why: a until: the release after 2020-01-01"
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("value", ["2026-02-30", "2026-12-1", "2026-13"])
+def test_impossible_until_date_is_an_error(proj, value):
+    errors = _until_errors(proj, f"y = 1  {_noqa()}: E501 why: a until: {value}")
+    assert len(errors) == 1 and "not a date" in errors[0] and value in errors[0]
+
+
+def test_event_until_after_the_marker_ignores_a_string_before_it(proj):
+    line = f's = "until: 2020-01-01"  {_noqa()}: E501 why: a until: next release'
+    assert _until_errors(proj, line) == []
+
+
+def test_month_only_until_expires_after_the_month(proj):
+    errors = _until_errors(proj, f"y = 1  {_noqa()}: E501 why: a until: 2026-11")
+    assert len(errors) == 1 and "until: 2026-11 is past" in errors[0]
+    assert _until_errors(proj, f"y = 1  {_noqa()}: E501 why: a until: 2026-12") == []
+
+
+def test_until_in_a_string_before_the_marker_is_ignored(proj):
+    line = f's = "until: 2020-01-01"  {_noqa()}: E501 why: a until: 2099-12-31'
+    assert _until_errors(proj, line) == []
+
+
+def test_sql_block_comment_until_expires(proj):
+    """A SQL suppression carries why: and until: before the marker, so the date sits before the match hit."""
+    _with_dbt_rules(proj)
+    (proj / "models").mkdir()
+    sql = "select 1 /* why: x until: 2026-01-01 */ -- noqa: LT05"
+    (proj / "models/m.sql").write_text(sql + "\n")
+    g = load(proj)
+    assert [v.rule for v in g.suppression_violations(proj, today=TODAY)] == [
+        "until-date"
+    ]
+    # presence sibling: a future date in the same place passes
+    (proj / "models/m.sql").write_text(sql.replace("2026-01-01", "2099-12-31") + "\n")
+    assert g.suppression_violations(proj, today=TODAY) == []
+
+
+def test_baseline_accepts_an_expired_until_on_adoption_day(proj):
+    """Adoption-day debt stays accepted: write_baseline records an expired until: like a bare marker."""
+    line = f"y = 1  {_noqa()}: E501 why: legacy until: 2026-12-01"
+    assert _until_errors(proj, line)  # the line fails without a baseline
+    g = load(proj)
+    assert g.write_baseline(proj) == 1
+    assert g.check_suppressions(proj, today=TODAY) == []
 
 
 def test_the_python_pack_exempts_its_canary(proj):
@@ -330,6 +778,7 @@ def test_cli_exit_codes(proj):
         check=False,
     )
     assert ok.returncode == 0 and "review-only rules:" in ok.stdout
+    assert "evidence: not checked (no .review/evidence.md)\n" in ok.stdout
     add_rule(proj, "- **Be nice.** Because.")
     bad = subprocess.run(
         ["uv", "run", "--script", GUARD, "--base-branch", "main"],
@@ -339,6 +788,8 @@ def test_cli_exit_codes(proj):
         check=False,
     )
     assert bad.returncode == 1 and "GUARD:" in bad.stdout
+    # the evidence status line comes before the errors
+    assert bad.stdout.index("evidence: not checked") < bad.stdout.index("GUARD:")
 
 
 def test_untracked_file_is_scanned(proj):
@@ -637,7 +1088,7 @@ def test_a_renamed_file_with_baselined_debt_fails_with_a_way_out(proj):
         and "fixed or moved" in errors[1]
     )
     (proj / "scripts/c.py").write_text(
-        f"x = 1  {_noqa()} why: moved from a.py until: 2027-01\n"
+        f"x = 1  {_noqa()} why: moved from a.py until: 2099-12\n"
     )
     g.prune_baseline(proj)
     assert g.check_suppressions(proj) == []

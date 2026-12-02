@@ -113,7 +113,7 @@ def test_core_only_adopt_keeps_the_team_content_and_passes_scaffold_ci(tmp_path)
         and "scripts/new.py:1: suppression without why:/until:" in guard.stdout
     )
     (fx / "scripts/new.py").write_text(
-        "x = 1  # no" + "qa: E1 why: generated code until: 2027-01\n"
+        "x = 1  # no" + "qa: E1 why: generated code until: 2099-12\n"
     )
     sh(["git", "add", "-A"], fx)
     assert (
@@ -278,6 +278,8 @@ def test_adopt_with_the_dbt_pack_writes_the_framework_files_and_scaffold_ci_pass
     assert (
         "scaffold-dbt-test: .: dbt-bouncer passed" in ci.stdout
     )  # presence sibling: the dbt gates ran
+    # Hardening 42 (b): the adopt commit touches no SQL, so the lint gate ran its smoke run over the team's SQL
+    assert "no SQL changed; smoke run over" in ci.stdout, ci.stdout
     for rel in UNTOUCHED:
         assert (fx / rel).read_text() == TEAM[rel], rel
 

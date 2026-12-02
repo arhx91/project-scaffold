@@ -5,5 +5,7 @@
 {%- for p in dbt_projects %}
             {{ '' if p == '.' else p ~ '/' }}dbt_packages
 {%- endfor %}
-          # the dbt version is in the key: a dbt upgrade re-installs the packages under the new version
-          key: dbt-{{ dbt_version }}-${{ '{{' }} hashFiles('**/package-lock.yml', '**/packages.yml', '**/dependencies.yml') {{ '}}' }}
+          # the key holds what the deps stamp holds: the engine, the dbt and adapter versions (from uv.lock where it locks
+          # them, so the key hashes uv.lock too) and the package files. A dbt upgrade re-installs the packages once. The 2
+          # marks the stamp of v0.8.0. Without it, a restored cache keeps the old stamp, and the gate runs dbt deps on every run
+          key: dbt-2-{{ engine }}-{{ dbt_version }}-{{ dbt_adapter_version }}-${{ '{{' }} hashFiles('**/package-lock.yml', '**/packages.yml', '**/dependencies.yml', 'uv.lock') {{ '}}' }}

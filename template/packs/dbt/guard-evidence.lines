@@ -1,0 +1,6 @@
+# dbt: dbt test ids are accepted, not checked, until backlog Hardening 55 (a) is built.
+^(?!.*\.py(::|$))\S+$	-	-	-
+{%- if 'python' not in packs %}
+# Without the Python pack, a pytest id is accepted, not checked. With it, the Python pack's line checks it.
+^[^\s:-][^\s:]*\.py(::|$)	-	-	-
+{%- endif %}

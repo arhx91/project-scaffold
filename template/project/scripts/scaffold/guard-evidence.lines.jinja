@@ -1,0 +1,8 @@
+# Pack evidence id checks (Hardening 43 e), one per line, four fields separated by a TAB:
+#   id pattern, command (or - for ids that are accepted but not checked), the exit codes that can mean an id is
+#   missing (comma-separated), and a regex for the output text that confirms it. With no command the last two are -.
+# The first line whose pattern matches an id owns it. An id that no line matches fails the guard. Each selected pack
+# adds its own lines. Without any line, ids are not checked.
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'guard-evidence.lines') %}
+{%- endfor %}

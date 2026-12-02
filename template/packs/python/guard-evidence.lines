@@ -1,0 +1,4 @@
+# python: pytest ids (path.py::Class::test[case]). Exit 4 with not found, or 5 with no tests collected, means the id is missing.
+# -m "" -k "" clear any marker or keyword filter from addopts or PYTEST_ADDOPTS, so no evidence id is deselected.
+# A path with a space or a ':' before .py, or that starts with '-', matches no line, so the guard reports it as not a test id.
+^[^\s:-][^\s:]*\.py(::|$)	uv run --locked pytest --collect-only -q -p no:randomly -m "" -k ""	4,5	ERROR: not found:|ERROR: file or directory not found:|no tests collected in

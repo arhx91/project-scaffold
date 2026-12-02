@@ -1,12 +1,13 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml>=6", "pathspec>=0.12"]
+# dependencies = ["pyyaml>=6", "pathspec>=0.12", "packaging>=24"]
 # ///
 """The dbt pack's gates (spec §3.3), one subcommand per make target: typecheck, audit, test, bouncer-baseline, lint,
 and lint-files (the pre-commit entry). deps-upgrade is the weekly deps workflow's step (spec §3.6, decision 0007).
-Each reads scripts/scaffold/dbt.yml, runs the pinned tools through uvx, and prints every error as
-`scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error. Under dbt platform orchestration, audit also runs
-dbt-jobs-as-code validate (v0.4.2)."""
+Each reads scripts/scaffold/dbt.yml (and the dbt versions of uv.lock, v0.8.0), runs the pinned tools through uvx, and
+prints every error as `scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error. Under dbt platform
+orchestration, audit also runs dbt-jobs-as-code validate (v0.4.2). duckdb-version prints the DuckDB of the dbt env
+for the make line of the billed tier."""
 
 from __future__ import annotations
 
@@ -18,12 +19,14 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields, replace
 from pathlib import Path
 
 import pathspec
 import yaml
+from packaging.markers import InvalidMarker, Marker
 
 HERE = Path(__file__).resolve().parent
 # S21: the sibling imports below must not leave a __pycache__ in scripts/scaffold/ (a dbt project ignores none)
@@ -87,6 +90,13 @@ ENV = {
 }
 LOOM_CONFIG = "dbt_loom.config.yml"
 PARSE_TAIL = 15
+# Hardening 41 (c), v0.8.0 probe A: dbt disables a test whose ref() names a missing model, warns and exits 0.
+# Saved partial-parse state hides that warning on a later parse, so the gate parses in full every time.
+# The flags go before the verb: v2-oss accepts them there, though its --help does not list them.
+PARSE_FLAGS = ("--no-partial-parse", "--warn-error-options", '{"error": ["NodeNotFoundOrDisabled"]}')
+# v2-oss lets an exported DBT_PARTIAL_PARSE=true beat --no-partial-parse, so parse sets the variable too. Only parse:
+# ENV also reaches the warehouse and jobs scripts, whose dbt runs keep their own parse behaviour.
+PARSE_ENV = {"DBT_PARTIAL_PARSE": "false"}
 # decision 0007: dbt-oss 2.x sends this line as a Generic event; dbt-core 1.x sends DepsUpdateAvailable instead
 UPDATE_LINE = re.compile(r"^Updated version available for (?P<package>\S+)@(?P<installed>\S+): (?P<latest>\S+)$")
 REPORT_HEAD = (
@@ -130,18 +140,102 @@ class Config:
     dbt_loom_version: str
     duckdb_version: str  # R-AC: the DuckDB of the dbt env on the duckdb adapter
     base_branch: str
+    # Hardening 45: not in dbt.yml. load_config sets them when the versions come from uv.lock
+    pin_source: str = "dbt.yml"
+    extra_with: tuple[str, ...] = ()  # more `--with` specs of the v1 dbt env
 
 
 def load_config(root: Path) -> Config:
+    """dbt.yml, with the dbt versions of uv.lock on top when it locks them (_lock_mode)."""
     f = root / CONFIG
     if not f.is_file():
         raise GateError(f"{CONFIG} is missing: run the scaffold update to render it")
     data = _yaml(f)
-    missing = [x.name for x in fields(Config) if x.name not in data]
+    keys = [x.name for x in fields(Config) if x.default is MISSING]
+    missing = [k for k in keys if k not in data]
     if missing:
         raise GateError(f"{CONFIG} lacks {', '.join(missing)}: run the scaffold update to render it")
-    values = {x.name: str(data[x.name]) for x in fields(Config) if x.name != "projects"}
-    return Config(projects=[str(p) for p in data["projects"]], **values)
+    values = {k: str(data[k]) for k in keys if k != "projects"}
+    return _lock_mode(root, Config(projects=[str(p) for p in data["projects"]], **values))
+
+
+# Hardening 45 (v0.8.0 probe B): Dependabot bumps dbt in uv.lock, and dbt.yml moves only with a scaffold update. So
+# when uv.lock holds the dbt of the project, the gates run that dbt. Only uv.lock counts, not poetry.lock or
+# requirements*.txt, and only on engine v1: dbt-oss has no lock rule.
+LOCK = "uv.lock"
+# The fork rule: a package that uv.lock holds in several versions, one per Python range, gives the entry whose
+# resolution-markers hold for the gate's Python. uvx runs the newest 3.12.x it finds, so a lock that splits inside
+# 3.12 is out of scope.
+LOCK_PYTHON = {"python_version": TOOL_PYTHON, "python_full_version": f"{TOOL_PYTHON}.0"}
+
+
+def _dist(name: str) -> str:
+    """PEP 503: dbt_core, DBT.Core and dbt-core are one package (as scaffold.py _dist)."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def lock_versions(root: Path, names: list[str]) -> dict[str, str]:
+    """The version that uv.lock gives each of `names` that it holds. {} without a uv.lock. A lock that is no valid
+    TOML, or a fork with no single entry for Python 3.12, is a GateError: the gate never falls back in silence."""
+    f = root / LOCK
+    if not f.is_file():
+        return {}
+    try:
+        packages = tomllib.loads(f.read_text(encoding="utf-8")).get("package") or []
+    except UnicodeDecodeError as e:
+        raise GateError(f"{_rel(f)}: not valid UTF-8 (byte {e.start})") from None
+    except tomllib.TOMLDecodeError as e:
+        raise GateError(f"{_rel(f)}: not valid TOML: {e}") from None
+    if not isinstance(packages, list):
+        raise GateError(f"{_rel(f)}: package must be a list of [[package]] entries")
+    wanted = {_dist(n): n for n in names}
+    entries: dict[str, list[dict]] = {}
+    for p in packages:
+        if isinstance(p, dict) and "version" in p and (name := wanted.get(_dist(str(p.get("name", ""))))):
+            entries.setdefault(name, []).append(p)
+    return {name: _lock_entry_version(f, name, found) for name, found in entries.items()}
+
+
+def _lock_entry_version(f: Path, name: str, entries: list[dict]) -> str:
+    if len(entries) == 1:
+        return str(entries[0]["version"])
+    try:
+        hits = [
+            e for e in entries if any(Marker(str(m)).evaluate(LOCK_PYTHON) for m in e.get("resolution-markers", []))
+        ]
+    except InvalidMarker as e:
+        raise GateError(f"{_rel(f)}: {name} has a resolution marker that is not valid: {e}") from None
+    if len(hits) != 1:
+        raise GateError(
+            f"{LOCK} holds several versions of {name} and none (or more than one) is for Python {TOOL_PYTHON}:"
+            " the gates cannot pick one"
+        )
+    return str(hits[0]["version"])
+
+
+def _lock_mode(root: Path, cfg: Config) -> Config:
+    """The dbt.yml config with the versions of uv.lock, when the lock holds dbt-core and the adapter of dbt.yml. The
+    lock also gives dbt-common and dbt-adapters (without a pin, uvx takes their newest release), DuckDB on the duckdb
+    adapter (R-AC: the warehouse make line asks for the same one) and dbt-loom, each when it holds them. The lock
+    decides first from dbt-core and the adapter alone. Only then are the other names read, so a fork of a package
+    such as duckdb in a lock without dbt is no error: the gates do not use that lock."""
+    if cfg.engine != "v1":
+        return cfg
+    adapter = f"dbt-{cfg.adapter}"
+    found = lock_versions(root, ["dbt-core", adapter])
+    if "dbt-core" not in found or adapter not in found:
+        return cfg
+    others = ["dbt-common", "dbt-adapters", "dbt-loom", *(["duckdb"] if cfg.adapter == "duckdb" else [])]
+    found |= lock_versions(root, others)
+    return replace(
+        cfg,
+        dbt_version=found["dbt-core"],
+        adapter_version=found[adapter],
+        duckdb_version=found.get("duckdb", cfg.duckdb_version),
+        dbt_loom_version=found.get("dbt-loom", cfg.dbt_loom_version),
+        extra_with=tuple(f"{n}=={found[n]}" for n in ("dbt-common", "dbt-adapters") if n in found),
+        pin_source=LOCK,
+    )
 
 
 # dbt platform orchestration (v0.4.2): read only by the jobs validate step and dbt_jobs.py, so Config stays as it is
@@ -190,6 +284,7 @@ def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
     loom = ["--with", f"dbt-loom=={cfg.dbt_loom_version}"] if mesh else []
     # R-AC: dbt-duckdb takes any DuckDB, so a new release can change the file format. The pin stops that.
     duck = ["--with", f"duckdb=={cfg.duckdb_version}"] if cfg.adapter == "duckdb" else []
+    extra = [a for spec in cfg.extra_with for a in ("--with", spec)]  # Hardening 45: from uv.lock
     return [
         "uvx",
         "--python",
@@ -198,6 +293,7 @@ def dbt_argv(cfg: Config, mesh: bool) -> list[str]:
         f"dbt-core=={cfg.dbt_version}",
         "--with",
         f"dbt-{cfg.adapter}=={cfg.adapter_version}",
+        *extra,
         *loom,
         *duck,
         "dbt",
@@ -320,6 +416,14 @@ def _tail(r: subprocess.CompletedProcess, n: int) -> str:
     return "\n".join(_output(r).splitlines()[-n:])
 
 
+def _resolution_error(cfg: Config, r: subprocess.CompletedProcess) -> str | None:
+    """Hardening 45: uvx cannot install the versions of uv.lock with the gate's tools, for example a dbt-core outside
+    dbt-loom's range. The line names the lock, because the fix is there. It shows uv's own text (no JSON event)."""
+    if cfg.pin_source == LOCK and "No solution found" in _output(r):
+        return f"the dbt versions in {LOCK} do not install with the gate's tools: {_tail(r, PARSE_TAIL)}"
+    return None
+
+
 def _git_rc(root: Path, *args: str) -> int:
     return subprocess.run(["git", *args], cwd=root, capture_output=True, check=False).returncode
 
@@ -352,9 +456,11 @@ def ensure_deps(
         return [f"{proj}: packages are declared but package-lock.yml is missing: run dbt deps and commit the lock"]
     if state := _lock_state(root, lock):
         return [f"{proj}: {state}"]
-    # K5: the same inputs as the CI cache key: a dbt upgrade reinstalls the packages
+    # K5: the key holds the engine, the dbt and adapter versions the gate runs (from dbt.yml or uv.lock) and the
+    # package files. The CI cache key holds the same, with uv.lock in place of the versions it holds (dbt-2-...). So
+    # a dbt upgrade, also a Dependabot bump in uv.lock, reinstalls the packages once.
     key = hashlib.sha256(
-        f"{cfg.engine}\0{cfg.dbt_version}\0".encode()
+        f"{cfg.engine}\0{cfg.dbt_version}\0{cfg.adapter_version}\0".encode()
         + b"".join(
             (d / n).read_bytes() for n in ("package-lock.yml", "packages.yml", "dependencies.yml") if (d / n).is_file()
         )
@@ -364,6 +470,8 @@ def ensure_deps(
         return []
     r = run([*dbt_argv(cfg, False), "deps", "--profiles-dir", str(profiles)], d, ENV)
     if r.returncode:
+        if clash := _resolution_error(cfg, r):
+            return [f"{proj}: {clash}"]
         network = "the first run needs network (hub.getdbt.com)"
         return [f"{proj}: dbt deps failed (exit {r.returncode}); {network}: {_tail(r, PARSE_TAIL)}"]
     if not accept_rewrite and not _lock_clean(root, lock):
@@ -374,10 +482,11 @@ def ensure_deps(
 
 
 def parse(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> list[str]:
-    """dbt parse in the project folder: every ref and source resolves. A mesh project resolves its upstream projects
-    through dbt-loom, which reads DBT_LOOM_CONFIG; its manifest paths resolve against the project folder (0005 P4)."""
+    """dbt parse in the project folder: every ref and source resolves, in models and in tests (PARSE_FLAGS). A mesh
+    project resolves its upstream projects through dbt-loom, which reads DBT_LOOM_CONFIG; its manifest paths resolve
+    against the project folder (0005 P4)."""
     d = root / proj
-    env = dict(ENV)
+    env = {**ENV, **PARSE_ENV}
     upstream = _upstream(d)
     if upstream and cfg.engine == "v2-oss":
         names = ", ".join(upstream)
@@ -393,18 +502,22 @@ def parse(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> li
     errors = ensure_deps(root, cfg, proj, profiles, run)
     if errors:
         return errors
-    r = run([*dbt_argv(cfg, bool(upstream)), "parse", "--profiles-dir", str(profiles)], d, env)
+    r = run([*dbt_argv(cfg, bool(upstream)), *PARSE_FLAGS, "parse", "--profiles-dir", str(profiles)], d, env)
     if r.returncode:
+        if clash := _resolution_error(cfg, r):
+            return [f"{proj}: {clash}"]
         return [f"{proj}: dbt parse failed: {_tail(r, PARSE_TAIL)}"]
     return []
 
 
 def _tools(cfg: Config, mesh: bool) -> str:
-    """The tools a dbt run used, for a green gate's line: the CI log shows what it parsed with (v0.3.1)."""
+    """The tools a dbt run used, for a green gate's line: the CI log shows what it parsed with (v0.3.1), and where
+    the versions came from (Hardening 45)."""
+    source = f" (versions from {cfg.pin_source})"
     if cfg.engine == "v2-oss":
-        return f"dbt-oss {cfg.dbt_version}"
+        return f"dbt-oss {cfg.dbt_version}{source}"
     loom = f", dbt-loom {cfg.dbt_loom_version}" if mesh else ""
-    return f"dbt-core {cfg.dbt_version}, dbt-{cfg.adapter} {cfg.adapter_version}{loom}"
+    return f"dbt-core {cfg.dbt_version}, dbt-{cfg.adapter} {cfg.adapter_version}{loom}{source}"
 
 
 def _mesh(root: Path, proj: str) -> bool:
@@ -506,7 +619,9 @@ def audit(root: Path, cfg: Config, run: Runner = RUN, jobs: JConfig | None = Non
             errors.append(f"{proj}: {state}")
             continue
         r = run([*dbt_argv(cfg, False), "deps", "--lock", "--profiles-dir", str(profiles)], d, ENV)
-        if r.returncode:
+        if r.returncode and (clash := _resolution_error(cfg, r)):
+            errors.append(f"{proj}: {clash}")
+        elif r.returncode:
             errors.append(
                 f"{proj}: dbt deps --lock failed (exit {r.returncode}); it needs network (hub.getdbt.com):"
                 f" {_tail(r, PARSE_TAIL)}"
@@ -656,26 +771,62 @@ def _sqlfluff_crashed(code: int, output: str) -> bool:
     return code != SQLFLUFF_FINDINGS or TRACEBACK in output
 
 
-def _format_check(root: Path, cfg: Config, proj: str, files: list[str], run: Runner) -> list[str]:
-    argv = formatter_argv(cfg)
-    if cfg.sql_formatter == "sqlfluff":
+# Hardening 42 (b): a change without SQL still runs the formatter once, over every input file of the project (the
+# smoke run). Why? A broken config or a missing macros/ folder crashes sqlfluff on any file, and a gate that runs
+# no tool on such a change stays green until the next SQL change. v0.8.0 probe C-alt: sqlfluff with one rule switched
+# on and off again runs zero rules and prints no warning. It still loads the config and the macros and parses each
+# file, so a crash or SQL it cannot parse fails, and style debt in unchanged files does not.
+SMOKE_RULES = ("--rules", "LT01", "--exclude-rules", "LT01")
+# sqlfmt has no zero-rule mode. Its smoke run is a quiet check, and format debt (exit 1) passes (probe C-fmt).
+SQLFMT_SMOKE = ("--check", "--quiet", "--no-progressbar", "--no-color")
+# sqlfmt 0.32.0 --help: exit 1 is a failed check, exit 2 a handled error in a user code file. A bad [tool.sqlfmt]
+# exits 1 with a traceback (probe C-fmt), so exit 1 alone cannot tell findings from a crash either.
+SQLFMT_FINDINGS = 1
+SQLFMT_PARSE_ERROR = 2
+
+
+def _format_check(root: Path, cfg: Config, proj: str, files: list[str], run: Runner, smoke: bool = False) -> list[str]:
+    """The formatter on `files`. On a smoke run it judges only whether the tool runs and parses each file."""
+    sqlfmt = cfg.sql_formatter == "sqlfmt"
+    if sqlfmt:
+        argv = [*formatter_tool(cfg), *SQLFMT_SMOKE] if smoke else formatter_argv(cfg)
+    else:
         # K6: the jinja templater (spec §3.3). R3: it cannot resolve package macros, so the gate drops the
         # templating errors (TMP) itself; layout and parse rules still run (0005 P8). The team's file stays as is.
-        argv += ["--templater", "jinja", "--ignore", "templating"]
+        argv = [*formatter_argv(cfg), "--templater", "jinja", "--ignore", "templating"]
         if sqlfluff_config(root, proj) is None:  # R5: the team's own dialect wins wherever its config applies
             argv += ["--dialect", SQLFLUFF_DIALECT[cfg.adapter]]
+        if smoke:
+            argv += SMOKE_RULES
     r = run([*argv, *files], root, ENV)
-    if not r.returncode:
+    code = r.returncode
+    if not code:
         return []
     output = _output(r)
+    if sqlfmt and smoke and code == SQLFMT_FINDINGS and TRACEBACK not in output:
+        return []  # format debt in files this change did not touch is not judged
     print(output)
-    if cfg.sql_formatter == "sqlfluff" and _sqlfluff_crashed(r.returncode, output):
-        return [f"{proj}: sqlfluff crashed (exit {r.returncode}); the output above names the cause"]
-    return [f"{proj}: {cfg.sql_formatter} found issues in {len(files)} checked files (exit {r.returncode})"]
+    crashed = f"{proj}: {cfg.sql_formatter} crashed (exit {code}); the output above names the cause"
+    if sqlfmt:
+        if TRACEBACK in output or code not in (SQLFMT_FINDINGS, SQLFMT_PARSE_ERROR):
+            return [crashed]
+        if code == SQLFMT_PARSE_ERROR:
+            return [f"{proj}: sqlfmt cannot parse a file (exit {code}); the output above names it"]
+    elif _sqlfluff_crashed(code, output):
+        return [crashed]
+    elif smoke:
+        return [
+            (
+                f"{proj}: sqlfluff cannot parse SQL in files this change did not touch (smoke run, exit {code}); "
+                "the output above names each file; fix it or list it in .sqlfluffignore"
+            )
+        ]
+    return [f"{proj}: {cfg.sql_formatter} found issues in {len(files)} checked files (exit {code})"]
 
 
 def lint(root: Path, cfg: Config, before: str | None = None, run: Runner = RUN) -> list[str]:
-    """The formatter on the changed .sql files of each project, from the repo root (spec §3.3 lint)."""
+    """The formatter on the changed .sql files of each project, from the repo root (spec §3.3 lint). A project
+    with no changed file gets the smoke run over all its files instead (Hardening 42 b)."""
     base = inputs.resolve_base(root, cfg.base_branch, before)
     if base is None:
         b = cfg.base_branch
@@ -691,6 +842,9 @@ def lint(root: Path, cfg: Config, before: str | None = None, run: Runner = RUN) 
             errors.append(f"{proj}: no SQL files to check{after}")
         elif n:
             errors += _format_check(root, cfg, proj, n, run)
+        else:
+            print(f"scaffold-dbt-lint: {proj}: no SQL changed; smoke run over {len(m)} files")
+            errors += _format_check(root, cfg, proj, m, run, smoke=True)
     return errors
 
 
@@ -753,6 +907,9 @@ def deps_upgrade(root: Path, cfg: Config, report: Path, run: Runner = RUN) -> li
             continue
         argv = [*dbt_argv(cfg, False), "--log-format", "json", "deps", "--upgrade", "--profiles-dir", str(profiles)]
         r = run(argv, d, ENV)
+        if r.returncode and (clash := _resolution_error(cfg, r)):
+            errors.append(f"{proj}: {clash}")
+            continue
         if r.returncode:
             messages = [str(info.get("msg", "")) for info, _ in _events(_output(r))]
             tail = "\n".join([m for m in messages if m.strip()][-PARSE_TAIL:])
@@ -776,8 +933,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("deps-upgrade").add_argument(
         "--report", required=True, help="the markdown file for the releases that packages.yml blocks"
     )
+    sub.add_parser("duckdb-version", help="print the DuckDB of the dbt env (the warehouse make line installs it)")
     a = ap.parse_args(argv)
     root = Path.cwd()
+    if a.gate == "duckdb-version":
+        # R-AC, Hardening 45: make reads stdout with $(...), so stdout holds the version and nothing else
+        try:
+            print(load_config(root).duckdb_version)
+        except GateError as e:
+            print(f"scaffold-dbt-duckdb-version: {e}", file=sys.stderr)
+            return 1
+        return 0
     before = getattr(a, "before", "") or None
     gates: dict[str, Callable[[Config], list[str]]] = {
         "typecheck": lambda cfg: typecheck(root, cfg),

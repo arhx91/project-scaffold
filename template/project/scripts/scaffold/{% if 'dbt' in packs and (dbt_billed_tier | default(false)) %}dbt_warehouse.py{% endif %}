@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml>=6", "pathspec>=0.12"]
+# dependencies = ["pyyaml>=6", "pathspec>=0.12", "packaging>=24"]
 # ///
 """The dbt pack's billed tier (spec §4.2, v0.4.0): build a pull request's changed models in the warehouse, in its
 own schemas. Subcommands: guard (free, parse only, part of make scaffold-ci), build (needs warehouse credentials
@@ -21,6 +21,7 @@ import urllib.request
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -1258,6 +1259,24 @@ def _pr(text: str) -> str:
     return text
 
 
+def check_duckdb(cfg: Any) -> None:
+    """R-AC, Hardening 45: the warehouse script reads the files the dbt env writes, so both run one DuckDB. The make
+    line installs the DuckDB that dbt_gates.py duckdb-version prints. A run outside make (for example
+    `uv run --script scripts/scaffold/dbt_warehouse.py` by hand) installs any DuckDB, so the script checks its own
+    DuckDB before it starts. If the make call fails, uv refuses the empty pin and the script does not run."""
+    if cfg.adapter != "duckdb":
+        return
+    try:
+        have = metadata.version("duckdb")
+    except metadata.PackageNotFoundError:
+        have = "none"
+    if have != cfg.duckdb_version:
+        raise gates.GateError(
+            f"the warehouse script runs DuckDB {have}, but the dbt gates run DuckDB {cfg.duckdb_version} (versions"
+            f" from {cfg.pin_source}): run it through make, which installs the DuckDB of the gates"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dbt_warehouse.py", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1269,7 +1288,9 @@ def main(argv: list[str] | None = None) -> int:
     root = Path.cwd()
 
     def config() -> tuple[Any, WConfig]:  # a fixed pair, so `*config()` fills exactly two parameters
-        return gates.load_config(root), load_wconfig(root)
+        cfg = gates.load_config(root)
+        check_duckdb(cfg)
+        return cfg, load_wconfig(root)
 
     commands: dict[str, Callable[[], list[str]]] = {
         "guard": lambda: guard(root, *config()),
