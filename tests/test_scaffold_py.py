@@ -342,6 +342,17 @@ def _no_network(monkeypatch):
     )
 
 
+# captured at import, before the autouse _no_gh fixture replaces it
+REAL_REPO_VISIBILITY = sc.repo_visibility
+
+
+@pytest.fixture(autouse=True)
+def _no_gh(monkeypatch):
+    """Unit tests never call gh: write_framework reads the visibility through the module global, so here the
+    visibility is unknown unless a test fakes it."""
+    monkeypatch.setattr(sc, "repo_visibility", lambda dest: None)
+
+
 def _fake_ls_remote(monkeypatch, rc: int) -> list[tuple[str, str]]:
     calls: list[tuple[str, str]] = []
 
@@ -2611,11 +2622,158 @@ def test_next_record_number(tmp_path, names, want):
     assert sc.next_record_number(tmp_path) == want
 
 
+ORIGIN = "git@github.com:acme/shop.git"
+GIT_ORIGIN = ["git", "remote", "get-url", "origin"]
+# I1: the origin URL names the repository, so an `upstream` remote cannot win
+GH_VISIBILITY = [
+    "gh",
+    "repo",
+    "view",
+    ORIGIN,
+    "--json",
+    "visibility",
+    "--jq",
+    ".visibility",
+]
+
+
+def _has_gh(_: str) -> str:
+    return "/usr/bin/gh"
+
+
+def test_repo_visibility_reads_gh(tmp_path):
+    """Hardening 52: a required check needs branch protection, which a private repository on GitHub Free lacks."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        out = f"{ORIGIN}\n" if argv[0] == "git" else "PRIVATE\n"
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    assert REAL_REPO_VISIBILITY(tmp_path, run=run, which=_has_gh) == "PRIVATE"
+    kwargs = {"cwd": tmp_path, "capture_output": True, "text": True, "timeout": 20}
+    assert calls == [(GIT_ORIGIN, kwargs), (GH_VISIBILITY, kwargs)]
+    assert ORIGIN in calls[1][0]
+
+
+@pytest.mark.parametrize("failure", ["exit 2", "timeout", "OSError"])
+def test_repo_visibility_is_none_without_an_origin(tmp_path, failure):
+    """I1: with no `origin` remote the script asks gh nothing, so gh cannot pick another remote."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] != "git":
+            raise AssertionError(f"there is no origin, yet {argv} ran")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "OSError":
+            raise OSError("git vanished")
+        return subprocess.CompletedProcess(
+            argv, 2, "", "error: No such remote 'origin'\n"
+        )
+
+    assert REAL_REPO_VISIBILITY(tmp_path, run=run, which=_has_gh) is None
+    assert calls == [GIT_ORIGIN]
+
+
+@pytest.mark.parametrize(
+    ("url", "asks_gh"),
+    [
+        ("https://github.com/acme/shop.git", True),
+        ("https://github.com/acme/shop", True),
+        ("git@github.com:acme/shop.git", True),
+        ("ssh://git@github.com/acme/shop.git", True),
+        ("https://gitlab.com/o/r.git", False),
+        ("git@github-work:o/r.git", False),
+        ("https://github.example.com/o/r.git", False),
+        ("https://github.com.example.com/o/r.git", False),
+    ],
+)
+def test_repo_visibility_asks_gh_only_for_github_com(tmp_path, url, asks_gh):
+    """The ruling on I1: gh sends a request to the host in the URL. The script asks only github.com, so adopt
+    sends nothing to a host it does not know (another forge, an intranet host, GitHub Enterprise, an ssh alias)."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        out = f"{url}\n" if argv[0] == "git" else "PUBLIC\n"
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    got = REAL_REPO_VISIBILITY(tmp_path, run=run, which=_has_gh)
+    if asks_gh:
+        assert got == "PUBLIC"
+        assert calls == [GIT_ORIGIN, ["gh", "repo", "view", url, *GH_VISIBILITY[4:]]]
+    else:
+        assert got is None
+        assert calls == [GIT_ORIGIN]
+
+
+def test_repo_visibility_is_none_without_gh(tmp_path):
+    """gh is optional: without it the script runs nothing and the record gets the generic sentence."""
+
+    def run(argv, **kwargs):
+        raise AssertionError(f"gh is missing, yet {argv} ran")
+
+    assert REAL_REPO_VISIBILITY(tmp_path, run=run, which=lambda _: None) is None
+
+
+@pytest.mark.parametrize("failure", ["exit 1", "timeout", "OSError", "weird output"])
+def test_repo_visibility_is_none_when_gh_fails(tmp_path, failure):
+    """A non-GitHub origin, no login, offline or slow: adopt continues with the generic sentence."""
+
+    def run(argv, **kwargs):
+        if argv[0] == "git":  # the origin exists: only gh fails
+            return subprocess.CompletedProcess(argv, 0, f"{ORIGIN}\n", "")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "OSError":
+            raise OSError("gh vanished")
+        # a valid stdout too: only the exit code may refuse it
+        if failure == "exit 1":
+            return subprocess.CompletedProcess(argv, 1, "PRIVATE\n", "no remotes\n")
+        return subprocess.CompletedProcess(argv, 0, "weird\n", "")
+
+    assert REAL_REPO_VISIBILITY(tmp_path, run=run, which=_has_gh) is None
+
+
+def test_open_decisions_names_the_branch_protection_precondition():
+    answers = {"base_branch": "main"}
+    assert set(sc.BRANCH_PROTECTION) == {"PUBLIC", "PRIVATE", "INTERNAL", None}
+    for visibility, sentence in sc.BRANCH_PROTECTION.items():
+        first, *rest = sc.open_decisions(answers, visibility)
+        assert first.startswith(
+            "Whether `scaffold-ci` becomes a required status check on `main`"
+        )
+        assert first.endswith(sentence), visibility
+        assert rest == sc.open_decisions(answers)[1:]  # the other decisions stay
+    assert sc.open_decisions(answers) == sc.open_decisions(answers, None)
+    assert "HTTP 403" in sc.open_decisions(answers, "PRIVATE")[0]
+    assert "HTTP 403" not in sc.open_decisions(answers, "PUBLIC")[0]  # sibling
+
+
+def test_adopt_dry_run_reads_no_visibility(
+    tmp_path, offline_preview, copier_spy, monkeypatch
+):
+    """A dry run changes nothing and asks no remote: gh would reach the network."""
+
+    def refuse(dest):
+        raise AssertionError("a dry run reads no visibility")
+
+    monkeypatch.setattr(sc, "repo_visibility", refuse)
+    repo = _team_repo(tmp_path)
+    assert sc.adopt(ADOPT, repo, "HEAD", str(REPO), dry_run=True) == 0
+
+
 def test_adopt_writes_the_baseline_and_the_adoption_record(
     tmp_path, offline_preview, copier_spy, monkeypatch, capsys
 ):
     monkeypatch.setattr(sc, "write_guard_baseline", lambda dest: 3)
     monkeypatch.setattr(sc, "today", lambda: "2026-10-01")
+    asked: list[Path] = []
+    monkeypatch.setattr(
+        sc, "repo_visibility", lambda dest: asked.append(dest) or "PRIVATE"
+    )
     repo = _team_repo(
         tmp_path, {"README.md": "# team\n", "docs/adr/0007-x.md": "# x\n"}
     )
@@ -2636,19 +2794,24 @@ def test_adopt_writes_the_baseline_and_the_adoption_record(
         "3 baselined suppression(s)",
         "required status check on `main`",
         "project-scaffold was adopted into this existing repository.",
+        # Hardening 52: the sentence for the visibility of the adopted repository
+        sc.BRANCH_PROTECTION["PRIVATE"],
     ):
         assert fact in record, fact
+    assert asked == [repo]
 
 
 @pytest.mark.matrix
+@pytest.mark.parametrize("visibility", ["PUBLIC", "PRIVATE", "INTERNAL", None])
 @pytest.mark.parametrize("new", [True, False])
 @pytest.mark.parametrize(
     "case",
     ["not needed", "added", "combined", "manual-add", "manual-replace", "manual-merge"],
 )
-def test_the_adoption_record_is_prettier_stable(tmp_path, new, case):
+def test_the_adoption_record_is_prettier_stable(tmp_path, new, case, visibility):
     """v0.2.2: the record is not owned, so a team's prettier hook sees it in the adopt commit. Each form of the
-    exclude line counts, the three manual instructions too."""
+    exclude line counts, the three manual instructions too. Each branch-protection sentence counts: the PRIVATE
+    one carries parentheses."""
     answers = {"packs": ["python"], "base_branch": "main"}
     rx, pc = sc.owned_exclude_regex(), "repos: []\n"
     teams = {  # the team file each manual instruction is written for
@@ -2658,7 +2821,15 @@ def test_the_adoption_record_is_prettier_stable(tmp_path, new, case):
     }
     exclude = f"manual: {sc.manual_exclude(teams[case], rx)}" if case in teams else case
     (tmp_path / "0001-adopt.md").write_text(
-        sc.adoption_record(answers, "0001", 2, "2026-10-01", new=new, exclude=exclude)
+        sc.adoption_record(
+            answers,
+            "0001",
+            2,
+            "2026-10-01",
+            new=new,
+            exclude=exclude,
+            visibility=visibility,
+        )
     )
     # FileNotFoundError without npx: red, never skipped
     subprocess.run([*PRETTIER, "0001-adopt.md"], cwd=tmp_path, check=True)

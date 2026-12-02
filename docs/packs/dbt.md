@@ -192,6 +192,10 @@ A repository that you adopted without the dbt pack can get it later. If `detect`
 
 The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. If that name exists from an earlier run in the same minute, the run adds `-2`, `-3` and so on. Copier updates the template with `dbt` added to `packs`. Then the script moves the `.sql` suppressions in `.scaffold/guard.baseline` to the pack's rules, and does steps 3 and 4 of adopt. Last, it writes the record `<decisions_dir>/NNNN-scaffold-add-pack-dbt.md`.
 
+The record has the status "proposed". It names a source for each tool version: a team pin such as `uv.lock`, the scaffold pin, or the answer. Check each version against its source. Then set the status to "accepted" in the commit that adds the pack.
+
+A dbt project with no `.sql` file fails the lint and test gates, because both refuse zero input files. The test gate also runs dbt-bouncer, and its seed check fails a model without a description. Add one model with a description before you run `make scaffold-ci`.
+
 add-pack refuses what adopt refuses for dbt, including the pin check. It also refuses a dirty tree and a repository that is not adopted. It refuses a repository that already has the pack, and a project on a newer template than the plugin.
 
 Add the pack in a change that does nothing else. The guard ratchet accepts the move of the `.sql` suppressions in the change that adds the pack. So in that one change, new `-- noqa` debt in `.sql` files can also pass.

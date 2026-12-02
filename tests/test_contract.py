@@ -370,6 +370,22 @@ def test_python_tool_configs():
         assert f'"{banned}"' in ruff
 
 
+def test_owned_ruff_ignores_carry_a_reason():
+    # every exemption in the owned ruff.toml says why, on the line directly above its key
+    ruff = (
+        REPO / "template/project/{% if 'python' in packs %}ruff.toml{% endif %}.jinja"
+    )
+    lines = ruff.read_text().splitlines()
+    start = lines.index("[lint.per-file-ignores]") + 1
+    end = next(
+        (i for i in range(start, len(lines)) if lines[i].startswith("[")), len(lines)
+    )
+    keys = [i for i in range(start, end) if lines[i].startswith('"')]
+    assert len(keys) >= 3, keys
+    missing = [lines[i] for i in keys if not lines[i - 1].startswith("#")]
+    assert not missing, f"per-file-ignores without a reason comment above: {missing}"
+
+
 def test_template_and_skills_have_no_personal_markers():
     for base in (REPO / "template", REPO / "skills"):
         for f in base.rglob("*"):

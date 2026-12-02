@@ -1,11 +1,16 @@
 import json
 import logging
+import subprocess
+import sys
+import threading
+from pathlib import Path
 
 {% if observability == 'logfire' %}import logfire
 {% endif %}import pytest
 import structlog
 from structlog.testing import capture_logs
 
+from {{ pkg }}._scaffold import logging_setup
 from {{ pkg }}._scaffold.logging_setup import (
     configure_logging,
     get_logger,
@@ -28,6 +33,9 @@ def isolated_logging(monkeypatch):
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", root.level)
+    # log_uncaught=True replaces both hooks: monkeypatch puts the old ones back, so no test leaks a hook
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     yield
     structlog.reset_defaults()
 
@@ -101,6 +109,101 @@ def test_console_log_shows_no_locals(capsys, isolated_logging):
     err = capsys.readouterr().err
     assert "ValueError" in err
     assert "marker-value-1" not in err
+
+
+def _raise_a_secret_error() -> None:
+    """Raise a RuntimeError whose text holds a value that only Python's own traceback would print."""
+    raise RuntimeError("-".join(["zz", "secret"]))  # built at run time, so the source line never shows it
+
+
+def _call_the_hook_with_a_secret_error() -> None:
+    try:
+        _raise_a_secret_error()
+    except RuntimeError as e:
+        sys.excepthook(type(e), e, e.__traceback__)
+
+
+def test_configure_logging_leaves_the_excepthook_by_default(isolated_logging):
+    """An existing project calls configure_logging without log_uncaught: its hook stays Python's own."""
+    before = sys.excepthook
+    configure_logging(Settings(log_format="json"))
+    assert sys.excepthook is before
+
+
+def test_uncaught_hook_logs_the_type_and_not_the_text(capsys, isolated_logging):
+    configure_logging(Settings(log_format="json"), log_uncaught=True)
+    _call_the_hook_with_a_secret_error()
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err
+    assert "_raise_a_secret_error" in err  # presence sibling: the log names the place of the raise
+    assert "zz-secret" not in err
+
+
+def test_uncaught_hook_survives_a_failing_logger(capsys, isolated_logging, monkeypatch):
+    """A hook that raises makes Python print the original traceback, with its text: the hook must not raise."""
+
+    def failing_logger(name: str | None = None) -> None:
+        raise OSError("the log handler is gone")
+
+    configure_logging(Settings(log_format="json"), log_uncaught=True)
+    monkeypatch.setattr(logging_setup, "get_logger", failing_logger)
+    _call_the_hook_with_a_secret_error()
+    err = capsys.readouterr().err
+    assert "uncaught exception: RuntimeError" in err
+    assert "zz-secret" not in err
+
+
+def test_uncaught_hook_covers_threads(capsys, isolated_logging):
+    """An exception in a thread goes to threading.excepthook, not to sys.excepthook."""
+    configure_logging(Settings(log_format="json"), log_uncaught=True)
+    worker = threading.Thread(target=_raise_a_secret_error)
+    worker.start()
+    worker.join()
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err
+    assert "zz-secret" not in err
+
+
+def test_uncaught_hook_prints_only_the_name_of_a_keyboard_interrupt(capsys, isolated_logging, monkeypatch):
+    """Python's own handler would print absolute paths, source lines and, for Ctrl-C inside an except block, the
+    text of the exception that was being handled. The hook prints the name only. The exit code stays 130."""
+    seen: list[type[BaseException]] = []
+    monkeypatch.setattr(sys, "__excepthook__", lambda exc_type, exc, tb: seen.append(exc_type))
+    configure_logging(Settings(log_format="json"), log_uncaught=True)
+    interrupt = KeyboardInterrupt()
+    try:
+        _raise_a_secret_error()
+    except RuntimeError as e:
+        interrupt.__context__ = e  # Ctrl-C inside this except block chains the secret error like this
+    sys.excepthook(KeyboardInterrupt, interrupt, None)
+    err = capsys.readouterr().err
+    assert err == "KeyboardInterrupt\n"
+    assert "zz-secret" not in err
+    assert seen == []  # Python's own handler never ran
+
+
+def test_uncaught_hook_logs_no_path(capsys, isolated_logging):
+    """An absolute path holds the OS user name: the hook names the module, not the file."""
+    configure_logging(Settings(log_format="json"), log_uncaught=True)
+    _call_the_hook_with_a_secret_error()
+    err = capsys.readouterr().err
+    assert __name__ in err  # presence sibling: the module name stands where a path would be
+    assert str(Path(__file__).parent) not in err
+
+
+def test_uncaught_exception_in_a_process_prints_no_text(tmp_path):
+    """The real route: an entry point that raises at top level, with no test hook in between."""
+    code = (
+        "from {{ pkg }}._scaffold.logging_setup import configure_logging\n"
+        "from {{ pkg }}.settings import Settings\n"
+        'configure_logging(Settings(log_format="json"), log_uncaught=True)\n'
+        'raise RuntimeError("-".join(["zz", "secret"]))\n'
+    )
+    run = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert run.returncode == 1
+    assert "RuntimeError" in run.stderr
+    assert "zz-secret" not in run.stderr
+    assert "zz-secret" not in run.stdout
 {%- if observability == 'logfire' %}
 
 

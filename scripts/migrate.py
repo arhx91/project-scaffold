@@ -516,7 +516,12 @@ def migration_record(
             ),
             "",
             "## Open team decisions",
-            f"- Whether `scaffold-ci` becomes a required status check on `{base_branch}` (branch protection). Open.",
+            (
+                f"- Whether `scaffold-ci` becomes a required status check on `{base_branch}` (branch protection)."
+                " Open. Branch protection needs a public repository, or a paid GitHub plan for a private one:"
+                " GitHub Pro (personal account), or GitHub Team or Enterprise (organization). Check the"
+                " visibility in the repository settings on GitHub."
+            ),
             "",
             "## Legacy targets from the v0.2.0 migration",
             *([f"- {ln}" for ln in legacy] or ["None recorded on this machine."]),

@@ -15,8 +15,15 @@ select = ["E", "F", "W", "I", "B", "UP", "T20", "BLE", "TRY400", "G004", "LOG015
 "os.getenv".msg = "Read configuration through Settings"
 
 [lint.per-file-ignores]
+# _scaffold/ configures logging, so it is the one place in src/ that may call the banned logging APIs
+# (logging.getLogger, structlog.configure, logfire.configure). It calls no os.environ or os.getenv.
+# ScaffoldSettings reads the environment through pydantic-settings.
 "src/*/_scaffold/*" = ["TID251"]
+# the uncaught-exception hook must never raise: a raising hook makes Python print the exception text
+"src/*/_scaffold/logging_setup.py" = ["BLE001"]
+# tests set environment values and inspect logging to test the setup
 "tests/**" = ["TID251"]
+# scripts/ are command-line tools, and their output is print
 "scripts/**" = ["T201"]
 # J1: scaffold scripts are framework tooling with no Settings; a pack gate script merges os.environ into a tool env
 "scripts/scaffold/**" = ["TID251"]
