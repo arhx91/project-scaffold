@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.7.2) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.7.3) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -188,7 +188,7 @@ The guard accepts only `### test:`, `broken:` and `red:` lines in this file. The
 
 An ADR (architecture decision record) is one short record per decision. The decisions folder holds them. The folder is the `decisions_dir` answer, and the default is `docs/decisions`. A reversed decision is marked as superseded and is not deleted, because later you need the reason for the reversal most. `docs/handovers/` holds notes that let a new session, or a new person, continue the work. Both folders have a `_template.md`.
 
-Adopt writes the first record, `<decisions_dir>/NNNN-adopt-project-scaffold.md`, with the status "proposed". It names the packs, the base branch, the baseline, and the open team decision about a required status check. A project from before v0.2.1 gets a migration record in its place on its next update.
+Adopt and `/scaffold:new-project` write the first record, `<decisions_dir>/NNNN-adopt-project-scaffold.md`, with the status "proposed". It names the packs, the base branch, the baseline, and the open team decision about a required status check. A project from before v0.2.1 gets a migration record in its place on its next update.
 
 ## Install and update the plugin
 
@@ -303,7 +303,7 @@ The normal loop for a small change:
 9. After the run, the skill runs `make scaffold-hooks`. If you said yes, it runs `make scaffold-ci` and fixes until green.
 10. The skill never commits. It gives you a suggested commit message and tells you which shared files changed, only inside their `scaffold:` blocks.
 
-Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs next to them. Your team decides in its branch protection whether `scaffold-ci` becomes a required check.
+Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs next to them. Your team decides in its branch protection whether `scaffold-ci` becomes a required check. A required check needs branch protection or a ruleset. A private repository has these only on a paid GitHub plan. When the script can read the visibility through `gh`, the adoption record says which case applies. `gh` is optional.
 
 ## `/scaffold:update-project` walkthrough
 
@@ -415,12 +415,22 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
 
+### Updating to v0.7.3
+
+- No pin moves, so the update runs no migration. No manual step is needed.
+- Python projects: `configure_logging` gets the keyword `log_uncaught`. Set it to `True` to turn on the hook. It is off by default, so nothing changes until your entry point passes it. With it, an uncaught exception logs only its type and the place of the raise (module, line and function). This applies in the main thread and in other threads. The log holds no exception text and no file path. On Ctrl-C, the hook prints only `KeyboardInterrupt`, and the exit code stays 130. The hook does not cover a child process, `sys.unraisablehook` (an exception in `__del__`) or an exception in an asyncio task. The testing doctrine in `docs/scaffold/testing.md` and the rule `.claude/rules/scaffold-python.md` now name the hook.
+- Python projects: the tests of the hook are in the seed `tests/test_logging_setup.py`. An update never rewrites a seed, so an existing project gets the function but not the tests. To get the tests, copy them from a new render. Also copy the two `excepthook` lines in the `isolated_logging` fixture and the new imports at the top of the file. The hook tests replace `sys.excepthook` and `threading.excepthook`. Without the two fixture lines, the hook stays in place for the tests that run later.
+- Python projects: the owned `ruff.toml` gets a reason comment above each `per-file-ignores` entry. One new entry exempts `src/*/_scaffold/logging_setup.py` from `BLE001`, because the hook catches every exception on purpose: it must never raise. The lint result of your own code does not change.
+- New projects and new adopts: the adoption record says whether the repository can have a required status check. A required check needs branch protection or a ruleset, and a private repository on GitHub Free has neither. The script reads the visibility of the repository (public, private or internal) through `gh`. It then writes the sentence for that case. The script asks `gh` about the `origin` remote only. A new project has no remote when the script runs, so its record always gets a general sentence. Only an adopt of a repository with a GitHub `origin` on github.com can get a specific sentence. If there is no `origin`, `origin` is on another host, `gh` is missing or not logged in, or the read fails, the record gets the general sentence. `gh` stays optional. A dry run reads nothing. Existing records do not change.
+- The corrected ty note under "Updating to v0.7.2" ships with this release. The fix reached `main` after v0.7.2. ty 0.0.108 split `unresolved-import` into `import-not-found` and `missing-module-member`. The first note named only `import-not-found`. If you renamed every ignore comment to `import-not-found`, check each one against the error that `ty check` reports on that line.
+- Text changes. The Python guide says that `ScaffoldSettings` reads `.env` from the working folder. The dbt guide says that a dbt project with no `.sql` file fails the lint and test gates. The dbt guide and the update skill tell you to check the add-pack record before you accept it. A project can enforce a scaffold rule with its own gate. For that case, the update skill tells you to state the rule in `docs/scaffold/rules.project.md`. The adopt skill and this README say which repositories can have a required check. The notes for v0.7.1 and v0.7.2 below have new sentences: the reason for the naming rule, and that dbt-jobs-as-code 1.23.0 moves in every dbt project.
+
 ### Updating to v0.7.2
 
 - Python projects: the update bumps ruff to 0.17.6 and ty to 0.0.108 in `uv.lock`. A tool that the lock already has at a higher version stays as it is. ty 0.0.108 warns on a `@contextmanager` function with the return type `-> Iterator[...]`. Change the return type to `-> Generator[...]`. The typecheck gate treats a warning as a failure. ruff 0.17.6 needs no change. A probe on a real project with long pragma lines found no new finding and no reformat.
 - Python projects: ty 0.0.108 split the rule `unresolved-import` in two. A module that ty cannot find is now `import-not-found`. A name that an existing module does not have, as in `from os import no_such_name`, is now `missing-module-member`. A `# ty: ignore[unresolved-import]` comment, or an `unresolved-import` entry in the project's ty configuration, now gets a warning, and the typecheck gate fails. For each comment, use the rule in the error that `ty check` reports on that line. In the configuration, name both rules. ty's own warning suggests `import-not-found` in every case. For a name that an existing module lacks, that is wrong. The comment then suppresses nothing, and ty reports it as an unused ignore, so the gate fails again.
 - Existing projects keep their stored dbt tool versions. New adopts and add-packs get dbt-core 1.12.7, dbt-oss 2.0.11, dbt-bouncer 4.8.0, sqlfluff 4.5.0 and sqlfmt 0.32.0.
-- These pins move on update for existing projects: pre-commit 4.7.0 and setup-uv v10.4.0 in the scaffold workflows (every project), dbt-jobs-as-code 1.23.0 (platform projects), and azure-identity 1.27.0 and mssql-python 1.18.0 (Fabric billed tier).
+- These pins move on update for existing projects: pre-commit 4.7.0 and setup-uv v10.4.0 in the scaffold workflows (every project), dbt-jobs-as-code 1.23.0 (every dbt project), and azure-identity 1.27.0 and mssql-python 1.18.0 (Fabric billed tier). Only dbt platform orchestration uses dbt-jobs-as-code. A self-hosted project gets the pin too, and the pin does nothing there.
 - Databricks: a resolver check installed dbt-core 1.12.7 with dbt-databricks 1.13.1. dbt-databricks 1.12.6 refuses dbt-core 1.12.7, because it accepts only dbt-core versions below 1.12.6. The adopt pin check refuses that pair.
 - DuckDB stays at 1.5.6. DuckDB 2.0.1 writes storage version 999, and dbt-oss 2.0.11 reads only versions 64 to 68.
 
@@ -433,7 +443,7 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - With `claude_commits: never` or `ask`, `.claude/settings.json` now denies or asks eight ways to make a commit: `git commit`, `git -C <dir> commit`, `git -c <key>=<value> commit`, `git merge`, `git cherry-pick`, `git revert`, `git am` and `git rebase`. The sync of `.claude/settings.json` removes the entries that the previous scaffold render wrote, and the two `git commit` entries of older scaffold versions. It prints a warning for each entry that it removes. If you switch modes (to `allowed`, or between `never` and `ask`), the sync also removes a team entry that is identical to a scaffold entry. Add it again after the update.
 - dbt projects: if the `macros` folder does not exist, the seed `.sqlfluff` does not name it. The dbt lint gate now reports a sqlfluff crash as a crash, not as lint findings. The update does not rewrite an existing `.sqlfluff`. If your project has no `macros/` folder, delete the `[sqlfluff:templater:jinja]` section with `load_macros_from_path` from `.sqlfluff`. Or create `macros/` and commit a file in it.
 - The copier commands in the guard message and in `scripts/scaffold/dbt.yml` now keep the template version (`--vcs-ref=:current:`). Before, they pulled the newest template.
-- Text changes. The guard's `review-only rules:` count rises by 1, or by 2 with the dbt pack. The constitution rules on naming, suppressions and logging scope have new words. The evidence format in `CLAUDE.md` is now one block per mutation. The ruff input count now includes `.md` and `.ipynb` files. The no-packages line of the dbt audit now ends with "this gate checked nothing".
+- Text changes. The guard's `review-only rules:` count rises by 1, or by 2 with the dbt pack. The constitution rules on naming, suppressions and logging scope have new words. The evidence format in `CLAUDE.md` is now one block per mutation. The ruff input count now includes `.md` and `.ipynb` files. The no-packages line of the dbt audit now ends with "this gate checked nothing". The constitution now says that only review checks naming. A project with `check_model_names` in its `dbt-bouncer.yml` also checks naming with a gate, so it states the rule in `docs/scaffold/rules.project.md` with `Enforced by: gate(make scaffold-dbt-test)`.
 
 ### Updating to v0.7.0
 

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
+import traceback
 from collections.abc import Callable, MutableMapping
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 {% if observability == 'logfire' %}import logfire
@@ -41,7 +44,11 @@ def scrub_processor(keys: frozenset[str]) -> Processor:
     return process
 
 
-def configure_logging(settings: ScaffoldSettings, scrub_keys: frozenset[str] = frozenset()) -> None:
+def configure_logging(
+    settings: ScaffoldSettings, scrub_keys: frozenset[str] = frozenset(), *, log_uncaught: bool = False
+) -> None:
+    """`log_uncaught=True` replaces Python's handler of an uncaught exception, in the main thread and in other
+    threads: the log then holds the exception type and the place of the raise, not the exception text."""
     fmt = settings.log_format
     if fmt == "auto":
         fmt = "console" if sys.stderr.isatty() else "json"
@@ -81,6 +88,37 @@ def configure_logging(settings: ScaffoldSettings, scrub_keys: frozenset[str] = f
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(settings.log_level)
+    if log_uncaught:
+        sys.excepthook = _log_uncaught
+        threading.excepthook = _log_uncaught_in_thread
+
+
+def _log_uncaught(exc_type: type[BaseException], exc: BaseException | None, tb: TracebackType | None) -> None:
+    """Python's own handler prints the exception text to stderr, past the scrubber. This one logs the type and
+    the module, line and function of the raise. It never logs a file path: an absolute path holds the OS user name."""
+    try:
+        if issubclass(exc_type, KeyboardInterrupt):
+            # Python's own handler would print absolute paths, source lines and, for Ctrl-C inside an except block,
+            # the text of the exception that was being handled. The name is enough, and the exit code stays 130
+            sys.stderr.write("KeyboardInterrupt\n")
+            return
+        where = None
+        for frame, lineno in traceback.walk_tb(tb):  # the last frame is the innermost one, where the raise happened
+            where = f"{frame.f_globals.get('__name__')}:{lineno} in {frame.f_code.co_name}"
+        get_logger("uncaught").critical("uncaught exception", error_type=exc_type.__name__, where=where)
+    except Exception:
+        # the hook must never raise: Python would then print the original traceback, with its text
+        try:
+            sys.stderr.write(f"uncaught exception: {exc_type.__name__}\n")
+        except Exception:
+            return  # stderr itself is gone, so nothing is left to write to
+
+
+def _log_uncaught_in_thread(args: threading.ExceptHookArgs) -> None:
+    """The same for a thread. A SystemExit stays silent, as it does in Python's own thread handler."""
+    if issubclass(args.exc_type, SystemExit):
+        return
+    _log_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
 
 
 def get_logger(name: str | None = None) -> Any:

@@ -1838,6 +1838,28 @@ def test_python_doctrine_names_the_noqa_stopgap_and_the_logging_scope(py_proj):
     assert logging_rule.endswith("Enforced by: gate(make scaffold-python-lint).")
 
 
+def test_python_doctrine_and_rule_name_the_uncaught_hook(py_proj):
+    """Hardening 40 (f): Python's own handler of an uncaught exception prints the exception text past the
+    scrubber. The doctrine names the opt-in hook once, and the rule carries that line word for word. The line
+    points to "the subprocess test above", so the rule carries the subprocess line too, directly above it."""
+    doctrine = _python_doctrine(py_proj).splitlines()
+    [hook] = [ln for ln in doctrine if "log_uncaught=True" in ln]
+    [subprocess_line] = [ln for ln in doctrine if "subprocess.run(" in ln]
+    assert "`sys.unraisablehook`" in hook  # the line names what the hook does not cover
+    rule = (py_proj / ".claude/rules/scaffold-python.md").read_text().splitlines()
+    assert hook in rule
+    assert subprocess_line in rule
+    assert rule.index(subprocess_line) == rule.index(hook) - 1
+
+
+def test_settings_env_file_is_relative_and_documented(py_proj):
+    """Hardening 15 (finance item 14): ScaffoldSettings reads .env from the working folder, not from the repository
+    root. That is by design. This pins the relative path, and that the Python guide tells the reader."""
+    [settings] = py_proj.glob("src/*/_scaffold/settings_base.py")
+    assert 'env_file=".env"' in settings.read_text()
+    assert "working folder" in (REPO / "docs/packs/python.md").read_text()
+
+
 def test_python_doctrine_names_the_bytecode_trap(py_proj):
     """Hardening 43 (b): a stale .pyc gave a false pass in a mutation run."""
     doctrine = _python_doctrine(py_proj)

@@ -765,11 +765,36 @@ LAKEHOUSE_DENY = (
 )
 
 
-def open_decisions(answers: dict) -> list[str]:
-    """The team decisions the scaffold cannot take (spec §2.2 practices 3 and 6)."""
+# Hardening 52: a required status check needs branch protection or a ruleset. Finance's private repository on
+# GitHub Free got HTTP 403 on both routes: "Upgrade to GitHub Pro or make this repository public". GitHub's pages
+# on protected branches and rulesets do not state the plan rule in their body text. INTERNAL is an inference: an
+# internal repository exists only in a GitHub Enterprise organization, so branch protection is available there.
+BRANCH_PROTECTION: dict[str | None, str] = {
+    "PUBLIC": "The repository is public, so branch protection and rulesets are available on every GitHub plan.",
+    "INTERNAL": (
+        "The repository is internal, so it belongs to a GitHub Enterprise organization, where branch protection"
+        " is available."
+    ),
+    "PRIVATE": (
+        "The repository is private. On GitHub Free, a private repository has no branch protection or rulesets,"
+        " and the API answers HTTP 403. A private repository needs GitHub Pro (personal account), or GitHub Team"
+        " or Enterprise (organization)."
+    ),
+    None: (
+        "Branch protection needs a public repository, or a paid GitHub plan for a private one: GitHub Pro"
+        " (personal account), or GitHub Team or Enterprise (organization). Check the visibility in the"
+        " repository settings on GitHub."
+    ),
+}
+
+
+def open_decisions(answers: dict, visibility: str | None = None) -> list[str]:
+    """The team decisions the scaffold cannot take (spec §2.2 practices 3 and 6). `visibility`: the repository's
+    visibility on GitHub, from `repo_visibility`. None (unknown) gives the generic branch-protection sentence."""
     base = answers["base_branch"]
     decisions = [
-        f"Whether `scaffold-ci` becomes a required status check on `{base}` (branch protection). Open."
+        f"Whether `scaffold-ci` becomes a required status check on `{base}` (branch protection). Open. "
+        + BRANCH_PROTECTION[visibility]
     ]
     if copier_bool(answers.get("dbt_billed_tier", False)):
         decisions.append(
@@ -801,9 +826,11 @@ def adoption_record(
     exclude: str = "not needed",
     dbt: dict | None = None,
     pr_templates: list[str] | None = None,
+    visibility: str | None = None,
 ) -> str:
     """`dbt` (the dbt pack): its `sources` and `baselines`, from adopt (S31); None without the pack.
-    `pr_templates`: the team templates that adopt found (Hardening 34)."""
+    `pr_templates`: the team templates that adopt found (Hardening 34). `visibility`: the repository's visibility
+    on GitHub, or None when the script could not read it (Hardening 52)."""
     packs = ", ".join(answers.get("packs") or []) or "none (core only)"
     how = (
         "This project was started from project-scaffold."
@@ -843,7 +870,7 @@ def adoption_record(
             "",
             "## Open team decisions",
             "",
-            *(f"- {d}" for d in open_decisions(answers)),
+            *(f"- {d}" for d in open_decisions(answers, visibility)),
             "",
             "## Consequences accepted",
             "",
@@ -1605,6 +1632,8 @@ def write_framework(
             exclude=exclude,
             dbt=dbt,
             pr_templates=pr_templates,
+            # the module global, looked up at run time: tests fake it
+            visibility=repo_visibility(dest),
         )
     )
     written.append(rel)
@@ -1618,6 +1647,47 @@ def write_framework(
     if failed is not None:
         raise failed
     return written
+
+
+# The origin URL forms on github.com: https, scp-like ssh and ssh. gh sends a request to the host in the URL, so
+# any other host (another forge, an intranet host, GitHub Enterprise, an ssh alias) gets no call at all.
+GITHUB_COM_ORIGIN = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)[^/]+/[^/]+"
+)
+
+
+def repo_visibility(dest: Path, run=subprocess.run, which=shutil.which) -> str | None:
+    """Hardening 52: the repository's visibility on GitHub (PUBLIC, PRIVATE or INTERNAL), read through `gh`. gh is
+    optional, so None means unknown: gh is missing, there is no `origin` remote, `origin` is not on github.com,
+    or gh is not logged in, offline or slow. I1: the script names the `origin` URL, because gh on its own
+    prefers an `upstream` remote. gh sends a request to the host in that URL, so the script calls gh only for
+    github.com (GITHUB_COM_ORIGIN)."""
+    if which("gh") is None:
+        return None
+    try:
+        origin = run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=dest,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        url = origin.stdout.strip()
+        if origin.returncode != 0 or not GITHUB_COM_ORIGIN.fullmatch(url):
+            return None
+        out = run(
+            ["gh", "repo", "view", url, "--json", "visibility", "--jq", ".visibility"],
+            cwd=dest,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    visibility = out.stdout.strip()
+    if out.returncode == 0 and visibility in ("PUBLIC", "PRIVATE", "INTERNAL"):
+        return visibility
+    return None
 
 
 def platform_refusal(
