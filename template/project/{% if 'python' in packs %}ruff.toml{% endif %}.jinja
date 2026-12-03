@@ -5,7 +5,7 @@ line-length = 120
 per-file-target-version = { "scripts/**" = "py311" }
 
 [lint]
-select = ["E", "F", "W", "I", "B", "UP", "T20", "BLE", "TRY400", "G004", "LOG015", "PGH003", "PGH004", "TID251"]
+select = ["E", "F", "W", "I", "B", "UP", "T20", "BLE", "TRY400", "G004", "LOG015", "PGH003", "PGH004", "RUF100", "TID251"]
 
 [lint.flake8-tidy-imports.banned-api]
 "logging.getLogger".msg = "Use get_logger() from {{ pkg }}._scaffold.logging_setup"

@@ -321,6 +321,7 @@ INCLUDED = {
     "doctrine.md.jinja",
     "dependabot.yml.jinja",
     "gitignore.lines",
+    "guard-evidence.lines",
     "guard-exempt.lines",
     "guard-suppressions.lines",
     "secret-scan-skip.lines",
@@ -569,6 +570,16 @@ def test_scaffold_doc_updating_points_plugin_users_at_the_skill(tmp_path, agent_
     assert "update --trust --defaults" in updating  # projects without the plugin
     pinned = "pins the template to the plugin version"
     assert (pinned in updating) is agent_layer
+
+
+def test_reviewer_judges_only_blocks_without_superseded():
+    """Hardening 43 (d): a fix round retires a stale evidence block with superseded:, and the guard skips its ids."""
+    agent = (AGENT_DIR / "agents/scaffold-reviewer.md").read_text()
+    assert "**claims to falsify**" in agent  # presence: the evidence rule is there
+    assert (
+        "A block with `superseded:` is history, not a claim, so judge only the blocks without it."
+        in agent
+    )
 
 
 def test_reviewer_stops_on_an_unresolved_base():

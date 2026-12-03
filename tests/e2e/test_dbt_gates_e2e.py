@@ -12,12 +12,14 @@ from dbt_fixture import (
     P7_SQLFLUFF,
     P7_SQLFMT,
     P7_STALE_LOCK,
+    P7_TEST_UNRESOLVED_REF,
     P7_UNRESOLVED_REF,
     SQLFMT_ANSWERS,
     V2_OSS_ANSWERS,
     adopted_dbt_repo,
+    dbt_cmd,
 )
-from support import fake_token, sh
+from support import ENV, fake_token, sh
 
 pytestmark = pytest.mark.e2e
 ENGINES = {"v1": {}, "v2-oss": V2_OSS_ANSWERS}
@@ -37,6 +39,25 @@ def test_typecheck_passes_clean_and_fails_on_an_unresolvable_ref(tmp_path, engin
     assert P7_UNRESOLVED_REF[engine] in out
 
 
+@pytest.mark.parametrize("engine", ["v1", "v2-oss"])
+def test_typecheck_fails_on_a_test_with_an_unresolved_ref(tmp_path, engine):
+    """Hardening 41 (c), v0.8.0 probe A: dbt disables a test whose ref() names a missing model, warns once, and
+    exits 0. The order matters. The test file comes first, then a plain parse with the gate's profile, so target/
+    holds partial-parse state that already has the disabled test. On v1 that state hides the warning even from
+    --warn-error-options, so only a full parse catches it. In the other order the option alone catches it."""
+    fx = adopted_dbt_repo(tmp_path, **ENGINES[engine])
+    sh(["make", "scaffold-dbt-typecheck"], fx)  # a clean pass writes the gate's profile
+    (fx / "tests/t.sql").write_text("select * from {{ ref('no_such_model') }}\n")
+    dbt_env = {"DBT_SEND_ANONYMOUS_USAGE_STATS": "false", "DBT_USE_COLORS": "false"}
+    plain = [*dbt_cmd(engine), "parse", "--profiles-dir", ".scaffold/dbt"]
+    sh(plain, fx, env=ENV | dbt_env)
+    r = sh(["make", "scaffold-dbt-typecheck"], fx, ok=False)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, out
+    assert "scaffold-dbt-typecheck: .: dbt parse failed" in out
+    assert P7_TEST_UNRESOLVED_REF[engine] in out
+
+
 def test_lint_flags_a_changed_file_and_ignores_unchanged_debt(tmp_path):
     fx = adopted_dbt_repo(tmp_path, sql_formatter="sqlfluff")
     clean = sh(
@@ -46,6 +67,8 @@ def test_lint_flags_a_changed_file_and_ignores_unchanged_debt(tmp_path):
     assert re.search(r"sqlfluff: 0 changed of [1-9]\d* files", clean.stdout), (
         clean.stdout
     )
+    # Hardening 42 (b): no SQL changed, so the smoke run parsed OrdersReport and did not judge its style
+    assert "no SQL changed; smoke run over" in clean.stdout
     (fx / "models/marts/lt01.sql").write_text(LT01_ONLY)
     r = sh(["make", "scaffold-dbt-lint"], fx, ok=False)
     assert r.returncode != 0 and "sqlfluff: 1 changed of" in r.stdout
@@ -53,6 +76,21 @@ def test_lint_flags_a_changed_file_and_ignores_unchanged_debt(tmp_path):
         "sqlfluff found issues in 1 checked files" in r.stdout
         and P7_SQLFLUFF in r.stdout
     )
+
+
+def test_lint_smoke_run_catches_the_missing_macros_folder(tmp_path):
+    """Hardening 42 (b), the finance case: .sqlfluff names load_macros_from_path = macros, the macros/ folder is
+    gone, and the change touches no SQL. sqlfluff crashes on its config, so the smoke run fails as a crash."""
+    fx = adopted_dbt_repo(tmp_path, sql_formatter="sqlfluff")
+    # presence sibling: the seed names the folder, because the fixture had macros/ on the day of adopt
+    assert "load_macros_from_path = macros" in (fx / ".sqlfluff").read_text()
+    sh(["git", "rm", "-q", "-r", "macros"], fx)
+    assert not (fx / "macros").exists()
+    r = sh(["make", "scaffold-dbt-lint"], fx, ok=False)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, out
+    assert "sqlfluff: 0 changed of" in out and "no SQL changed; smoke run over" in out
+    assert "sqlfluff crashed (exit 1)" in out and "Path does not exist: macros" in out
 
 
 def test_lint_with_a_team_dbt_templater_config_accepts_a_package_macro(tmp_path):
@@ -73,22 +111,26 @@ def test_lint_with_a_team_dbt_templater_config_accepts_a_package_macro(tmp_path)
 
 def test_lint_with_sqlfmt_accepts_a_package_macro(tmp_path):
     fx = adopted_dbt_repo(tmp_path, packages=True, **SQLFMT_ANSWERS)
+    sqlfmt = [
+        "uvx",
+        "--python",
+        "3.12",
+        "--from",
+        f"shandy-sqlfmt[jinjafmt]=={SQLFMT_ANSWERS['sql_formatter_version']}",
+        "sqlfmt",
+    ]
+    # Hardening 42 (b): a clean tree takes the sqlfmt smoke run. Format debt in files the change did not touch is
+    # not judged, so the gate passes. Presence sibling: OrdersReport fails sqlfmt's own check (exit 1).
+    debt = sh([*sqlfmt, "--check", "models/marts/OrdersReport.sql"], fx, ok=False)
+    assert debt.returncode == 1, debt.stdout + debt.stderr
+    clean = sh(["make", "scaffold-dbt-lint"], fx, ok=False)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "no SQL changed; smoke run over 3 files" in clean.stdout
     (fx / "models/marts/keyed.sql").write_text(
         "select {{ dbt_utils.generate_surrogate_key(['order_id']) }} as k from {{ ref('fct_orders') }}\n"
     )
     # decision 0005 P2: sqlfmt formats inside Jinja tags too, so the fixture is formatted first
-    sh(
-        [
-            "uvx",
-            "--python",
-            "3.12",
-            "--from",
-            f"shandy-sqlfmt[jinjafmt]=={SQLFMT_ANSWERS['sql_formatter_version']}",
-            "sqlfmt",
-            "models/marts/keyed.sql",
-        ],
-        fx,
-    )
+    sh([*sqlfmt, "models/marts/keyed.sql"], fx)
     assert "sqlfmt: 1 changed of" in sh(["make", "scaffold-dbt-lint"], fx).stdout
     (fx / "models/marts/lt01.sql").write_text(LT01_ONLY)
     r = sh(["make", "scaffold-dbt-lint"], fx, ok=False)

@@ -21,8 +21,12 @@ dbt_bouncer_pin: {type: str, default: "4.8.0", when: false}
 sqlfluff_pin: {type: str, default: "4.5.0", when: false}
 sqlfmt_pin: {type: str, default: "0.32.0", when: false}
 dbt_loom_pin: {type: str, default: "0.9.6", when: false}
-# R-AC: every rendered DuckDB run (the dbt env and the warehouse script) installs this DuckDB. It equals the DuckDB
-# of uv.lock, which the e2e tests read the files with (parity test in tests/test_contract.py).
+# R-AC: every rendered DuckDB run (the dbt env and the warehouse script) installs one DuckDB, this pin by default.
+# Hardening 45: when a project's uv.lock locks dbt-core and the adapter (engine v1), the gates take dbt-core, the
+# adapter, dbt-common, dbt-adapters, duckdb and dbt-loom from uv.lock instead. They do not read poetry.lock or
+# requirements*.txt. The warehouse make line asks the gates (dbt_gates.py duckdb-version), so both runs follow.
+# The pin equals the DuckDB of this repository's uv.lock, which the e2e tests read the files with (parity test in
+# tests/test_contract.py).
 duckdb_pin: {type: str, default: "1.5.6", when: false}
 # Hardening 25: the Fabric clients that the make line of the warehouse script installs (uv run --with). No lock
 # holds them, so a render test keeps the make line equal to these pins, and a contract test keeps the guide equal.

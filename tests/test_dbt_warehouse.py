@@ -518,6 +518,27 @@ def test_main_prints_errors_with_the_command_label(repo, monkeypatch, capsys):
     )
 
 
+def test_main_stops_when_its_duckdb_is_not_the_gates_duckdb(repo, monkeypatch, capsys):
+    """R-AC, Hardening 45: the make line installs the DuckDB that dbt_gates.py duckdb-version prints. A run outside
+    make installs any DuckDB, so the script checks its own DuckDB first."""
+    monkeypatch.chdir(repo)
+    _duckdb_repo(repo)
+    config = repo / "scripts/scaffold/dbt.yml"
+    data = yaml.safe_load(config.read_text())
+    config.write_text(yaml.safe_dump({**data, "duckdb_version": "9.9.9"}))
+    assert wh(repo).main(["cleanup", "--pr", "7"]) == 1
+    assert capsys.readouterr().out == (
+        f"scaffold-dbt-cleanup: the warehouse script runs DuckDB {duckdb.__version__}, but the dbt gates run"
+        " DuckDB 9.9.9 (versions from dbt.yml): run it through make, which installs the DuckDB of the gates\n"
+    )
+    # off the duckdb adapter, the DuckDB pin is not the warehouse script's business
+    config.write_text(
+        yaml.safe_dump(dbt_yml(billed_tier=False, duckdb_version="9.9.9"))
+    )
+    assert wh(repo).main(["guard"]) == 1
+    assert "the billed tier is off" in capsys.readouterr().out
+
+
 class Mem:
     """A fake warehouse client: relations maps (database, schema, name) to a row count, None for a view."""
 

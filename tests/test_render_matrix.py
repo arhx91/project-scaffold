@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import jinja2
@@ -309,7 +311,8 @@ def test_a_billed_duckdb_render_has_no_google_login(tmp_path):
     workflows = p / ".github/workflows"
     for w in BILLED_WORKFLOWS:
         assert "google-github-actions/auth" not in (workflows / w).read_text(), w
-    # R-AC: the make line and the dbt env both pin DuckDB to pins.yml's duckdb_pin
+    # R-AC: the make line asks the gates for their DuckDB, so the warehouse script and the dbt env run one DuckDB:
+    # pins.yml's duckdb_pin, or the one in uv.lock (Hardening 45)
     pin = yaml.safe_load((REPO / "template/pins.yml").read_text())["duckdb_pin"][
         "default"
     ]
@@ -318,9 +321,46 @@ def test_a_billed_duckdb_render_has_no_google_login(tmp_path):
         for ln in (p / "scaffold.mk").read_text().splitlines()
         if ln.startswith("SCAFFOLD_DBT_WAREHOUSE :=")
     ]
-    assert f"--with 'duckdb=={pin}'" in line
+    assert '--with "duckdb==$$($(SCAFFOLD_DBT) duckdb-version)"' in line
+    assert "'duckdb==" not in line  # no fixed pin next to it
     dbt_yml = yaml.safe_load((p / "scripts/scaffold/dbt.yml").read_text())
     assert dbt_yml["duckdb_version"] == pin
+
+
+def test_duckdb_version_subcommand_prints_the_effective_pin(tmp_path):
+    """Hardening 45: the make line of the warehouse script installs the DuckDB this prints. Without uv.lock it is
+    dbt.yml's pin. With a uv.lock that locks dbt-core and dbt-duckdb, it is the lock's DuckDB."""
+    p = render(
+        tmp_path / "p",
+        **{
+            **BILLED_ANSWERS,
+            "dbt_adapter": "duckdb",
+            "dbt_adapter_version": "1.11.0",
+            "dbt_ci_database": "wh.duckdb",
+            "dbt_prod_targets": {".": {"database": "wh", "schema": "analytics"}},
+        },
+    )
+    pin = yaml.safe_load((REPO / "template/pins.yml").read_text())["duckdb_pin"][
+        "default"
+    ]
+
+    def duckdb_version() -> str:
+        r = subprocess.run(
+            [sys.executable, "scripts/scaffold/dbt_gates.py", "duckdb-version"],
+            cwd=p,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return r.stdout
+
+    assert duckdb_version() == f"{pin}\n"
+    locked = (("dbt-core", "1.11.17"), ("dbt-duckdb", "1.10.1"), ("duckdb", "2.0.1"))
+    (p / "uv.lock").write_text(
+        "version = 1\n"
+        + "".join(f'\n[[package]]\nname = "{n}"\nversion = "{v}"\n' for n, v in locked)
+    )
+    assert duckdb_version() == "2.0.1\n"
 
 
 def test_a_billed_fabric_render_has_no_google_login(fabric_billed_proj):
@@ -679,17 +719,30 @@ def test_suppression_rule_names_the_markers_the_guard_reads(proj):
 
 def test_dbt_yml_header_keeps_the_template_version(dbt_proj):
     """Hardening 12: a plain copier update pulls the newest template; `--vcs-ref=:current:` changes answers only."""
-    first = (dbt_proj / "scripts/scaffold/dbt.yml").read_text().splitlines()[0]
+    first, second = (dbt_proj / "scripts/scaffold/dbt.yml").read_text().splitlines()[:2]
     assert "copier update" in first and "--vcs-ref=:current:" in first
     assert "DuckDB pin moves only with a scaffold release" in first
-    # the change mode takes only the billed-tier and platform answers (line 13 names it)
+    # the change mode takes only the billed-tier and platform answers (line 14 names it)
     assert "scaffold.py update --answers" not in first
+    # Hardening 45: the versions above are the fallback when uv.lock locks dbt
+    assert second == (
+        "# When uv.lock locks dbt-core and the adapter (engine v1), the gates take dbt-core, the adapter,"
+        " dbt-common, dbt-adapters, duckdb and dbt-loom from uv.lock instead. They do not read poetry.lock or"
+        " requirements*.txt."
+    )
 
 
 def _says_one_block_per_mutation(text: str) -> None:
     assert "one block per mutation" in text
     assert "`### test: <ids>`" in text
     assert "without line numbers" in text
+    # Hardening 43 (d, e): both core texts give the id, diff and superseded rules in the same words
+    assert (
+        "Write each id exactly as the test runner prints it, escapes included, and separate ids with commas"
+        " (a comma inside `[...]` belongs to the id). Each block names at least one test from a file the change"
+        " touches. A fix round marks a block it made stale with `superseded: <why>`. The evidence file is local"
+        " (git ignores `.review/`), so CI prints `evidence: not checked`."
+    ) in text
 
 
 def test_claude_block_asks_one_block_per_mutation(proj):
@@ -1517,7 +1570,11 @@ def test_the_deps_workflow_and_the_ci_cache_follow_the_answers(tmp_path):
         if s.get("uses", "").startswith("actions/cache@")
     ]
     assert len(cache) == 1
-    assert cache[0]["with"]["key"].startswith("dbt-1.12.5-${{ hashFiles(")
+    # Hardening 45: the key holds what the deps stamp holds (engine, dbt and adapter version), and uv.lock, where
+    # the gates take those versions from. The 2 marks the stamp formula of v0.8.0.
+    key = cache[0]["with"]["key"]
+    assert key.startswith("dbt-2-v1-1.12.5-1.11.0-${{ hashFiles(")
+    assert "'uv.lock')" in key
 
 
 ISSUE_TITLE = "scaffold-dbt-deps: newer dbt package releases need a packages.yml change"
@@ -1614,6 +1671,33 @@ def test_a_dbt_render_ships_the_sql_suppression_rules(dbt_proj, proj):
         "sql-jinja-noqa"
         not in (proj / "scripts/scaffold/guard-suppressions.lines").read_text()
     )
+
+
+def test_python_pack_renders_the_evidence_checker(proj, dbt_proj):
+    """Hardening 43 (e): the Python pack contributes the id checker. A dbt-only render has ids but no command."""
+    data = [
+        ln
+        for ln in (REPO / "template/packs/python/guard-evidence.lines")
+        .read_text()
+        .splitlines()
+        if ln.strip() and not ln.startswith("#")
+    ]
+    assert len(data) == 1 and "\tuv run --locked pytest --collect-only" in data[0]
+    _, command, _, missing_text = data[0].split("\t")
+    # addopts and PYTEST_ADDOPTS cannot deselect an evidence id
+    assert command.endswith(' -m "" -k ""')
+    # no trailing space: the text still does not match `no tests collected (1 deselected) in`
+    assert missing_text.endswith("no tests collected in")
+    assert (
+        data[0]
+        in (proj / "scripts/scaffold/guard-evidence.lines").read_text().splitlines()
+    )
+    dbt = (dbt_proj / "scripts/scaffold/guard-evidence.lines").read_text().splitlines()
+    dbt_data = [ln for ln in dbt if ln.strip() and not ln.startswith("#")]
+    assert dbt_data  # presence: the dbt pack's id line is there
+    assert all(ln.split("\t")[1:] == ["-", "-", "-"] for ln in dbt_data)
+    # without the Python pack, a pytest id is accepted unchecked
+    assert any(ln.startswith(r"^[^\s:-][^\s:]*\.py(::|$)" + "\t") for ln in dbt_data)
 
 
 @pytest.mark.parametrize(
@@ -1836,6 +1920,14 @@ def test_python_doctrine_names_the_noqa_stopgap_and_the_logging_scope(py_proj):
     assert "the project's own logging" in logging_rule
     assert "file descriptors 1 and 2" in logging_rule
     assert logging_rule.endswith("Enforced by: gate(make scaffold-python-lint).")
+
+
+def test_owned_ruff_selects_ruf100(py_proj):
+    """Hardening 41 (e): a noqa that suppresses nothing is a stale claim, so RUF100 makes the lint gate fail on it."""
+    select = tomllib.loads((py_proj / "ruff.toml").read_text())["lint"]["select"]
+    # presence sibling: the parse reached the real select list
+    assert "TRY400" in select
+    assert "RUF100" in select
 
 
 def test_python_doctrine_and_rule_name_the_uncaught_hook(py_proj):

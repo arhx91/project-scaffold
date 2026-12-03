@@ -43,6 +43,11 @@ P7_UNRESOLVED_REF = {
     "v1": "depends on a node named 'no_such_model' which was not found",
     "v2-oss": "DependencyNotFound (dbt1048)",
 }
+# Hardening 41 (c), v0.8.0 probe A: a test whose ref() names a missing model. Parse disables it and warns.
+P7_TEST_UNRESOLVED_REF = {
+    "v1": "depends on a node named 'no_such_model' in package ''",
+    "v2-oss": "NodeNotFoundOrDisabled",
+}
 P7_STALE_LOCK = "Updating lock file in file path"
 P7_SQLFLUFF = "LT01"
 P7_SQLFMT = "failed formatting check."

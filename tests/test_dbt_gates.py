@@ -1,6 +1,8 @@
 """dbt_gates.py without network: a fake runner stands in for uvx. The real tools run in tests/e2e/test_dbt_gates.py."""
 
+import json
 import subprocess
+import tomllib
 
 import pytest
 import yaml
@@ -123,13 +125,13 @@ def test_typecheck_names_each_parsed_project_and_its_tools(repo, capsys):
     assert g.typecheck(repo, _cfg(g, ["mkt", "core"]), run=Fake()) == []
     out = capsys.readouterr().out
     assert (
-        "scaffold-dbt-typecheck: core: dbt parse passed (dbt-core 1.12.5, dbt-duckdb 1.11.0)"
-        in out
-    )
+        "scaffold-dbt-typecheck: core: dbt parse passed"
+        " (dbt-core 1.12.5, dbt-duckdb 1.11.0 (versions from dbt.yml))"
+    ) in out
     assert (
-        "scaffold-dbt-typecheck: mkt: dbt parse passed (dbt-core 1.12.5, dbt-duckdb 1.11.0, dbt-loom 0.9.6)"
-        in out
-    )
+        "scaffold-dbt-typecheck: mkt: dbt parse passed"
+        " (dbt-core 1.12.5, dbt-duckdb 1.11.0, dbt-loom 0.9.6 (versions from dbt.yml))"
+    ) in out
 
 
 def test_typecheck_names_dbt_oss_alone(repo, capsys):
@@ -138,9 +140,33 @@ def test_typecheck_names_dbt_oss_alone(repo, capsys):
     cfg = _cfg(g, ["."], engine="v2-oss", dbt_version="2.0.5", adapter_version="")
     assert g.typecheck(repo, cfg, run=Fake()) == []
     assert (
-        "scaffold-dbt-typecheck: .: dbt parse passed (dbt-oss 2.0.5)"
+        "scaffold-dbt-typecheck: .: dbt parse passed (dbt-oss 2.0.5 (versions from dbt.yml))"
         in capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize("engine", ["v1", "v2-oss"])
+def test_parse_disables_partial_parse_and_errors_on_a_dropped_node(repo, engine):
+    """Hardening 41 (c): a test whose ref() names a missing model is disabled with a warning, and parse exits 0.
+    Saved partial-parse state hides even that warning, so the gate always parses in full (v0.8.0 probe A)."""
+    project(repo, ".", "jaffle")
+    g = gates(repo)
+    kw = (
+        {"engine": engine, "dbt_version": "2.0.5", "adapter_version": ""}
+        if engine == "v2-oss"
+        else {}
+    )
+    fake = Fake()
+    assert g.typecheck(repo, _cfg(g, ["."], **kw), run=fake) == []
+    ((argv, env),) = [(a, e) for a, _, e in fake.calls if "parse" in a]
+    i = argv.index("parse")
+    assert argv[i - 3 : i] == [
+        "--no-partial-parse",
+        "--warn-error-options",
+        '{"error": ["NodeNotFoundOrDisabled"]}',
+    ]
+    # v2-oss lets an exported DBT_PARTIAL_PARSE=true beat the flag. The gate's env wins over os.environ in RUN.
+    assert env["DBT_PARTIAL_PARSE"] == "false"
 
 
 # probe-deps3.log and probe-deps4.log (plan F2, F3), cut to the fields the parser reads
@@ -383,7 +409,8 @@ def test_every_tool_call_turns_telemetry_off(repo):
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     fake = Fake()
     gates(repo).typecheck(repo, _cfg(gates(repo), ["."]), run=fake)
-    assert [a[a.index("dbt") + 1] for a, _, _ in fake.calls] == ["deps", "parse"]
+    verbs = [next(v for v in ("deps", "parse") if v in a) for a, _, _ in fake.calls]
+    assert verbs == ["deps", "parse"]  # PARSE_FLAGS sit between dbt and parse
     assert all(
         env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
         and env["DBT_USE_COLORS"] == "false"
@@ -462,7 +489,9 @@ def test_lint_skips_files_in_sqlfluffignore_and_passes_with_none_changed(repo, c
     (repo / "snapshots/s.sql").write_text("{% snapshot s %}select 1{% endsnapshot %}\n")
     fake = Fake()
     assert gates(repo).lint(repo, _cfg(gates(repo), ["."]), run=fake) == []
-    assert fake.calls == []
+    # Hardening 42 (b): no SQL changed, so the one call is the smoke run, and the ignored file is not in it
+    ((argv, _, _),) = fake.calls
+    assert "--exclude-rules" in argv and argv[-1] == "models/a.sql"
     assert "sqlfluff: 0 changed of 1 files" in capsys.readouterr().out
 
 
@@ -785,6 +814,129 @@ def test_lint_files_gives_each_file_to_its_deepest_project(repo):
         == []
     )
     assert [a[-1] for a, _, _ in fake.calls] == ["models/a.sql", "sub/models/b.sql"]
+
+
+# Hardening 42 (b): a change without SQL still runs the formatter once over every input file, as a smoke run.
+# v0.8.0 probe C-alt: sqlfluff with zero rules (one rule switched on and off again) parses each file and loads the
+# config and the macros, so a crash or unparseable SQL in an unchanged file fails, and style debt does not.
+SMOKE_RULES = ["--rules", "LT01", "--exclude-rules", "LT01"]
+SQLFMT = {"sql_formatter": "sqlfmt", "sql_formatter_version": "0.32.0"}
+UNTOUCHED = (
+    ".: sqlfluff cannot parse SQL in files this change did not touch (smoke run, exit 1); the output above names "
+    "each file; fix it or list it in .sqlfluffignore"
+)
+PRS = "== [models/a.sql] FAIL\nL:   5 | P:  14 |  PRS | Found unparsable section: '> > 0'\n"
+
+
+def _holds(argv: list[str], part: list[str]) -> bool:
+    return any(argv[i : i + len(part)] == part for i in range(len(argv)))
+
+
+def _no_sql_changed(repo, runner, **kw) -> list[str]:
+    """lint on a feature branch whose only change is a README: two committed models, none changed."""
+    project(repo, ".", "jaffle")
+    (repo / "models/a.sql").write_text("select 1\n")
+    (repo / "models/b.sql").write_text("select 2\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    (repo / "README.md").write_text("no sql here\n")
+    return gates(repo).lint(repo, _cfg(gates(repo), ["."], **kw), run=runner)
+
+
+def _answer(code: int, stdout: str, stderr: str = ""):
+    calls = []
+
+    def runner(argv, cwd, env):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    runner.calls = calls
+    return runner
+
+
+def test_lint_runs_a_smoke_run_when_no_sql_changed(repo, capsys):
+    fake = Fake()
+    assert _no_sql_changed(repo, fake) == []
+    ((argv, cwd, _),) = fake.calls
+    assert _holds(argv, SMOKE_RULES) and cwd == repo
+    assert argv[-2:] == ["models/a.sql", "models/b.sql"]
+    assert argv[argv.index("--templater") + 1] == "jinja"
+    out = capsys.readouterr().out
+    assert "sqlfluff: 0 changed of 2 files" in out
+    assert "scaffold-dbt-lint: .: no SQL changed; smoke run over 2 files" in out
+
+
+def test_smoke_parse_error_names_the_untouched_files(repo, capsys):
+    assert _no_sql_changed(repo, _answer(1, PRS)) == [UNTOUCHED]
+    assert "PRS" in capsys.readouterr().out
+
+
+def test_smoke_crash_keeps_the_crash_line(repo, capsys):
+    assert _no_sql_changed(repo, _answer(1, "", TRACEBACK)) == [CRASH.format(1)]
+    assert "Path does not exist: macros" in capsys.readouterr().out
+
+
+def test_lint_with_changed_sql_runs_no_smoke_run(repo):
+    project(repo, ".", "jaffle")
+    (repo / "models/old.sql").write_text("select 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _on_feature(repo)
+    (repo / "models/new.sql").write_text("select 2\n")
+    fake = Fake()
+    assert gates(repo).lint(repo, _cfg(gates(repo), ["."]), run=fake) == []
+    ((argv, _, _),) = fake.calls
+    assert not _holds(argv, SMOKE_RULES) and "--exclude-rules" not in argv
+    assert argv[-1] == "models/new.sql"
+
+
+def _sqlfmt_files(repo, code: int, stdout: str, stderr: str = "") -> list[str]:
+    project(repo, ".", "jaffle")
+    cfg = _cfg(gates(repo), ["."], **SQLFMT)
+    return gates(repo).lint_files(
+        repo, cfg, ["models/a.sql"], run=_answer(code, stdout, stderr)
+    )
+
+
+def test_sqlfmt_traceback_is_a_crash_not_findings(repo, capsys):
+    """v0.8.0 probe C-fmt: a bad [tool.sqlfmt] in pyproject.toml exits 1 with a traceback (SqlfmtConfigError)."""
+    tb = "Traceback (most recent call last):\nsqlfmt.exception.SqlfmtConfigError: Config file contains key nosuch\n"
+    assert _sqlfmt_files(repo, 1, "", tb) == [
+        ".: sqlfmt crashed (exit 1); the output above names the cause"
+    ]
+    assert "SqlfmtConfigError" in capsys.readouterr().out
+
+
+def test_sqlfmt_exit_2_is_a_parse_error(repo, capsys):
+    """sqlfmt 0.32.0 --help: exit 2 is a handled exception caused by errors in a user code file."""
+    err = "sqlfmt encountered an error: Unterminated multiline token 'jinja_expression_start'\n"
+    assert _sqlfmt_files(repo, 2, err) == [
+        ".: sqlfmt cannot parse a file (exit 2); the output above names it"
+    ]
+    assert "Unterminated multiline token" in capsys.readouterr().out
+
+
+def test_sqlfmt_any_other_exit_is_a_crash(repo):
+    """sqlfmt documents exits 0, 1 and 2 only. Any other exit is no finding, as for sqlfluff (K4)."""
+    assert _sqlfmt_files(repo, 127, "uvx: command not found") == [
+        ".: sqlfmt crashed (exit 127); the output above names the cause"
+    ]
+
+
+def test_sqlfmt_smoke_passes_format_debt(repo, capsys):
+    runner = _answer(1, "models/a.sql failed formatting check.\n")
+    assert _no_sql_changed(repo, runner, **SQLFMT) == []
+    (argv,) = runner.calls
+    tail = ["--check", "--quiet", "--no-progressbar", "--no-color"]
+    assert argv[-6:] == [*tail, "models/a.sql", "models/b.sql"] and "--diff" not in argv
+    out = capsys.readouterr().out
+    assert "smoke run over 2 files" in out and "failed formatting check." not in out
+
+
+def test_sqlfmt_smoke_fails_on_a_parse_error(repo):
+    runner = _answer(2, "sqlfmt encountered an error: Unterminated multiline token\n")
+    assert _no_sql_changed(repo, runner, **SQLFMT) == [
+        ".: sqlfmt cannot parse a file (exit 2); the output above names it"
+    ]
 
 
 def test_dbt_argv_v2_oss_uses_dbt_oss_alone(repo):
@@ -1272,3 +1424,289 @@ def test_main_audit_needs_the_platform_keys(repo, monkeypatch, capsys):
     monkeypatch.chdir(repo)
     assert gates(repo).main(["audit"]) == 1
     assert "lacks orchestration: run the scaffold update" in capsys.readouterr().out
+
+
+# Hardening 45 (v0.8.0 probe B): the gates run the dbt that the project's uv.lock holds. P_DBT is the probe's
+# single-version lock: dbt-core and dbt-duckdb are direct, the other three transitive.
+P_DBT = {
+    "dbt-core": "1.11.17",
+    "dbt-duckdb": "1.10.1",
+    "duckdb": "2.0.1",
+    "dbt-common": "1.39.0",
+    "dbt-adapters": "1.24.6",
+}
+NO_SOLUTION = (
+    "  × No solution found when resolving tool dependencies:\n"
+    "  ╰─▶ Because dbt-loom==0.9.6 depends on dbt-core>=1.6.0 and you require dbt-core==1.5.11, we can conclude"
+    " that your requirements are unsatisfiable."
+)
+
+
+def _lock_entry(name: str, version: str, markers: tuple[str, ...] = ()) -> str:
+    forked = f"resolution-markers = {json.dumps(list(markers))}\n" if markers else ""
+    return (
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        f'source = {{ registry = "https://pypi.org/simple" }}\n{forked}'
+    )
+
+
+def _uv_lock(root, versions: dict, forks: dict | None = None):
+    """A uv.lock in TOML: one entry per package of `versions`, and per package of `forks` one entry for each
+    (version, markers) pair."""
+    text = 'version = 1\nrevision = 3\nrequires-python = ">=3.12"\n'
+    text += "".join(_lock_entry(n, v) for n, v in versions.items())
+    for name, entries in (forks or {}).items():
+        text += "".join(_lock_entry(name, v, m) for v, m in entries)
+    (root / "uv.lock").write_text(text)
+
+
+def test_load_config_takes_versions_from_uv_lock(repo):
+    _dbt_yml(repo)
+    _uv_lock(repo, P_DBT)
+    cfg = gates(repo).load_config(repo)
+    assert (cfg.dbt_version, cfg.adapter_version, cfg.duckdb_version) == (
+        "1.11.17",
+        "1.10.1",
+        "2.0.1",
+    )
+    assert cfg.extra_with == ("dbt-common==1.39.0", "dbt-adapters==1.24.6")
+    assert cfg.dbt_loom_version == "0.9.6"  # the lock has no dbt-loom: dbt.yml's
+    assert cfg.pin_source == "uv.lock"
+
+
+def test_load_config_takes_dbt_loom_from_uv_lock(repo):
+    _dbt_yml(repo)
+    _uv_lock(repo, {**P_DBT, "dbt-loom": "0.9.5"})
+    assert gates(repo).load_config(repo).dbt_loom_version == "0.9.5"
+
+
+def test_load_config_falls_back_when_the_lock_lacks_the_adapter(repo):
+    _dbt_yml(repo)
+    _uv_lock(repo, {"dbt-core": "1.11.17", "duckdb": "2.0.1"})
+    cfg = gates(repo).load_config(repo)
+    assert (cfg.dbt_version, cfg.adapter_version, cfg.duckdb_version) == (
+        "1.12.5",
+        "1.11.0",
+        "1.5.6",
+    )
+    assert cfg.extra_with == () and cfg.pin_source == "dbt.yml"
+
+
+def test_v2_oss_ignores_the_lock(repo):
+    _dbt_yml(repo, engine="v2-oss", dbt_version="2.0.5", adapter_version="")
+    _uv_lock(repo, {**P_DBT, "dbt-oss": "2.0.4"})
+    g = gates(repo)
+    cfg = g.load_config(repo)
+    assert (cfg.dbt_version, cfg.pin_source, cfg.extra_with) == ("2.0.5", "dbt.yml", ())
+    (repo / "uv.lock").write_text("not [toml\n")  # not even read
+    assert g.load_config(repo).pin_source == "dbt.yml"
+
+
+def test_poetry_lock_and_requirements_are_ignored(repo):
+    _dbt_yml(repo)
+    (repo / "poetry.lock").write_text(
+        "".join(_lock_entry(n, v) for n, v in P_DBT.items())
+    )
+    (repo / "requirements.txt").write_text("dbt-core==1.11.17\ndbt-duckdb==1.10.1\n")
+    cfg = gates(repo).load_config(repo)
+    assert (cfg.dbt_version, cfg.pin_source) == ("1.12.5", "dbt.yml")
+
+
+def test_lock_fork_picks_the_312_entry(repo):
+    _dbt_yml(repo)
+    _uv_lock(
+        repo,
+        {k: v for k, v in P_DBT.items() if k != "duckdb"},
+        forks={
+            "duckdb": [
+                ("1.4.4", ("python_full_version < '3.13'",)),
+                ("2.0.1", ("python_full_version >= '3.13'",)),
+            ]
+        },
+    )
+    assert gates(repo).load_config(repo).duckdb_version == "1.4.4"
+
+
+def test_lock_fork_without_a_312_entry_is_a_gate_error(repo, monkeypatch, capsys):
+    _dbt_yml(repo)
+    _uv_lock(
+        repo,
+        {k: v for k, v in P_DBT.items() if k != "dbt-core"},
+        forks={
+            "dbt-core": [
+                (
+                    "1.11.17",
+                    ("python_full_version >= '3.13' and python_full_version < '3.14'",),
+                ),
+                ("1.11.16", ("python_full_version >= '3.14'",)),
+            ]
+        },
+    )
+    g = gates(repo)
+    with pytest.raises(
+        g.GateError,
+        match=r"uv.lock holds several versions of dbt-core and none \(or more than one\) is for Python 3\.12: the"
+        " gates cannot pick one",
+    ):
+        g.load_config(repo)
+    monkeypatch.chdir(repo)
+    assert g.main(["lint"]) == 1  # every gate loads the configuration
+    assert capsys.readouterr().out.startswith("scaffold-dbt-lint: uv.lock holds")
+
+
+def test_a_fork_outside_lock_mode_is_not_judged(repo):
+    """A Python project whose uv.lock locks no dbt can fork duckdb by Python version. The gates do not read that
+    lock, so the fork is no error. In lock mode, the same fork still is."""
+    _dbt_yml(repo)
+    no_312 = [
+        ("1.5.6", ("python_full_version >= '3.13' and python_full_version < '3.14'",)),
+        ("2.0.1", ("python_full_version >= '3.14'",)),
+    ]
+    _uv_lock(repo, {"pandas": "2.3.0"}, forks={"duckdb": no_312})
+    g = gates(repo)
+    cfg = g.load_config(repo)
+    assert (cfg.pin_source, cfg.dbt_version, cfg.duckdb_version) == (
+        "dbt.yml",
+        "1.12.5",
+        "1.5.6",
+    )
+    locked = {k: v for k, v in P_DBT.items() if k != "duckdb"}
+    _uv_lock(repo, locked, forks={"duckdb": no_312})
+    with pytest.raises(
+        g.GateError, match=r"uv.lock holds several versions of duckdb and none"
+    ):
+        g.load_config(repo)
+
+
+def test_a_malformed_uv_lock_names_the_file(repo):
+    _dbt_yml(repo)
+    (repo / "uv.lock").write_text("[[package]\nname = \n")
+    g = gates(repo)
+    with pytest.raises(g.GateError, match="uv.lock: not valid TOML"):
+        g.load_config(repo)
+
+
+def test_dbt_argv_adds_the_locked_dbt_common_and_adapters(repo):
+    _dbt_yml(repo)
+    _uv_lock(repo, P_DBT)
+    g = gates(repo)
+    argv = g.dbt_argv(g.load_config(repo), mesh=False)
+    assert argv[:5] == ["uvx", "--python", "3.12", "--from", "dbt-core==1.11.17"]
+    for spec in (
+        "dbt-duckdb==1.10.1",
+        "dbt-common==1.39.0",
+        "dbt-adapters==1.24.6",
+        "duckdb==2.0.1",
+    ):
+        assert argv[argv.index(spec) - 1] == "--with", spec
+    assert argv[-1] == "dbt"
+
+
+def test_deps_key_changes_when_the_locked_adapter_moves(repo):
+    """K5: a Dependabot bump of the adapter in uv.lock installs the packages again, once."""
+    project(repo, ".", "jaffle", packages=True)
+    (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _dbt_yml(repo)
+    g, fake = gates(repo), Fake()
+    for adapter in ("1.10.1", "1.10.1", "1.10.2"):
+        _uv_lock(repo, {**P_DBT, "dbt-duckdb": adapter})
+        g.typecheck(repo, g.load_config(repo), run=fake)
+    assert sum("deps" in a for a, _, _ in fake.calls) == 2
+
+
+def _locked_cfg(repo, packages=False):
+    project(repo, ".", "jaffle", packages=packages)
+    if packages:
+        (repo / "package-lock.yml").write_text("packages: []\nsha1_hash: x\n")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _dbt_yml(repo)
+    _uv_lock(repo, P_DBT)
+    g = gates(repo)
+    return g, g.load_config(repo)
+
+
+def test_parse_names_uv_lock_when_the_versions_do_not_install(repo):
+    g, cfg = _locked_cfg(repo)
+    (error,) = g.typecheck(repo, cfg, run=Fake(fail={"parse": (1, NO_SOLUTION)}))
+    assert error == (
+        ".: the dbt versions in uv.lock do not install with the gate's tools: "
+        + NO_SOLUTION.strip()
+    )
+    # with dbt.yml as the source, the same failure keeps the parse line
+    (error,) = g.typecheck(
+        repo, _cfg(g, ["."]), run=Fake(fail={"parse": (1, NO_SOLUTION)})
+    )
+    assert error.startswith(".: dbt parse failed: ")
+
+
+def test_deps_names_uv_lock_when_the_versions_do_not_install(repo):
+    """With packages, dbt deps runs first, so the clash shows up there."""
+    g, cfg = _locked_cfg(repo, packages=True)
+    (error,) = g.typecheck(repo, cfg, run=Fake(fail={"deps": (1, NO_SOLUTION)}))
+    assert "the dbt versions in uv.lock do not install" in error
+    assert "network" not in error
+
+
+def test_audit_names_uv_lock_when_the_versions_do_not_install(repo):
+    g, cfg = _locked_cfg(repo, packages=True)
+    (error,) = g.audit(repo, cfg, run=Fake(fail={"--lock": (1, NO_SOLUTION)}))
+    assert error.startswith(".: the dbt versions in uv.lock do not install")
+    assert "network" not in error
+
+
+def test_deps_upgrade_names_uv_lock_when_the_versions_do_not_install(repo, tmp_path):
+    g, cfg = _locked_cfg(repo, packages=True)
+    (error,) = g.deps_upgrade(
+        repo, cfg, tmp_path / "u.md", run=Fake(fail={"--upgrade": (1, NO_SOLUTION)})
+    )
+    assert error.startswith(".: the dbt versions in uv.lock do not install")
+
+
+def test_duckdb_version_failure_goes_to_stderr_with_exit_1(repo, monkeypatch, capsys):
+    monkeypatch.chdir(repo)  # no dbt.yml
+    assert gates(repo).main(["duckdb-version"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""  # make's $(...) gets nothing that reads as a version
+    assert "scripts/scaffold/dbt.yml is missing" in captured.err
+
+
+def _pep723_dependencies(path) -> set[str]:
+    text = path.read_text()
+    block = text.split("# /// script\n", 1)[1].split("# ///\n", 1)[0]
+    meta = tomllib.loads("\n".join(ln.removeprefix("# ") for ln in block.splitlines()))
+    return set(meta["dependencies"])
+
+
+def test_scripts_that_import_dbt_gates_declare_its_dependencies():
+    """uv run --script installs only the running script's dependencies, and a script that imports dbt_gates runs
+    its imports too."""
+    own = _pep723_dependencies(SRC)
+    assert "packaging>=24" in own
+    folder = REPO / "template/project/scripts/scaffold"
+    importers = [
+        f
+        for f in folder.iterdir()
+        if f.is_file() and 'importlib.import_module("dbt_gates")' in f.read_text()
+    ]
+    assert len(importers) == 2  # dbt_warehouse.py and dbt_jobs.py
+    for f in importers:
+        assert own <= _pep723_dependencies(f), f.name
+
+
+def test_tools_line_names_the_version_source(repo, capsys):
+    g, cfg = _locked_cfg(repo)
+    assert g.typecheck(repo, cfg, run=Fake()) == []
+    assert (
+        "scaffold-dbt-typecheck: .: dbt parse passed"
+        " (dbt-core 1.11.17, dbt-duckdb 1.10.1 (versions from uv.lock))"
+    ) in capsys.readouterr().out
+
+
+def test_lock_reader_agrees_with_scaffold_detect(repo):
+    """One lock rule with scaffold.py _locked, which detect reads at adopt (parity test, as SQLFLUFF_CONFIGS)."""
+    _uv_lock(repo, P_DBT)
+    found = gates(repo).lock_versions(repo, list(P_DBT))
+    assert found == P_DBT
+    for name, version in found.items():
+        assert SCAFFOLD._locked(repo, name) == [("uv.lock", version)], name

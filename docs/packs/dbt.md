@@ -16,7 +16,7 @@ The pack uses these tools:
 - dbt-loom on v1, to resolve the cross-project refs of a dbt Mesh project.
 - dbt-jobs-as-code, only under dbt platform orchestration, for the jobs YAML.
 
-Every tool runs through `uvx` with an exact version. The versions are in `scripts/scaffold/dbt.yml`, which copier renders from the answers. The pack adds nothing to your Python environment, your `pyproject.toml` or your requirements files.
+Every tool runs through `uvx` with an exact version. The versions are in `scripts/scaffold/dbt.yml`, which copier renders from the answers. When your `uv.lock` locks dbt, the gates take the dbt versions from the lock instead. See [Which dbt the gates run](#which-dbt-the-gates-run). The pack adds nothing to your Python environment, your `pyproject.toml` or your requirements files.
 
 Every gate works in this way:
 
@@ -32,7 +32,7 @@ Every gate works in this way:
 
 | Target | What it does |
 |---|---|
-| `scaffold-dbt-lint` | sqlfmt or sqlfluff on the changed `.sql` files. |
+| `scaffold-dbt-lint` | sqlfmt or sqlfluff on the changed `.sql` files. A change without SQL gets a smoke run over all of them. |
 | `scaffold-dbt-typecheck` | In each project: `dbt deps` for new or changed packages, then `dbt parse`. |
 | `scaffold-dbt-test` | `dbt parse`, then dbt-bouncer against the project's baseline, then the baseline ratchet. |
 | `scaffold-dbt-audit` | `package-lock.yml` matches the declared packages. Under dbt platform orchestration, `jobs/*.yml` is valid too. |
@@ -44,23 +44,29 @@ Each gate first counts its input files and fails at zero. The lint gate prints `
 
 ### scaffold-dbt-typecheck
 
-For each project with declared packages, the gate first checks the lock. `package-lock.yml` must exist, git must track it, and it must have no uncommitted changes. If `dbt_packages/` is missing or its key changed, the gate runs `dbt deps`. The key is a hash of the engine, the dbt version, the lock, `packages.yml` and `dependencies.yml`. The gate writes it to `dbt_packages/.scaffold-deps-key` after a good install. `dbt deps` silently rewrites a stale lock, so the gate checks the lock again after the install. Then it runs `dbt parse`.
+For each project with declared packages, the gate first checks the lock. `package-lock.yml` must exist, git must track it, and it must have no uncommitted changes. If `dbt_packages/` is missing or its key changed, the gate runs `dbt deps`. The key is a hash of the engine, the dbt version, the adapter version, the lock, `packages.yml` and `dependencies.yml`. The gate writes it to `dbt_packages/.scaffold-deps-key` after a good install. `dbt deps` silently rewrites a stale lock, so the gate checks the lock again after the install. Then it runs `dbt parse` with `--no-partial-parse --warn-error-options '{"error": ["NodeNotFoundOrDisabled"]}'`.
+
+dbt does not fail on a test whose `ref()` names a missing model. It disables the test, sends one `NodeNotFoundOrDisabled` warning and exits 0. `dbt build` then skips the test without a word. The warning option turns that warning into an error. A later parse that starts from saved state in `target/` does not send the warning again, so the gate always parses in full. It passes `--no-partial-parse` and sets `DBT_PARTIAL_PARSE=false` for the parse, because on v2-oss an exported `DBT_PARTIAL_PARSE=true` wins over the flag. A full parse takes a little longer than a partial one. A test on a model that you disable on purpose sends no warning, so it does not fail the gate. The test gate runs the same parse.
 
 A Mesh project on v1 resolves its upstream projects through dbt-loom. The gate reads `dbt_loom.config.yml` in the project folder. A relative manifest path in that file starts from the project folder. Without the file, the gate fails with `depends on project <name> but has no dbt_loom.config.yml (the mesh resolver)`.
 
-- Proves: the YAML and the Jinja are valid, every `ref` and `source` resolves, and the upstream projects of a Mesh project resolve. It also proves that `dbt deps` does not change the lock.
+- Proves: the YAML and the Jinja are valid, every `ref` and `source` resolves in models and in tests, and the upstream projects of a Mesh project resolve. It also proves that `dbt deps` does not change the lock.
 - Does not prove: columns, data types, SQL that the warehouse accepts, or rows.
 
-A `ref` that does not resolve gives `which was not found` on v1 and `DependencyNotFound` on v2-oss.
+A `ref` that does not resolve gives `which was not found` on v1 and `DependencyNotFound` on v2-oss. In a test, it gives `depends on a node named '<name>' in package ''` on v1 and `NodeNotFoundOrDisabled` on v2-oss.
 
-On success, the gate prints one line per project with the tools it parsed with, for example `scaffold-dbt-typecheck: .: dbt parse passed (dbt-core 1.12.7, dbt-duckdb 1.11.0)`.
+On success, the gate prints one line per project. The line names the tools and the file of their versions. An example: `scaffold-dbt-typecheck: .: dbt parse passed (dbt-core 1.12.7, dbt-duckdb 1.11.0 (versions from dbt.yml))`.
 
 ### scaffold-dbt-lint
 
-The gate checks only the `.sql` files that changed against the base branch. A file that the change deletes is not checked. The gate prints `scaffold-dbt-lint: <project>: <formatter>: N changed of M files`. At zero files (M), it fails. At zero changed files (N), it passes, so a change without SQL passes.
+The gate checks only the `.sql` files that changed against the base branch. A file that the change deletes is not checked. The gate prints `scaffold-dbt-lint: <project>: <formatter>: N changed of M files`. At zero files (M), it fails.
 
-- For a sqlfmt team, the gate runs `sqlfmt --check --diff`. A failure prints `failed formatting check.` and the diff. sqlfmt also formats the code inside Jinja tags, so it can change `'a'` to `"a"` inside `{{ }}`.
+At zero changed files (N), the gate runs a smoke run over all M files and prints `no SQL changed; smoke run over M files`. A smoke run does not judge style. It checks that the formatter can read its configuration and parse each file. Without it, a broken configuration or a missing `macros/` folder stays green on every change without SQL. It fails only on the next SQL change, in a pull request that did not cause it.
+
+- For a sqlfmt team, the gate runs `sqlfmt --check --diff`. A failure prints `failed formatting check.` and the diff. sqlfmt also formats the code inside Jinja tags, so it can change `'a'` to `"a"` inside `{{ }}`. If sqlfmt stops with a Python traceback, for example on a bad `[tool.sqlfmt]` section in `pyproject.toml`, or with an exit code other than 0, 1 or 2, the gate fails with `sqlfmt crashed (exit <code>); the output above names the cause`. Exit 2 gives `sqlfmt cannot parse a file (exit 2); the output above names it`, for example on a Jinja tag without its closing braces.
+- The sqlfmt smoke run is `sqlfmt --check --quiet --no-progressbar --no-color` on all files. Format debt in these files passes. A crash or a file that sqlfmt cannot parse fails, with the lines above.
 - For a sqlfluff team, the gate runs `sqlfluff lint --templater jinja --ignore templating`. A failure names the rule code, for example `LT01`. Files that the project's `.sqlfluffignore` lists are not counted and not checked. If sqlfluff stops with a Python traceback, or with an exit code other than 0 or 1, the gate fails with `sqlfluff crashed (exit <code>); the output above names the cause`. That is an error in the setup, not a finding in your SQL.
+- The sqlfluff smoke run adds `--rules LT01 --exclude-rules LT01` to the same command. This switches one rule on and off again, so no rule runs and sqlfluff prints no warning. sqlfluff still loads the configuration and the macros and parses each file. A crash gives the `sqlfluff crashed` line. SQL that sqlfluff cannot parse (a `PRS` line) gives `sqlfluff cannot parse SQL in files this change did not touch (smoke run, exit 1); the output above names each file; fix it or list it in .sqlfluffignore`. Under `ignore = templating`, a templating error does not fail the smoke run. The typecheck gate renders the Jinja with `dbt parse`.
 
 Two facts apply to a sqlfluff team:
 
@@ -72,7 +78,8 @@ The adapter gives these dialects: bigquery, snowflake, databricks, postgres and 
 Adopt and add-pack write the seed `.sqlfluff` once. After that day, the file is your team's file. If you change `dbt_adapter` later with an update, the gate keeps the dialect of that file. Change the `dialect` line in `.sqlfluff` yourself, in the same commit.
 
 - Proves: the style and the syntax of the SQL that you changed. This includes singular tests and `analyses/`, because they are `.sql` files too.
-- Does not prove: unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
+- Proves on a change without SQL: the formatter reads its configuration and parses every file.
+- Does not prove: the style of unchanged files, what the SQL means, or package-macro calls under sqlfluff (see the FAQ).
 
 For a sqlfluff team, `make scaffold-hooks` also installs the pre-commit hook `scaffold-dbt-lint`. It runs the same check on the staged `.sql` files, with the same pinned sqlfluff. A sqlfmt team keeps its own sqlfmt hook, and the pack adds none. If the pre-commit config of the team already has a hook whose id starts with `sqlfluff` (for example `sqlfluff-fix`), adopt adds no `scaffold-dbt-lint` hook, so each commit lints its SQL once. Adopt then stores the answer `dbt_lint_hook: false`, so an update keeps the choice, and the adoption record says why. The lint gate stays. Add-pack does the same. A project that adopted the pack before v0.6.0 switches the hook off with `scaffold.py update --dest . --answers <file>`, where the file holds `{"dbt_lint_hook": false}`.
 
@@ -87,7 +94,7 @@ Three settings in the seed `.sqlfluff` need a word:
 load_macros_from_path = macros
 ```
 
-An existing `.sqlfluff` is not rewritten. A project that adopted the pack before v0.7.1 can have the `load_macros_from_path` line without a `macros/` folder. Then sqlfluff crashes. To fix this, delete the `[sqlfluff:templater:jinja]` section with `load_macros_from_path` from `.sqlfluff`. Or create `macros/` and commit a file in it.
+An existing `.sqlfluff` is not rewritten. A project that adopted the pack before v0.7.1 can have the `load_macros_from_path` line without a `macros/` folder. Then sqlfluff crashes, and since v0.8.0 the smoke run shows the crash on every change, also on a change without SQL. To fix this, delete the `[sqlfluff:templater:jinja]` section with `load_macros_from_path` from `.sqlfluff`. Or create `macros/` and commit a file in it.
 
 ### scaffold-dbt-test
 
@@ -227,6 +234,36 @@ If the team has a pre-commit hook `sqlfmt`, or pins `shandy-sqlfmt` in a lock or
 When one adapter is pinned, it is the adapter. When several adapters are pinned, the `type:` of a committed `profiles.yml` decides. A pin that is not an exact `X.Y.Z` is skipped, and the skill prints a note for it.
 
 The scaffold pins are dbt-core 1.12.7, dbt-oss 2.0.11, dbt-bouncer 4.8.0, sqlfluff 4.5.0, sqlfmt 0.32.0, dbt-loom 0.9.6 and dbt-jobs-as-code 1.23.0. Three more pins have no team source: DuckDB 1.5.6 on the duckdb adapter, and mssql-python 1.18.0 and azure-identity 1.27.0, the Fabric client of the warehouse script. `template/pins.yml` holds every scaffold pin.
+
+## Which dbt the gates run
+
+Since v0.8.0, the gates read two sources for the dbt versions. This is the rule:
+
+- The engine is v1, and `uv.lock` at the root holds `dbt-core` and the adapter of `dbt.yml`. Then the gates take the versions from `uv.lock`. They take `dbt-core`, the adapter, `dbt-common`, `dbt-adapters`, `duckdb` and `dbt-loom`, each one that the lock holds. `duckdb` counts only on the duckdb adapter.
+- Else the gates take the versions from `scripts/scaffold/dbt.yml`. Engine v2-oss always uses `dbt.yml`.
+- The gates do not read `poetry.lock` or `requirements*.txt`.
+
+Why: Dependabot bumps dbt in `uv.lock`, and `dbt.yml` changes only with a scaffold update. The billed tier builds in the warehouse with the same dbt. So on BigQuery and Fabric, a Dependabot dbt bump also changes the dbt of the warehouse build. Before v0.8.0, the gates passed on a dbt that the project did not run, for example in each Dependabot pull request. Now a Dependabot pull request runs the gates on the new dbt. The other packages of the dbt environment, for example `agate` or `protobuf`, do not come from the lock. `uvx` takes their newest release that fits.
+
+The green line of the typecheck gate names the source: `dbt parse passed (dbt-core 1.11.17, dbt-duckdb 1.10.1 (versions from uv.lock))`.
+
+These are the errors of the lock rule:
+
+| Error | Cause | Fix |
+|---|---|---|
+| `the dbt versions in uv.lock do not install with the gate's tools: <uv output>` | `uvx` cannot install the versions of the lock next to a tool of the gate. For example, dbt-loom 0.9.6 needs a dbt-core below 1.13. The error comes from `dbt deps` or from `dbt parse`, and also from the audit and the weekly package upgrade. | Change the versions in `uv.lock`, or wait for a scaffold release with a newer dbt-loom. |
+| `uv.lock holds several versions of <package> and none (or more than one) is for Python 3.12: the gates cannot pick one` | The lock holds one version for each range of Python, and no single entry is for Python 3.12. The gates run dbt on Python 3.12. | Lock the package with one version for Python 3.12. |
+| `uv.lock: not valid TOML: <reason>` | The lock is broken. | Run `uv lock` again. |
+
+On engine v1, the last two errors fail every dbt gate, the lint and the audit too, because each gate reads the versions first.
+
+The key of `dbt_packages/` holds the dbt and the adapter versions that the gate runs. The CI cache key of `dbt_packages/` holds the same versions from `dbt.yml`, and a hash of `uv.lock`. So after a version bump, the gates install the packages again, once.
+
+On the billed tier with the duckdb adapter, the warehouse script uses the same DuckDB as the dbt environment. Its make line asks the gates with `dbt_gates.py duckdb-version`. Before it starts, the script checks its own DuckDB. If the two differ, it stops with `the warehouse script runs DuckDB <x>, but the dbt gates run DuckDB <y> (versions from <source>)`.
+
+Adopt and add-pack check that the pins install together before any change. That check uses the versions of the answers, not the lock. So a lock whose dbt-core is outside the range of dbt-loom passes the check. The first dbt run then fails with the `uv.lock` error above. That run is the bouncer baseline step of adopt or add-pack (exit 3, after the changes), or the first gate.
+
+To change the dbt version in `dbt.yml`, run `scaffold.py update --dest . --answers <file>`, where the file holds `{"dbt_version": "<X.Y.Z>"}`. The update checks that the new version installs. With `uv.lock` as the source, `dbt.yml` is only the fallback.
 
 ## The adoption record
 
@@ -491,7 +528,7 @@ The run creates the branch `scaffold-update-<YYYYMMDD-HHMM>`. Copier renders the
 
 The checks, the rollback and exit 0, 1 and 2 are those of add-pack. Exit 3 means only that the egress record or the risk record was not written. It prints no list of steps left, and the message names how to leave the branch.
 
-A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the answers of the billed tier, for BigQuery and for Fabric, and `dbt_adapter`, `dbt_adapter_version` and `dbt_lint_hook`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
+A repository without the dbt pack is refused with `this repository has no dbt pack: add it with --add-pack dbt`. The change mode takes only the answers of the billed tier, for BigQuery and for Fabric, and `dbt_adapter`, `dbt_adapter_version`, `dbt_version` and `dbt_lint_hook`. Any other answer in the file is refused, because other dbt answers need the one-time steps of the pack.
 
 While the billed tier is on, a run that changes `dbt_adapter` is refused with `this run changes dbt_adapter while the billed tier is on: run make scaffold-dbt-cleanup for each open pull request, turn the billed tier off with dbt_billed_tier false, change dbt_adapter, then turn the tier on in a second run`. Run the cleanup first, because the sweep keeps the schemas of open pull requests. A `copier update` with a new `dbt_adapter` gets past this refusal. Then the guard and the build stop with `the newest egress record (<path>) is for <old>, not <new>: turn the billed tier off and on again to write the records for <new>`.
 

@@ -5884,8 +5884,8 @@ def test_update_answers_refuses_an_answer_outside_the_billed_tier(
     assert sc.add_pack(p, "dbt", answers, "HEAD", dry_run=False, change=True) == 2
     assert (
         "dbt_projects: the --answers change mode takes only the billed-tier and"
-        " platform answers in this release (and dbt_adapter, dbt_adapter_version, dbt_lint_hook)"
-        in capsys.readouterr().err
+        " platform answers in this release (and dbt_adapter, dbt_adapter_version, dbt_version,"
+        " dbt_lint_hook)" in capsys.readouterr().err
     )
     assert _git_out(p, "branch", "--show-current") == "main"
     assert _git_out(p, "status", "--porcelain") == ""
@@ -6868,6 +6868,29 @@ def test_update_answers_switches_the_lint_hook_off(
         " make scaffold-dbt-lint stays"
     ) in out
     assert "scaffold-add-pack" not in out  # no one-time pack step
+
+
+def test_update_answers_accept_dbt_version(
+    tmp_path, offline_preview, monkeypatch, capsys
+):
+    """Hardening 45 (c): the dbt version in dbt.yml moves with the change mode, as the adapter version does. The
+    pin check still runs on the new version."""
+    p = _dbt_repo_with_pack(tmp_path, monkeypatch)
+    pins: list[list[str]] = []
+
+    def pin_run(argv, cwd):
+        pins.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sc, "PIN_RUN", pin_run)
+    af = tmp_path / "change.json"
+    af.write_text(json.dumps({"dbt_version": "1.12.6"}))
+    argv = ["update", "--dest", str(p), "--ref", "HEAD", "--answers", str(af)]
+    assert sc.main([*argv, "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "--data dbt_version=1.12.6" in out
+    assert "scaffold-add-pack" not in out  # no one-time pack step
+    assert any("dbt-core==1.12.6" in a for a in pins)
 
 
 def test_the_detected_answers_are_never_asked():

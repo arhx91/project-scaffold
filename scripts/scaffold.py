@@ -3308,6 +3308,7 @@ CHANGE_ANSWERS = frozenset(
         "fabric_query_timeout",
         "dbt_adapter",
         "dbt_adapter_version",
+        "dbt_version",  # Hardening 45 (c): a dbt bump without raw copier. The pin check runs on it too
         "dbt_lint_hook",  # v0.6.0 review I3: render-only, so a project adopted earlier can switch it
     }
 )
@@ -3842,7 +3843,8 @@ def add_pack(
     if change and (other := sorted(set(pack_answers) - CHANGE_ANSWERS)):
         print(
             f"{', '.join(other)}: the --answers change mode takes only the billed-tier and"
-            " platform answers in this release (and dbt_adapter, dbt_adapter_version, dbt_lint_hook)",
+            " platform answers in this release (and dbt_adapter, dbt_adapter_version, dbt_version,"
+            " dbt_lint_hook)",
             file=sys.stderr,
         )
         return 2
