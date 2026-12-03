@@ -156,7 +156,9 @@ def load_config(root: Path) -> Config:
     if missing:
         raise GateError(f"{CONFIG} lacks {', '.join(missing)}: run the scaffold update to render it")
     values = {k: str(data[k]) for k in keys if k != "projects"}
-    return _lock_mode(root, Config(projects=[str(p) for p in data["projects"]], **values))
+    # The two defaulted fields go by name: dbt.yml never sets them, and **values (all str) cannot fill the tuple.
+    base = Config(projects=[str(p) for p in data["projects"]], pin_source="dbt.yml", extra_with=(), **values)
+    return _lock_mode(root, base)
 
 
 # Hardening 45 (v0.8.0 probe B): Dependabot bumps dbt in uv.lock, and dbt.yml moves only with a scaffold update. So
