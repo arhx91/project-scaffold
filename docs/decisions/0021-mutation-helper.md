@@ -1,4 +1,4 @@
-# 0021: the mutation-helper release (2026-12-12)
+# 0021: v0.9.0, the mutation helper (2026-12-12)
 ## Context
 The scaffold asks for mutation evidence on every new or changed test of code outside the slim paths. Until this release, an implementer did each mutation by hand. It edited the code, ran the tests, read the red output, restored the code, ran the tests green again, and wrote an evidence block. Each step is an agent turn, and each hand-written block can mismatch its run. In finance, a data task took 30 to 60 minutes, against 12 minutes for a pure-Python task. Item 19 Task 1 needed 21 manual dbt mutations and about 44 minutes of implementer time, coding included. In finance Tasks 5 to 7, 4 of the 12 Important findings were evidence mismatches. The slim paths (0020) took low-risk code out of the rule, but finance's dbt models compute money figures and stay on the full rules. This release takes the clerical loop off the implementer. The rule stays: every test is seen red against a break that the plan names.
 

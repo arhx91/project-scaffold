@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.8.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.9.0) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -418,7 +418,7 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
 
-### Updating to the mutation-helper release
+### Updating to v0.9.0: the mutation helper
 
 - No pin moves, so the update runs no migration. Existing projects keep the same pass and fail results. Nothing changes until a team runs `make scaffold-mutate`.
 - Every project: two new make targets. `make scaffold-mutate SCAFFOLD_MUTATE=<name>` runs the breaks that `.review/mutations.md` names. For each break, it applies the break and runs the named tests. Then it puts the original text back, runs the tests again, and writes the evidence block in `.review/evidence.md`. It needs three things to write a block. Every named test went red with the break. Every named test passed after the restore. The guard accepts the block. `make scaffold-mutate-restore` puts back the original text after a run that stopped. `docs/scaffold/testing.md` gives the file format and the variables: `SCAFFOLD_MUTATE_FULL=1` (run every full test command), `SCAFFOLD_MUTATE_TIMEOUT` (seconds per command, default 1800) and `SCAFFOLD_MUTATE_DROP=1` (on the restore target: remove the lock and the backup only).
@@ -428,7 +428,7 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - dbt projects: the runner uses the team's own dbt profile and runs small queries in its target. `SCAFFOLD_MUTATE_DBT_TARGET` names the target. When it is empty, dbt uses the profile's default target, and some teams point that at production. The runner does not build the parents. A parent of the tested model can be missing in the target. Then the runner prints a `hint:` line with a command that builds the parents with no rows.
 - Text changes. Constitution rule 2 says that a plan writes each break as a file, the old text, the new text and the tests. The omission "No mutation-testing tool" becomes "No tool that generates breaks". `docs/scaffold/testing.md` has three new bullets: the helper, the mutation file and what to do after a stop. The `CLAUDE.md` block asks to run `make scaffold-mutate`. The Python doctrine names the default runner, the narrow run and the parametrized ids. The dbt doctrine names the unit test runs, the target, the parents hint and the seed line. The add-a-pack checklist names a fifteenth fragment, `mutate-runner.lines`.
 
-### Updating to the slim-paths release
+### Updating to v0.9.0: slim paths
 
 - No pin moves, so the update runs no migration. Existing projects keep the same pass and fail results.
 - Every project: the update adds the seed `docs/scaffold/slim-paths.lines`. Code in the paths that this file lists needs no mutation evidence. The gates and `/isolated-review` still apply. The file has comments only, so nothing changes until the team adds an entry. A missing file counts as empty, so every path then keeps the full rules.

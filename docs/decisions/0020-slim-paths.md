@@ -1,4 +1,4 @@
-# 0020: the slim-paths release (2026-12-11)
+# 0020: v0.9.0, slim paths (2026-12-11)
 ## Context
 The scaffold asks for mutation evidence on every new or changed test. In finance, development became slow. Item 19 Task 1 needed 21 manual dbt mutations and about an hour of implementer time. Its final fix wave needed 57 minutes for 12 mutations. Ruben asked for a lighter tier of the testing rules for low-risk work, and he asked that it be easy to use. This release adds that tier for code that the project declares low-risk. The gates and `/isolated-review` do not change.
 
