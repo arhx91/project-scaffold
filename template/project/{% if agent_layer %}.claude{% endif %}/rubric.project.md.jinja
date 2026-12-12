@@ -1,6 +1,6 @@
 # Review rubric (project-owned)
 
-- Tests carry mutation evidence that is plausible against the diff.
+- Tests carry mutation evidence that is plausible against the diff, except for code in slim paths.
 - No suppression without `why:` and `until:`.
 {%- for p in packs %}
 {% include pathjoin('template', 'packs', p, 'rubric.md') %}

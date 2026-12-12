@@ -2,6 +2,7 @@
 ## Python
 - An absence check is `assert x not in …`; its presence sibling asserts `x in …` where `x` belongs.
 - Guard tests go in `tests/guards/`; the type canary is `tests/canary/typegate.py`.
+- Slim-path candidates: code that computes nothing, for example `src/{{ pkg }}/charts/**  why: presentation only`. Code with a calculation, a branch or a privacy rule keeps the full rules.
 - Build broken fixtures inside the test, in pytest's `tmp_path`.
 - Assert logs with `structlog.testing.capture_logs()`{% if observability == 'logfire' %} and spans with Logfire's `capfire` fixture{% endif %}.
 - Call `configure_logging(Settings(), require_scrub_keys(REPO_ROOT / "scrub_keys.txt"))` once at the entry point, before any logger is used (loggers cache on first use). Find `REPO_ROOT` from the entry point's own file, not the working directory: `Path(__file__).resolve().parents[2]` when the entry point is `src/{{ pkg }}/__main__.py`.

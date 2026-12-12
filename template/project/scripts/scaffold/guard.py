@@ -46,6 +46,10 @@ EXEMPT_FILE = Path("scripts/scaffold/guard-exempt.lines")
 RULES_FILE = Path("scripts/scaffold/guard-suppressions.lines")
 EVIDENCE_FILE = Path("scripts/scaffold/guard-evidence.lines")
 EVIDENCE = Path(".review/evidence.md")
+SLIM_FILE = Path("docs/scaffold/slim-paths.lines")
+TEST_PATHS_FILE = Path("scripts/scaffold/guard-test-paths.lines")
+# These variables change how git reads a pathspec: GIT_LITERAL_PATHSPECS=1 turns the :(glob) magic off without a word.
+PATHSPEC_VARS = ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS")
 ID_TIMEOUT = 300  # seconds for one call of a pack's id checker
 HOW_TO_COPY = "copy ids exactly as the test runner prints them"
 # Hardening 18: an until: value that starts with a date expires. The shape is loose on purpose, so that 2026-12-1 or
@@ -431,6 +435,132 @@ def check_evidence(
     return errors, f"{status}, {diff}"
 
 
+@dataclass(frozen=True)
+class SlimEntry:
+    """One entry of the slim paths file: a git glob pathspec, and why the code it matches is low-risk."""
+
+    line: int
+    pattern: str
+    why: str
+
+
+def parse_slim(text: str) -> tuple[list[SlimEntry], list[str]]:
+    """The entries of the slim paths file and its format errors. An entry is a pattern, whitespace, then
+    `why: <reason>`. A `#` line is a comment, and blank lines are skipped. The strip also drops a CRLF ending."""
+    name = SLIM_FILE.name
+    entries: list[SlimEntry] = []
+    errors: list[str] = []
+    for n, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        pattern, *rest_part = line.split(None, 1)  # at the first run of whitespace: a pattern holds no space
+        rest = rest_part[0] if rest_part else ""
+        if not rest.startswith("why:") and "why:" in rest:
+            # the why: comes later, so a space cut the pattern. A ? matches a space in a git glob (probe 2026-12-12)
+            errors.append(f"{name}:{n}: a pattern cannot hold a space; write ? for it, for example My?Docs/**")
+        elif not rest.startswith("why:"):
+            errors.append(f"{name}:{n}: add why: <reason> after the pattern")
+        elif not (why := rest.removeprefix("why:").lstrip()):
+            errors.append(f"{name}:{n}: the why: is empty; say why this code is low-risk")
+        else:
+            entries.append(SlimEntry(n, pattern, why))
+    return entries, errors
+
+
+def glob_files(root: Path, pattern: str) -> set[str] | str:
+    """The files that git sees and that the pattern matches as a glob pathspec: tracked files, and untracked files
+    that git does not ignore. On a git error, the last line git printed (a str, never an empty set)."""
+    env = {k: v for k, v in os.environ.items() if k not in PATHSPEC_VARS}
+    r = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", f":(glob){pattern}"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode:
+        return _last_line(r) or f"git exited {r.returncode}"
+    # --cached also lists a tracked file that was deleted in the working tree: it is no file
+    return {p for p in r.stdout.split("\0") if p and (root / p).is_file()}
+
+
+def _git_lines(root: Path, *args: str) -> set[str]:
+    """The NUL-separated paths of one git call, or no paths when git fails."""
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    return set(filter(None, r.stdout.split("\0"))) if r.returncode == 0 else set()
+
+
+def _moved_to_slim(root: Path, base: str, slim: set[str]) -> int:
+    """How many files that existed before this change become slim because the change edits the slim paths file. Files
+    the change adds are not counted: an entry written for new code moves nothing."""
+    r = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=root, capture_output=True, text=True, check=False)
+    if r.returncode:
+        return 0
+    fork = r.stdout.strip()
+    old_entries, _ = parse_slim(_baseline_at(root, fork, SLIM_FILE) or "")
+    before: set[str] = set()
+    for e in old_entries:
+        if not e.pattern.startswith(":") and isinstance(found := glob_files(root, e.pattern), set):
+            before |= found
+    added = _git_lines(root, "diff", "--name-only", "-z", "--diff-filter=A", fork) | _git_lines(
+        root, "ls-files", "-z", "--others", "--exclude-standard"
+    )
+    return len(slim - before - added)
+
+
+def tier_status(root: Path, base: str | None, base_branch: str | None) -> tuple[list[str], list[str]]:
+    """The tier of this change: each changed file is a test (by the packs' test paths), else slim (by the slim paths
+    file), else full. Returns the errors of the slim paths file, then the output lines: the `tier:` line first, then
+    the notes. The file is checked first, so its errors show even without a base."""
+    name = SLIM_FILE.name
+    entries, errors = parse_slim(_text_or_none(root / SLIM_FILE) or "")
+    every: set[str] | str | None = None  # every file git sees, read only when an entry needs it
+    slim: set[str] = set()
+    notes: list[str] = []
+    for e in entries:
+        if e.pattern.startswith(":"):
+            # under :(glob) a magic pattern matches nothing and git exits 0, so it would fail without a word
+            errors.append(f"{name}:{e.line}: a pattern cannot start with ':' (git pathspec magic)")
+            continue
+        found = glob_files(root, e.pattern)
+        if isinstance(found, str):
+            errors.append(
+                f"{name}:{e.line}: git refuses the pattern {e.pattern}: {found}; write a path inside the repository"
+            )
+            continue
+        if not found:
+            notes.append(f"tier note: {name}:{e.line} matches no file yet")
+            continue
+        if every is None:
+            every = glob_files(root, "**")
+        if found == every:
+            errors.append(f"{name}:{e.line}: {e.pattern} matches every file; list the low-risk folders instead")
+            continue
+        slim |= found
+    if base is None:
+        why = "base branch not found" if base_branch else "no base branch"
+        return errors, [f"tier: not computed ({why})", *notes]
+    try:
+        changed = set(inputs.changed(root, [], base))
+    except SystemExit:
+        return errors, ["tier: not computed (no merge base with the base branch)", *notes]
+    tests: set[str] = set()
+    for pattern in (ln.strip() for ln in _data_lines(root, TEST_PATHS_FILE)):
+        found = glob_files(root, pattern)
+        if isinstance(found, str):
+            errors.append(f"{TEST_PATHS_FILE}: git refuses the pattern {pattern}: {found}")
+        else:
+            tests |= found
+    n_test = len(changed & tests)
+    n_slim = len((changed - tests) & slim)
+    line = f"tier: {n_slim} slim, {len(changed) - n_test - n_slim} full, {n_test} test"
+    if SLIM_FILE.as_posix() in changed and (moved := _moved_to_slim(root, base, slim)):
+        line += f"; {name} moves {moved} existing file{'' if moved == 1 else 's'} to slim"
+    return errors, [line, *notes]
+
+
 def _data_lines(root: Path, rel: Path) -> list[str]:
     f = root / rel
     if not f.is_file():
@@ -808,6 +938,9 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--write-baseline", action="store_true", help=f"create {BASELINE} once")
     mode.add_argument("--prune", action="store_true", help=f"remove fixed debt from {BASELINE}")
     mode.add_argument("--rebaseline-pack", metavar="PACK", help=f"move the debt a new pack's rules cover in {BASELINE}")
+    mode.add_argument(
+        "--tier", action="store_true", help=f"print only the tier of the change and the errors of {SLIM_FILE}; exit 0"
+    )
     ap.add_argument("--base-branch", help="the branch the ratchet compares with")
     ap.add_argument("--before", default="", help="the previous tip of a push (CI passes it); empty means none")
     args = ap.parse_args(argv)
@@ -825,9 +958,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     base = inputs.resolve_base(root, args.base_branch, args.before or None) if args.base_branch else None
+    tier_errors, tier_lines = tier_status(root, base, args.base_branch)
+    if args.tier:
+        # exit 0 even with errors: only a crash exits non-zero, so a caller can tell "the guard failed" apart
+        for line in [*tier_lines, *(f"GUARD: {e}" for e in tier_errors)]:
+            print(line)
+        return 0
     evidence_errors, evidence_status = check_evidence(root, base, base_branch=args.base_branch)
     print(evidence_status)
-    errors = check_rules(root) + evidence_errors + check_suppressions(root) + check_conflicts(root)
+    for line in tier_lines:
+        print(line)
+    errors = check_rules(root) + evidence_errors + tier_errors + check_suppressions(root) + check_conflicts(root)
     if args.base_branch:
         ok, message = ratchet(root, args.base_branch, args.before or None)
         if ok:

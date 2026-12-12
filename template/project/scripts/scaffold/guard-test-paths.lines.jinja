@@ -1,0 +1,5 @@
+# Test paths, one git glob pathspec per line (the :(glob) form of docs/scaffold/slim-paths.lines). The tier line counts
+# a changed file here as a test, before it checks the slim paths. Each selected pack adds its own.
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'guard-test-paths.lines') %}
+{%- endfor %}

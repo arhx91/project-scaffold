@@ -875,7 +875,7 @@ def adoption_record(
             "## Consequences accepted",
             "",
             "- The team's own CI and `make ci` stay as they are; `scaffold-ci.yml` runs next to them.",
-            "- Existing tests are not retrofitted with mutation evidence; new and changed tests carry it.",
+            "- Existing tests are not retrofitted with mutation evidence; new and changed tests carry it, except for code in slim paths.",
             "",
         ]
     )
