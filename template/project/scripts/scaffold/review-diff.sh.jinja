@@ -2,6 +2,9 @@
 # Base: the stored base_branch answer, the remote-tracking branch first, then the local one (spec §2.2 practice 5,
 # plan R4). Never fall back to HEAD: an empty diff reads as a clean review. Always exit 0: a failing !`cmd` aborts
 # the whole skill (spec C6).
+# The first line is the BASE UNRESOLVED marker when no base resolves. Otherwise it is the tier line of guard.py --tier.
+# A failed guard call gives "tier: not computed (guard failed: <last stderr line>)", and the review goes on. On a cold
+# uv cache, uv can download a Python first, so the first review of a fresh clone is slower.
 base=""
 for b in "origin/{{ base_branch }}" "{{ base_branch }}"; do
   if mb=$(git merge-base HEAD "$b" 2>/dev/null); then base=$mb; break; fi
@@ -10,6 +13,16 @@ if [ -z "$base" ]; then
   echo "BASE UNRESOLVED: {{ base_branch }}"
   exit 0
 fi
+# stderr goes to a temp file: its last line names the failure. guard.py --tier exits 0 whenever it printed its lines.
+err=$(mktemp 2>/dev/null) || err=/dev/null
+tier=$(uv run --script ./scripts/scaffold/guard.py --tier --base-branch "{{ base_branch }}" 2>"$err")
+rc=$?
+why=$(sed '/^[[:space:]]*$/d' "$err" | tail -n 1)
+[ "$err" = /dev/null ] || rm -f "$err"
+case $rc:$tier in
+  0:tier:*) printf '%s\n' "$tier" ;;
+  *) echo "tier: not computed (guard failed: ${why:-exit $rc, no tier line})" ;;
+esac
 # core.quotePath=false: non-ASCII paths print as-is, not "caf\303\251.py" (which names no file)
 git -c core.quotePath=false --no-pager diff "$base"
 # newline-delimited read keeps paths with spaces intact (POSIX sh has no read -d '')

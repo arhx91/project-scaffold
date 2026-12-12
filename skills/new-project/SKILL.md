@@ -29,6 +29,7 @@ description: Start a new project from the scaffold template (constitution, gates
 3. Write only the files that the project owns:
    - `docs/scaffold/rules.project.md`: keep the `## Rules` and `## Deliberate omissions` headings. Add the rules from the interview under `## Rules`, each as `- **Rule.** Why. Enforced by: test(<path>) | gate(make <target>) | permission(<rule>) | review.` `scripts/scaffold/guard.py` rejects a rule without this ending.
    - `.claude/rubric.project.md`: if the agent layer is on, fill in the stub that the template rendered.
+   - `docs/scaffold/slim-paths.lines` (optional): ask for low-risk paths whose code needs no mutation evidence. Offer the slim-path examples in the rendered `docs/scaffold/testing.md`. Add each path the user confirms as `<pattern>  why: <reason>`, below the comment header.
    - For client with logfire, the template already rendered the egress ADR. Point the user to it. Do not write a new one.
 4. Run `make scaffold-hooks` in the new project to install the git pre-commit hooks.
 5. If `run_ci` is true, run `make scaffold-ci` in the new project and fix until green. If not, ask which validation to run.

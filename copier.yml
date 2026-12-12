@@ -8,6 +8,7 @@ _answers_file: .copier-answers.scaffold.yml
 # excluded every edited file (contract test). The default mirrors decisions_dir's own default.
 _skip_if_exists:
   - docs/scaffold/rules.project.md
+  - docs/scaffold/slim-paths.lines
   - .claude/rubric.project.md
   - "{{ decisions_dir | default('docs/decisions', true) }}/**"
   - docs/handovers/**

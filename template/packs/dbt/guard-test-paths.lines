@@ -1,0 +1,4 @@
+# dbt: the singular data tests of each dbt project
+{%- for p in dbt_projects %}
+{{ 'tests/**' if p == '.' else p ~ '/tests/**' }}
+{%- endfor %}

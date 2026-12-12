@@ -175,3 +175,30 @@ def test_the_remote_tracking_base_serves_without_a_local_branch(tmp_path):
     git(clone, "commit", "-qm", "feature work")
     out = run(clone)
     assert out.returncode == 0 and "feature.txt" in out.stdout
+
+
+def test_tier_line_comes_first_with_a_base(repo):
+    # the fixture's feature branch changes no file, so every count is 0; the exact line
+    # tells a real guard run apart from the "tier: not computed" fallback
+    out = run(repo).stdout.splitlines()
+    assert out[0] == "tier: 0 slim, 0 full, 0 test"
+
+
+def test_a_failing_guard_gives_a_not_computed_line_and_exit_0(repo):
+    # a guard that fails on purpose: the review input says so and the review goes on
+    (repo / "scripts/scaffold/guard.py").write_text(
+        "import sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n"
+    )
+    r = run(repo)
+    assert r.returncode == 0
+    assert r.stdout.splitlines()[0] == "tier: not computed (guard failed: boom)"
+
+
+def test_a_guard_crash_with_exit_1_gives_a_not_computed_line(repo):
+    # an uncaught exception: Python prints a traceback to stderr and exits 1
+    (repo / "scripts/scaffold/guard.py").write_text("raise RuntimeError('kaput')\n")
+    r = run(repo)
+    assert r.returncode == 0
+    assert r.stdout.splitlines()[0] == (
+        "tier: not computed (guard failed: RuntimeError: kaput)"
+    )

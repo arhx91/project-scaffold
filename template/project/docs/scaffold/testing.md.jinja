@@ -2,10 +2,11 @@
 
 ## From commit one
 - **Mutation prediction.** Each plan task names the break its test must go red against. Perform it, see red, restore, see green, attach the red output as evidence. Write one block per mutation in `.review/evidence.md`: `### test: <ids>` names every test the one break turned red, and the `red:` line holds the red output without line numbers, so it still matches after the code moves. Write each id exactly as the test runner prints it, escapes included, and separate ids with commas (a comma inside `[...]` belongs to the id). Each block names at least one test from a file the change touches. A fix round marks a block it made stale with `superseded: <why>`. The evidence file is local (git ignores `.review/`), so CI prints `evidence: not checked`.
+- **Slim paths.** Code in the paths of `docs/scaffold/slim-paths.lines` needs no evidence block. The gates and the review still apply. A test file needs no block of its own, because the tests are the evidence. A plan that adds a new kind of low-risk code proposes a slim entry with its reason, and the human approves it with the plan. `make scaffold-guard` prints the tier of the changed files, for example `tier: 3 slim, 2 full, 4 test`.
 - **Presence siblings.** Every absence check gets a sibling that asserts the thing *is* there when it should be.
 - **Guard, parity and canary files are load-bearing.** Never delete one because it has no obvious feature.
 - **Where does a new test go?** Beside the code it checks.{% if packs %} Each pack below names where its guard and canary files live.{% endif %}
-- **From adoption forward.** New and changed tests carry mutation evidence. Existing tests are not retrofitted: the evidence file covers only the diff.
+- **From adoption forward.** New and changed tests carry mutation evidence, except for code in slim paths. Existing tests are not retrofitted: the evidence file covers only the diff.
 
 ## When the trigger appears
 | Trigger | Add |

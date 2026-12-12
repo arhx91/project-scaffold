@@ -102,13 +102,14 @@ If the test file does not exist yet, `make scaffold-guard` fails with `GUARD: do
 
 ### 2. Guard tests and a type canary
 
-A guard test protects a rule of the project, not a feature. `make scaffold-guard` runs `scripts/scaffold/guard.py`, which does five things:
+A guard test protects a rule of the project, not a feature. `make scaffold-guard` runs `scripts/scaffold/guard.py`, which does six things:
 
 1. It makes sure that each rule reference resolves, as described above.
 2. If `.review/evidence.md` exists, it makes sure that the file follows the evidence format (see practice 5). A pack can also check that each test id exists (`guard-evidence.lines`). The Python pack does this with pytest. An id that no pack knows fails. When the guard knows the base branch, each block must also name at least one test from a file that the change touches. The evidence file is local, so CI prints `evidence: not checked`.
-3. It makes sure that every suppression comment in a tracked or new file has `why:` and `until:` on the same line. The suppression comments are `noqa`, `type: ignore`, `ty: ignore` and `eslint-disable`. An `until:` that starts with a date (`YYYY-MM-DD`, or `YYYY-MM` for the month's last day) expires after that day (UTC), and the guard then fails. A value shaped like such a date that is no real date fails too. Any other `until:` names an event, and review checks it. A pack can add a stricter rule for its own file types (`guard-suppressions.lines`) and exempt its own paths (`guard-exempt.lines`). The Python pack exempts `tests/canary/`.
-4. It fails on every conflict marker that a template update left.
-5. It enforces the suppression baseline and its ratchet, described below.
+3. It checks `docs/scaffold/slim-paths.lines` and prints the tier of the changed files, for example `tier: 3 slim, 2 full, 4 test`. Each changed file is a test, slim or full, and a test path wins over a slim path. Code in a slim path needs no mutation evidence. A line without `why:`, an empty reason or a pattern that git refuses fails the guard.
+4. It makes sure that every suppression comment in a tracked or new file has `why:` and `until:` on the same line. The suppression comments are `noqa`, `type: ignore`, `ty: ignore` and `eslint-disable`. An `until:` that starts with a date (`YYYY-MM-DD`, or `YYYY-MM` for the month's last day) expires after that day (UTC), and the guard then fails. A value shaped like such a date that is no real date fails too. Any other `until:` names an event, and review checks it. A pack can add a stricter rule for its own file types (`guard-suppressions.lines`) and exempt its own paths (`guard-exempt.lines`). The Python pack exempts `tests/canary/`.
+5. It fails on every conflict marker that a template update left.
+6. It enforces the suppression baseline and its ratchet, described below.
 
 In an existing repository, old bare suppressions fail the guard on the first day. So adopt writes a baseline, `.scaffold/guard.baseline`: one line per file, rule and suppressed line, with a count. The baseline works like this:
 
@@ -168,13 +169,14 @@ def test_password_is_masked():
 
 The `/isolated-review` skill starts a reviewer agent (`scaffold-reviewer`) in a separate context. That agent can use only Read, Grep and Glob, so it cannot change your code. The skill is not named `/review`. Claude Code's built-in `/review` command always wins over a project skill with that name, so the scaffold uses `/isolated-review`.
 
-The reviewer gets its input from `scripts/scaffold/review-diff.sh`. The script sends three things:
+The reviewer gets its input from `scripts/scaffold/review-diff.sh`. The script sends four things:
 
+- The tier line of the guard, first, for example `tier: 3 slim, 2 full, 4 test`. If the guard call fails, the line is `tier: not computed (guard failed: <reason>)`, and the review goes on.
 - The diff between your branch and its merge base with the base branch. The base branch is the `base_branch` answer, as `origin/<base_branch>` or as the local branch. If neither exists, the script prints `BASE UNRESOLVED: <base_branch>`, and the reviewer stops with `DO NOT SHIP`.
 - Each new untracked file that git does not ignore.
 - The evidence file `.review/evidence.md`. If the file is missing, the reviewer sees `NO EVIDENCE FILE`.
 
-Before you ask for a review, write one evidence block for each new or changed test:
+Before you ask for a review, write one evidence block for each new or changed test of code outside the slim paths (`docs/scaffold/slim-paths.lines`):
 
 ```markdown
 ### test: tests/test_orders.py::test_rejects_negative_amount
@@ -243,7 +245,7 @@ The skill asks you one question at a time. It writes your answers to a temporary
 
 After the render, the skill does these steps:
 
-1. It writes only project-owned files (`docs/scaffold/rules.project.md` and `.claude/rubric.project.md`).
+1. It writes only project-owned files (`docs/scaffold/rules.project.md` and `.claude/rubric.project.md`). It also offers the slim-path examples of the rendered `docs/scaffold/testing.md`, and writes the paths that you approve to `docs/scaffold/slim-paths.lines`.
 2. It runs `make scaffold-hooks`.
 3. If you said yes, it runs `make scaffold-ci`.
 4. It gives you a suggested first commit message and tells you to commit now. An update needs a committed starting point. The skill never commits.
@@ -280,6 +282,7 @@ The normal loop for a small change:
 3. Questions. The skill asks `project_name`, `audience`, `agent_layer`, `claude_commits`, `personal_overlay`, `decisions_dir` and `base_branch`, in the same way as `/scaffold:new-project`. It also asks for optional rules, and whether to run `make scaffold-ci` afterwards.
    - If git tracks a `dbt_project.yml`, the skill proposes `packs: [dbt]`. It shows each dbt answer that `detect` found, with its source (for example `team uv.lock` or `scaffold pin`), and asks for the rest. The [dbt pack guide](docs/packs/dbt.md#adopt-with-the-dbt-pack) explains the questions and the refusals. Without dbt, `packs` is `[]`.
    - If `detect` found a formatter hook, the skill also asks `exclude_owned`: can adopt add one top-level `exclude` line to `.pre-commit-config.yaml` for the scaffold-owned files of this project? The default is yes. If the team has a hook that the script does not know, such as a `local` hook with the id `fmt`, the skill asks whether that hook rewrites files. A yes adds the line too.
+   - The skill also asks for optional slim paths, for example `docs/`, and writes the approved ones to `docs/scaffold/slim-paths.lines` after copier.
 4. Plan. `scaffold.py adopt --answers <file> --dest . --dry-run` renders into a temporary directory and prints the plan. The repository does not change. The plan lists:
    - the owned files that it adds, and the seeds that it creates or keeps
    - the blocks that it inserts, per file and part
@@ -415,6 +418,19 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
 
+### Updating to the slim-paths release
+
+- No pin moves, so the update runs no migration. Existing projects keep the same pass and fail results.
+- Every project: the update adds the seed `docs/scaffold/slim-paths.lines`. Code in the paths that this file lists needs no mutation evidence. The gates and `/isolated-review` still apply. The file has comments only, so nothing changes until the team adds an entry. A missing file counts as empty, so every path then keeps the full rules.
+- Every project: an entry is a pattern, whitespace, then `why: <reason>`, for example `docs/**  why: prose, no code`. The pattern is a git glob from the repository root. `*` stays inside one folder, and `**` crosses folders. The guard fails on a line without `why:`, or with an empty reason. It also fails on a pattern that git refuses, that starts with `:`, or that matches every file. An entry that matches no file yet gives a note, not an error.
+- Every project: `make scaffold-guard` prints one new line, the tier of the changed files, for example `tier: 3 slim, 2 full, 4 test`. A test path wins over a slim path. Without a base branch, the line is `tier: not computed (<reason>)`. A change that adds entries for files that exist already gets `slim-paths.lines moves <n> existing files to slim` on the same line. The reviewer reports that as a finding, except in the change that adopts the scaffold.
+- Every project: `/isolated-review` prints the same `tier:` line at the top of its input, before the diff. `scripts/scaffold/review-diff.sh` now runs `guard.py --tier` through uv. On a cold uv cache, uv can download a Python first, so the first review of a fresh clone is slower. If the call fails, the line is `tier: not computed (guard failed: <reason>)`, and the review goes on.
+- Every project: the new owned file `scripts/scaffold/guard-test-paths.lines` lists the test paths of the packs. The Python pack adds `tests/**`. The dbt pack adds the `tests/**` folder of each dbt project, for its singular data tests. A dbt unit test sits in the model YAML, so it counts by the path of the model.
+- Every project: a plan that adds a new kind of low-risk code proposes a slim entry with its reason. The human approves the entry with the plan. The reviewer checks that each new `why:` fits the code that the entry covers.
+- Managed block: the evidence checkbox in the `scaffold:core` block of `.github/PULL_REQUEST_TEMPLATE.md` names the slim paths. It now reads "Mutation evidence attached for every new or changed test of code outside the slim paths (what was broken, the red output)". The update writes it with the other managed blocks.
+- Seed: in a new project, the first line of `.claude/rubric.project.md` ends with ", except for code in slim paths". An update never rewrites a seed. In an existing project, add these words to that line by hand.
+- Text changes. Constitution rule 2 says that code in slim paths needs no mutation. `docs/scaffold/testing.md` has a new "Slim paths" bullet. The `CLAUDE.md` block and the reviewer agent name the slim paths. The Python and dbt doctrine lines give examples: Python code that computes nothing, and the `analyses/**` folder of each dbt project. The new-project and adopt skills ask for the first slim paths. The add-a-pack checklist names a fourteenth fragment, `guard-test-paths.lines`.
+
 ### Updating to v0.8.0
 
 - No pin moves, so the update runs no migration. The release makes several gates check what their rule claims. Each line below names a check that can turn an updated project red, and its fix.
@@ -517,7 +533,7 @@ Each path that the scaffold writes is in exactly one class. The only exceptions 
 |---|---|---|---|
 | Owned | copier | Merged with the new template version (3-way). Change these files only through a template update. Dependabot can bump version pins in them. | `.copier-answers.scaffold.yml`, `scaffold.mk`, `.github/workflows/scaffold-ci.yml`, `.github/workflows/scaffold-dbt-deps.yml` (only with the dbt pack), `.github/workflows/scaffold-dbt-warehouse.yml`, `.github/workflows/scaffold-dbt-sweep.yml` (both only with the billed tier of the dbt pack), `.github/workflows/scaffold-dbt-jobs.yml` (only with dbt platform orchestration), `.claude/agents/scaffold-reviewer.md`, `.claude/skills/isolated-review/**`, `.claude/rules/scaffold-*.md`, `docs/scaffold/constitution.md`, `docs/scaffold/testing.md`, `docs/scaffold/about.md`, `scripts/scaffold/**`, `ruff.toml`, `ty.toml`, `pytest.ini`, `src/*/_scaffold/**`, `tests/canary/**` |
 | Managed | `scripts/scaffold/sync_blocks.py` | Only the `scaffold:<part>` blocks are written again. Everything outside the blocks is yours. `.claude/settings.json` has no comments, so it gets only the entries in `scripts/scaffold/settings.lines`. | `Makefile`, `.gitignore`, `.pre-commit-config.yaml`, `.github/dependabot.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, `CLAUDE.md`, `.claude/settings.json` |
-| Seed | copier, once, for a missing file | Not overwritten. One exception: for a decisions folder other than `docs/decisions`, the template renders `_template.md` into that folder, and the logfire ADR for a client project. On an update, these files can end in a reported conflict. A copy that you deleted is not recreated. Records that you wrote yourself are never touched. | `docs/scaffold/rules.project.md`, `.claude/rubric.project.md`, the decisions folder (`<decisions_dir>/**`), `docs/handovers/**`, `README.md`, `scrub_keys.txt`, `src/*/settings.py`, `tests/conftest.py`, `tests/test_logging_setup.py` |
+| Seed | copier, once, for a missing file | Not overwritten. One exception: for a decisions folder other than `docs/decisions`, the template renders `_template.md` into that folder, and the logfire ADR for a client project. On an update, these files can end in a reported conflict. A copy that you deleted is not recreated. Records that you wrote yourself are never touched. | `docs/scaffold/rules.project.md`, `docs/scaffold/slim-paths.lines`, `.claude/rubric.project.md`, the decisions folder (`<decisions_dir>/**`), `docs/handovers/**`, `README.md`, `scrub_keys.txt`, `src/*/settings.py`, `tests/conftest.py`, `tests/test_logging_setup.py` |
 | Framework | `scaffold.py` (adopt, `update --add-pack`, `update --answers`, the pack bootstrap) or the v0.2.1 migration | Created once, never rendered. A pack migration can bump the pinned dev tools in `pyproject.toml` and `uv.lock` (`bump_tools.py` for ty and ruff), and it never lowers a version. | `.scaffold/guard.baseline`, `<decisions_dir>/NNNN-adopt-project-scaffold.md`, `<decisions_dir>/NNNN-scaffold-migration-record.md`, `<decisions_dir>/NNNN-scaffold-add-pack-<pack>.md`, `<decisions_dir>/NNNN-scaffold-warehouse-egress.md` (written only with the billed tier of the dbt pack), `<decisions_dir>/NNNN-scaffold-fabric-ci-risk.md` (written only with the billed tier on Fabric), `<decisions_dir>/NNNN-scaffold-platform-egress.md` (written only with dbt platform orchestration) (these six records sit in the seed folder of the decisions, the only paths in two classes), `pyproject.toml`, `uv.lock`, `.python-version`, `src/*/__init__.py`, and for the dbt pack `dbt-bouncer.yml`, `.sqlfluff` and `.dbt-bouncer-baseline.json` in each dbt project (a team file at these paths stays the team's) |
 | Local | the plugin (`scaffold.py personal-skill`) | Written again by `/scaffold:update-project`. Git ignores it. | `.claude/skills/isolated-review-personal/**` |
 
@@ -530,13 +546,14 @@ To change the behavior of the scaffold, use an extension point:
 | Make targets | Your own `Makefile`, above the scaffold block. |
 | Rules and deliberate omissions | `docs/scaffold/rules.project.md` |
 | Review rubric | `.claude/rubric.project.md` |
+| Which code needs mutation evidence | `docs/scaffold/slim-paths.lines` |
 | Python settings | `src/<pkg>/settings.py`. See [docs/packs/python.md](docs/packs/python.md). |
 
 ## Add-a-pack checklist
 
 1. Create `template/packs/<name>/` with the files that the contract test requires:
    - `pack.yml` and `questions.yml`
-   - the thirteen fragments that the core files include for each selected pack: `make.mk.jinja`, `precommit.yml.jinja`, `ci-setup.yml.jinja`, `constitution-rules.md.jinja`, `constitution-omissions.md.jinja`, `doctrine.md.jinja`, `dependabot.yml.jinja` (ecosystem entries only, because `github-actions` and `pre-commit` belong to the core block), `gitignore.lines`, `guard-evidence.lines` (the pack's test id lines), `guard-exempt.lines`, `guard-suppressions.lines`, `secret-scan-skip.lines` (the generated folders that the secret scan skips) and `rubric.md`
+   - the fourteen fragments that the core files include for each selected pack: `make.mk.jinja`, `precommit.yml.jinja`, `ci-setup.yml.jinja`, `constitution-rules.md.jinja`, `constitution-omissions.md.jinja`, `doctrine.md.jinja`, `dependabot.yml.jinja` (ecosystem entries only, because `github-actions` and `pre-commit` belong to the core block), `gitignore.lines`, `guard-evidence.lines` (the pack's test id lines), `guard-exempt.lines`, `guard-suppressions.lines`, `guard-test-paths.lines` (the pack's test paths), `secret-scan-skip.lines` (the generated folders that the secret scan skips) and `rubric.md`
 
    By convention, an included fragment ends without a trailing newline.
 2. Name the pack's make targets `scaffold-<name>-<gate>`. Add each gate to its `SCAFFOLD_*_TARGETS` list in `make.mk.jinja`, for example `SCAFFOLD_LINT_TARGETS += scaffold-<name>-lint`. The first recipe line of each real gate is `@uv run --script scripts/scaffold/inputs.py <label> <pathspec>...`. If the pack cannot fill a gate, put the gate under `gates_na` in `pack.yml`, as `<gate>: {reason, trigger}`. Never write a `-na` target by hand.

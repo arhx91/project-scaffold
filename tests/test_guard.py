@@ -1616,3 +1616,236 @@ def test_template_python_carries_no_suppression_without_why_and_until():
         if rule.match.search(line) and not (rule.unless and rule.unless.search(line))
     ]
     assert hits == []
+
+
+# Slim paths (v0.9.0 Task 1): the guard reads docs/scaffold/slim-paths.lines and prints the tier of the change.
+SLIM = Path("docs/scaffold/slim-paths.lines")
+
+
+def _slim(proj: Path, text: str) -> None:
+    (proj / SLIM).write_text(text)
+
+
+def _on_feature(proj: Path) -> str:
+    """Commit the working tree as `main` and check out `feature` at the same commit. Returns the base commit."""
+    subprocess.run(
+        ["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=proj, check=True
+    )
+    _commit(proj, "base")
+    subprocess.run([*G, "checkout", "-qb", "feature"], cwd=proj, check=True)
+    return _head(proj)
+
+
+def _write(proj: Path, *rels: str) -> None:
+    for rel in rels:
+        (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+        (proj / rel).write_text("x = 1\n")
+
+
+def _tier(proj: Path, base: str | None) -> tuple[list[str], list[str]]:
+    return load(proj).tier_status(proj, base, "main")
+
+
+def test_parse_slim_reads_pattern_and_reason(proj):
+    entries, errors = load(proj).parse_slim("# c\n\ndocs/**   why: prose\n")
+    assert errors == [] and [(e.line, e.pattern, e.why) for e in entries] == [
+        (3, "docs/**", "prose")
+    ]
+
+
+def test_slim_line_without_why_is_an_error(proj):
+    _, errors = load(proj).parse_slim("docs/**\n")
+    assert errors == ["slim-paths.lines:1: add why: <reason> after the pattern"]
+
+
+def test_slim_pattern_with_a_space_names_the_cause(proj):
+    # the split at the first whitespace cuts "My Docs/**" in two, so the why: sits later in the line
+    entries, errors = load(proj).parse_slim("My Docs/**  why: prose\n")
+    assert entries == []
+    assert errors == [
+        "slim-paths.lines:1: a pattern cannot hold a space; write ? for it, for example My?Docs/**"
+    ]
+
+
+def test_slim_line_with_empty_why_is_an_error(proj):
+    _, errors = load(proj).parse_slim("docs/**  why:\n")
+    assert errors == [
+        "slim-paths.lines:1: the why: is empty; say why this code is low-risk"
+    ]
+
+
+def test_slim_file_with_crlf_parses(proj):
+    entries, errors = load(proj).parse_slim("docs/**  why: prose  \r\n")
+    assert errors == [] and entries[0].why == "prose"
+
+
+def test_slim_pattern_with_magic_is_an_error(proj):
+    # a leading ':' is pathspec magic: under :(glob) it matches nothing and git exits 0 (probe 2026-12-11)
+    _slim(proj, ":(icase)DOCS/**  why: x\n")
+    errors, _ = load(proj).tier_status(proj, None, None)
+    assert errors == [
+        "slim-paths.lines:1: a pattern cannot start with ':' (git pathspec magic)"
+    ]
+
+
+def test_slim_pattern_matching_every_file_is_an_error(proj):
+    _slim(proj, "**  why: everything\n")
+    errors, _ = load(proj).tier_status(proj, None, None)
+    assert (
+        "slim-paths.lines:1: ** matches every file; list the low-risk folders instead"
+        in errors
+    )
+
+
+def test_slim_folder_pattern_covers_its_files(proj):
+    _slim(proj, "docs/  why: prose\n")
+    base = _on_feature(proj)
+    _write(proj, "docs/scaffold/x.md")
+    errors, lines = _tier(proj, base)
+    assert errors == [] and lines[0] == "tier: 1 slim, 0 full, 0 test"
+
+
+def test_tier_counts_slim_test_and_full(proj):
+    # the base holds the entry: a change that adds it would also move the existing docs to slim (a move note)
+    _slim(proj, "docs/**  why: prose\n")
+    base = _on_feature(proj)
+    _write(proj, "docs/a.md", "tests/test_a.py", "src/x.py")
+    errors, lines = _tier(proj, base)
+    assert errors == [] and lines[0] == "tier: 1 slim, 1 full, 1 test"
+
+
+def test_a_test_path_listed_as_slim_counts_as_test(proj):
+    _slim(proj, "tests/**  why: tests are the evidence\n")
+    base = _on_feature(proj)
+    _write(proj, "tests/test_a.py")
+    assert _tier(proj, base)[1][0] == "tier: 0 slim, 0 full, 1 test"
+
+
+def test_missing_slim_file_gives_all_full(proj):
+    (proj / SLIM).unlink(missing_ok=True)
+    base = _on_feature(proj)
+    _write(proj, "docs/a.md", "src/x.py")
+    errors, lines = _tier(proj, base)
+    assert errors == [] and lines[0] == "tier: 0 slim, 2 full, 0 test"
+
+
+def test_tier_without_base(proj):
+    g = load(proj)
+    assert (
+        g.tier_status(proj, None, None)[1][0] == "tier: not computed (no base branch)"
+    )
+    assert (
+        g.tier_status(proj, None, "main")[1][0]
+        == "tier: not computed (base branch not found)"
+    )
+
+
+def test_tier_without_merge_base(proj):
+    _on_feature(proj)
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    # a root commit that shares no history with HEAD
+    unrelated = subprocess.run(
+        [*G, "commit-tree", tree, "-m", "unrelated"],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert (
+        _tier(proj, unrelated)[1][0]
+        == "tier: not computed (no merge base with the base branch)"
+    )
+
+
+def test_entry_matching_no_file_gives_a_note(proj):
+    _slim(proj, "src/charts/**  why: plotting only\n")
+    base = _on_feature(proj)
+    errors, lines = _tier(proj, base)
+    assert errors == []
+    assert "tier note: slim-paths.lines:1 matches no file yet" in lines
+
+
+def test_new_entry_for_new_files_gives_no_move_note(proj):
+    _slim(proj, "# slim paths\n")
+    base = _on_feature(proj)
+    _slim(proj, "# slim paths\nsrc/charts/**  why: plotting only\n")
+    _write(proj, "src/charts/a.py")
+    errors, lines = _tier(proj, base)
+    # the slim file itself is full; the new chart file is slim, and it moves nothing that existed
+    assert errors == [] and lines[0] == "tier: 1 slim, 1 full, 0 test"
+
+
+@pytest.mark.parametrize(
+    ("files", "words"),
+    [(["a.py"], "1 existing file"), (["a.py", "b.py"], "2 existing files")],
+    ids=["one", "two"],
+)
+def test_new_entry_over_existing_files_gives_a_move_note(proj, files, words):
+    _slim(proj, "# slim paths\n")
+    _write(proj, *(f"src/charts/{f}" for f in files))
+    base = _on_feature(proj)
+    _slim(proj, "# slim paths\nsrc/charts/**  why: plotting only\n")
+    errors, lines = _tier(proj, base)
+    assert errors == []
+    assert lines[0].endswith(f"; slim-paths.lines moves {words} to slim")
+
+
+def test_tier_classifies_a_path_with_a_space(proj):
+    _slim(proj, "docs/**  why: prose\n")
+    base = _on_feature(proj)
+    _write(proj, "docs/a b.md")
+    assert _tier(proj, base)[1][0] == "tier: 1 slim, 0 full, 0 test"
+
+
+def test_empty_slim_file_keeps_guard_result(proj, monkeypatch, capsys):
+    # the plain guard run on a clean render passes as in v0.8.0, and prints the tier line after the evidence line
+    _slim(proj, "")
+    _on_feature(proj)
+    monkeypatch.chdir(proj)
+    assert load(proj).main(["--base-branch", "main"]) == 0
+    out = capsys.readouterr().out
+    assert "tier: 0 slim, 0 full, 0 test\n" in out
+    assert out.index("evidence: not checked") < out.index("tier:")
+
+
+def test_tier_mode_prints_only_the_tier(proj, monkeypatch, capsys):
+    _slim(proj, "docs/**  why: prose\n")
+    _on_feature(proj)
+    _write(proj, "docs/a.md")
+    monkeypatch.chdir(proj)
+    assert load(proj).main(["--tier", "--base-branch", "main"]) == 0
+    assert capsys.readouterr().out == "tier: 1 slim, 0 full, 0 test\n"
+
+
+def test_tier_mode_exits_0_with_a_file_error(proj, monkeypatch, capsys):
+    _slim(proj, "docs/**\n")
+    monkeypatch.chdir(proj)
+    assert load(proj).main(["--tier", "--base-branch", "main"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "tier: not computed (base branch not found)",
+        "GUARD: slim-paths.lines:1: add why: <reason> after the pattern",
+    ]
+
+
+def test_plain_guard_fails_on_a_slim_file_error(proj, monkeypatch, capsys):
+    _slim(proj, "docs/**\n")
+    monkeypatch.chdir(proj)
+    assert load(proj).main([]) == 1
+    assert (
+        "GUARD: slim-paths.lines:1: add why: <reason> after the pattern"
+        in capsys.readouterr().out
+    )
+
+
+def test_pattern_outside_the_repository_is_an_error(proj):
+    # '../x  why: y': git exits 128 (probe 2026-12-11)
+    _slim(proj, "../x  why: y\n")
+    errors, _ = load(proj).tier_status(proj, None, None)
+    assert errors[0].startswith("slim-paths.lines:1: git refuses the pattern ../x:")
+    assert errors[0].endswith("; write a path inside the repository")

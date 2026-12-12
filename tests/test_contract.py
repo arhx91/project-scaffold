@@ -70,6 +70,16 @@ def test_ownership_invariant():
     assert _skip_if_exists_union() == set(own["seed"])
 
 
+@pytest.mark.parametrize("answers", [{}, DBT_ANSWERS], ids=["python", "dbt"])
+def test_slim_paths_seed_renders_comments_only(tmp_path, answers):
+    """Slim paths: the seed lists no pattern, so a fresh project keeps the full rules everywhere. The text is the
+    same for every pack (the pack examples live in docs/scaffold/testing.md)."""
+    p = render(tmp_path / "p", **answers)
+    lines = (p / "docs/scaffold/slim-paths.lines").read_text().splitlines()
+    assert lines and all(not ln.strip() or ln.startswith("#") for ln in lines)
+    assert any("**/*.md" in ln for ln in lines)  # the header shows the any-depth form
+
+
 def test_skip_if_exists_rendered_without_answers_stays_narrow(tmp_path):
     """Critical (Task 15 e2e): copier 9.18.2 (unchanged in 9.19.1) caches Worker.match_skip on its first call, which in an update can
     come before the answers load (files_removed, _main.py:1455). A templated pattern then renders with no
@@ -324,6 +334,7 @@ INCLUDED = {
     "guard-evidence.lines",
     "guard-exempt.lines",
     "guard-suppressions.lines",
+    "guard-test-paths.lines",
     "secret-scan-skip.lines",
     "rubric.md",
 }
@@ -609,6 +620,42 @@ def test_reviewer_stop_keys_on_the_review_diff_output():
     assert "the input's first line" not in agent
 
 
+def test_rules_texts_name_slim_paths(tmp_path):
+    p = render(tmp_path / "p", sync=True, pr_template_block=True)
+    assert (
+        "- [ ] Mutation evidence attached for every new or changed test of code outside the slim paths"
+        " (what was broken, the red output)"
+    ) in (p / ".github/PULL_REQUEST_TEMPLATE.md").read_text()
+    assert (
+        "- Tests carry mutation evidence that is plausible against the diff, except for code in slim paths."
+        in (p / ".claude/rubric.project.md").read_text()
+    )
+    assert (
+        "Code in the slim paths of `docs/scaffold/slim-paths.lines` needs none."
+        in (p / "docs/scaffold/constitution.md").read_text()
+    )
+    assert "**Slim paths.**" in (p / "docs/scaffold/testing.md").read_text()
+    assert "slim-paths.lines" in (p / "CLAUDE.md").read_text()
+    assert "full class" in (p / ".claude/agents/scaffold-reviewer.md").read_text()
+
+
+def test_pack_doctrine_names_slim_path_candidates(tmp_path):
+    """Slim paths: each pack's doctrine gives its candidates. The dbt line names the analyses folder of every dbt
+    project, so a second project gets its own path."""
+    py = (render(tmp_path / "py") / "docs/scaffold/testing.md").read_text()
+    assert "for example `src/demo_proj/charts/**  why: presentation only`" in py
+    dbt = (
+        render(tmp_path / "dbt", **{**DBT_ANSWERS, "dbt_projects": [".", "marts/core"]})
+        / "docs/scaffold/testing.md"
+    ).read_text()
+    assert (
+        "- A model computes figures, so models keep the full rules. The `analyses/**` folder of a dbt project is a"
+        " slim-path candidate: `analyses/**`, `marts/core/analyses/**`."
+    ) in dbt
+    # each pack shows only its own candidates
+    assert "charts/**" not in dbt and "analyses/**" not in py
+
+
 def _block_entries(p, source: str) -> list[dict]:
     sb = load_module(p / "scripts/scaffold/sync_blocks.py", "sb_contract")
     parts = sb.parse_source((p / sb.BLOCKS / (source + sb.SUFFIX)).read_text(), source)
@@ -783,6 +830,32 @@ def test_adopt_skill_previews_before_it_writes():
     )  # the plan is shown and approved before anything is written (spec §1.6 step 1)
     assert "scaffold.py detect --dest ." in text and "make scaffold-hooks" in text
     assert "Never commit" in text and "`packs` is `[]`" in text
+
+
+def _skill_step(text, number):
+    """The text of one numbered top-level step of a skill, up to the next step."""
+    start = text.index(f"\n{number}. ")
+    end = text.find(f"\n{number + 1}. ", start)
+    return text[start : end if end != -1 else len(text)]
+
+
+def test_skills_offer_slim_paths():
+    entry = "`<pattern>  why: <reason>`"
+    for skill in ("skills/new-project/SKILL.md", "skills/adopt/SKILL.md"):
+        text = (REPO / skill).read_text()
+        assert "docs/scaffold/slim-paths.lines" in text and "why:" in text
+    # new: the question comes after the render, so it sits in step 3 with the write
+    new_step3 = _skill_step((REPO / "skills/new-project/SKILL.md").read_text(), 3)
+    assert "`docs/scaffold/slim-paths.lines` (optional)" in new_step3
+    assert entry in new_step3
+    # adopt: ask in step 3, say the preview omits them in step 5, write after copier in step 7
+    adopt = (REPO / "skills/adopt/SKILL.md").read_text()
+    adopt_step3 = _skill_step(adopt, 3)
+    assert "Propose entries from the existing top-level folders" in adopt_step3
+    assert "The preview does not show slim paths" in _skill_step(adopt, 5)
+    adopt_step7 = _skill_step(adopt, 7)
+    assert "`docs/scaffold/slim-paths.lines`: add each slim path" in adopt_step7
+    assert entry in adopt_step7
 
 
 def test_skills_use_the_scaffold_targets():

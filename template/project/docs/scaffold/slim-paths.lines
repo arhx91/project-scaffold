@@ -1,0 +1,6 @@
+# Slim paths: code in these paths needs no mutation evidence (docs/scaffold/testing.md, "Slim paths").
+# The gates and the review still apply. Code that no line names keeps the full rules.
+# One entry per line: a pattern, whitespace, then why: <reason>. A pattern is a git glob from the repository root.
+# * stays inside one folder and ** crosses folders: *.md matches the root only, **/*.md matches at any depth.
+# A folder name such as docs/ covers every file in it. The examples for your packs are in docs/scaffold/testing.md.
+# Example: docs/**  why: prose, no code
