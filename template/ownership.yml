@@ -33,6 +33,7 @@ managed:      # written only by scripts/scaffold/sync_blocks.py; only the scaffo
 seed:         # rendered once if missing (copier _skip_if_exists); never merged
   - docs/scaffold/rules.project.md
   - docs/scaffold/slim-paths.lines
+  - docs/scaffold/mutate-runner.lines
   - .claude/rubric.project.md
   - "{{ decisions_dir | default('docs/decisions', true) }}/**"
   - docs/handovers/**

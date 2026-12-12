@@ -1,6 +1,7 @@
 """dbt_gates.py without network: a fake runner stands in for uvx. The real tools run in tests/e2e/test_dbt_gates.py."""
 
 import json
+import shlex
 import subprocess
 import tomllib
 
@@ -1710,3 +1711,541 @@ def test_lock_reader_agrees_with_scaffold_detect(repo):
     assert found == P_DBT
     for name, version in found.items():
         assert SCAFFOLD._locked(repo, name) == [("uv.lock", version)], name
+
+
+# --- mutate-run: the dbt runner of make scaffold-mutate (mutation helper Task 7) ---
+# The canned events and run results keep the shape of the Task 1 probe (dbt-core 1.12.7 and dbt-oss 2.0.11): the
+# status comes from the LogTestResult (Q007) events of the JSON log, the message from target/run_results.json.
+
+PAID = "unit_test.probe.order_status.order_status_paid"
+OPEN = "unit_test.probe.order_status.order_status_open"
+NOT_NULL = "test.probe.not_null_order_status_order_id.d9c262d8f1"
+ROWS = "test.probe.rows_exist_order_status.0a1b2c3d4e"
+SKIP = "test.probe.unique_order_status_order_id.5f6a7b8c9d"
+V1_DIFF = "\n\nactual differs from expected:\n\n@@,order_id,status\r\n→ ,1       ,paid→open\r\n\n"
+V1_BAD_SQL = (
+    "Runtime Error in unit_test order_status_open (models/schema.yml)\n  An error occurred during execution of unit"
+    " test 'order_status_open'.\n   Runtime Error\n    Parser Error: syntax error at or near \")\""
+)
+V1_NO_PARENT = (
+    "Compilation Error in model stg_orders (models/schema.yml)\n  Not able to get columns for unit test"
+    ' \'stg_orders\' from relation "probe"."main"."stg_orders" because the relation doesn\'t exist'
+)
+V2_NO_PARENT = (
+    "Remote database error while fetching schema for unit test upstream relation from `given`"
+    ' \'"probe"."main"."stg_orders"\''
+)
+V2_FAILED = "test failed (dbt-oss records no row diff; see logs/dbt.log)"
+
+
+def _q007(uid: str, status: str) -> str:
+    return json.dumps(
+        {
+            "info": {
+                "name": "LogTestResult",
+                "code": "Q007",
+                "level": "info",
+                "msg": f"{status} {uid}",
+            },
+            "data": {"node_info": {"unique_id": uid}, "status": status},
+        }
+    )
+
+
+class DbtTest:
+    """A fake dbt run: `dbt test` prints canned Q007 events (with uv's own lines around them) and writes a canned
+    target/run_results.json. `results` maps unique_id to (event status, run results status, message);
+    event status None means no event for that node."""
+
+    def __init__(self, results, code=1, extra=""):
+        self.results, self.code, self.extra, self.calls = results, code, extra, []
+
+    def __call__(self, argv, cwd, env):
+        self.calls.append((argv, cwd, env))
+        rows = [
+            {"unique_id": u, "status": s, "message": m}
+            for u, (_, s, m) in self.results.items()
+        ]
+        (cwd / "target").mkdir(parents=True, exist_ok=True)
+        (cwd / "target/run_results.json").write_text(
+            json.dumps({"metadata": {"dbt_schema_version": "x"}, "results": rows})
+        )
+        events = [_q007(u, e) for u, (e, _, _) in self.results.items() if e]
+        out = "\n".join(["Installed 40 packages in 50ms", *events, self.extra])
+        return subprocess.CompletedProcess(argv, self.code, out, "")
+
+
+def _probe(repo, path=".", **kw):
+    project(repo, path, "probe", **kw)
+    return gates(repo)
+
+
+def test_mutate_run_prints_one_line_per_result(repo, capsys):
+    g = _probe(repo)
+    fake = DbtTest(
+        {
+            PAID: ("pass", "pass", None),
+            OPEN: ("fail", "fail", V1_DIFF),
+            NOT_NULL: ("error", "error", V1_BAD_SQL),
+            ROWS: ("warn", "warn", "Got 0 results, configured to warn if = 0"),
+            # the probe saw skipped only in dbt build; the event pins that a skipped status prints no line
+            SKIP: ("skipped", "skipped", None),
+        }
+    )
+    names = [
+        "order_status_paid",
+        "order_status_open",
+        "not_null_order_status_order_id",
+        "rows_exist_order_status",
+        "unique_order_status_order_id",
+        "no_such_test",
+    ]
+    cfg = _cfg(g, ["."])
+    assert (
+        g.mutate_run(repo, cfg, "models/order_status.sql", names, False, None, run=fake)
+        == []
+    )
+    assert capsys.readouterr().out.splitlines() == [
+        "PASSED order_status_paid",
+        "FAILED order_status_open - actual differs from expected: @@,order_id,status → ,1 ,paid→open",
+        (
+            "ERROR not_null_order_status_order_id - Runtime Error in unit_test order_status_open (models/schema.yml)"
+            " An error occurred during execution of unit test 'order_status_open'. Runtime Error"
+            ' Parser Error: syntax error at or near ")"'
+        ),
+        "FAILED rows_exist_order_status - warn: Got 0 results, configured to warn if = 0",
+    ]
+    ((argv, cwd, env),) = fake.calls
+    assert argv == [
+        *g.dbt_argv(cfg, False),
+        "--log-format",
+        "json",
+        "test",
+        "--select",
+        *names,
+    ]
+    assert cwd == repo
+    # dbt's partial parse stays on, and dbt finds the team's own profile
+    assert "DBT_PARTIAL_PARSE" not in env and "--profiles-dir" not in argv
+    assert env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
+
+
+def test_mutate_run_reads_a_v2_oss_failure_from_the_log(repo, capsys):
+    """dbt-oss writes a failing unit test as status error, message Error, in run_results.json: the event says fail."""
+    g = _probe(repo)
+    fake = DbtTest({PAID: ("fail", "error", "Error"), OPEN: ("pass", "pass", "Pass")})
+    cfg = _cfg(g, ["."], engine="v2-oss", dbt_version="2.0.11", adapter_version="")
+    ids = ["order_status_paid", "order_status_open"]
+    assert (
+        g.mutate_run(repo, cfg, "models/order_status.sql", ids, False, None, run=fake)
+        == []
+    )
+    assert capsys.readouterr().out.splitlines() == [
+        f"FAILED order_status_paid - {V2_FAILED}",
+        "PASSED order_status_open",
+    ]
+
+
+def test_mutate_run_full_selects_the_unit_tests_and_prints_their_names(repo, capsys):
+    g = _probe(repo)
+    fake = DbtTest({PAID: ("fail", "fail", V1_DIFF), OPEN: ("pass", "pass", None)})
+    cfg = _cfg(g, ["."])
+    assert (
+        g.mutate_run(repo, cfg, "models/order_status.sql", [], True, None, run=fake)
+        == []
+    )
+    out = capsys.readouterr().out.splitlines()
+    assert [ln.split(" - ")[0] for ln in out] == [
+        "FAILED order_status_paid",
+        "PASSED order_status_open",
+    ]
+    ((argv, _, _),) = fake.calls
+    assert argv[-2:] == ["--select", "test_type:unit"]
+
+
+def test_mutate_run_reads_no_stale_run_results(repo, capsys):
+    """A run_results.json of an earlier run is not this run's: its message would explain another failure."""
+    g = _probe(repo)
+    (repo / "target").mkdir()
+    old = {"results": [{"unique_id": PAID, "status": "fail", "message": "an old diff"}]}
+    (repo / "target/run_results.json").write_text(json.dumps(old))
+
+    def no_results(argv, cwd, env):
+        return subprocess.CompletedProcess(argv, 1, _q007(PAID, "error"), "")
+
+    cfg = _cfg(g, ["."])
+    ids = ["order_status_paid"]
+    assert (
+        g.mutate_run(
+            repo, cfg, "models/order_status.sql", ids, False, None, run=no_results
+        )
+        == []
+    )
+    assert capsys.readouterr().out.splitlines() == ["ERROR order_status_paid"]
+
+
+@pytest.mark.parametrize(
+    ("engine", "message"), [("v1", V1_NO_PARENT), ("v2-oss", V2_NO_PARENT)]
+)
+@pytest.mark.parametrize("target", [None, "dev"])
+def test_mutate_run_prints_the_parents_hint_after_a_missing_parent(
+    repo, capsys, engine, message, target
+):
+    g = _probe(repo, "dbt")
+    kw = (
+        {"engine": engine, "dbt_version": "2.0.11", "adapter_version": ""}
+        if engine == "v2-oss"
+        else {}
+    )
+    cfg = _cfg(g, ["dbt"], **kw)
+    # 20 results after the errors: the core shows the last 15 output lines, and the hint must be among them
+    more = {
+        f"test.probe.extra_{i}.0a1b2c3d4e": ("pass", "pass", None) for i in range(20)
+    }
+    fake = DbtTest(
+        {
+            OPEN: ("error", "error", message),
+            PAID: ("error", "error", message),
+            NOT_NULL: ("error", "error", message),  # a data test needs no hint
+            **more,
+        }
+    )
+    extra = [f"extra_{i}" for i in range(20)]
+    ids = [
+        "order_status_open",
+        "order_status_paid",
+        "not_null_order_status_order_id",
+        *extra,
+    ]
+    assert (
+        g.mutate_run(
+            repo, cfg, "dbt/models/order_status.sql", ids, False, target, run=fake
+        )
+        == []
+    )
+    out = capsys.readouterr().out.splitlines()
+    dbt = shlex.join(g.dbt_argv(cfg, False))
+    # the target right after the verb: a command cut before its end still builds in the target
+    flag = f" --target {target}" if target else ""
+    hint = (
+        "hint: if the parents of order_status are missing in the target, build them empty: cd dbt && "
+        f'{dbt} build{flag} --select "+order_status" --exclude order_status --empty --resource-type seed'
+        " --resource-type model"
+    )
+    # one hint per model, after every result line, and no line the result regex reads
+    assert [ln.split(" - ")[0] for ln in out] == [
+        "ERROR order_status_open",
+        "ERROR order_status_paid",
+        "ERROR not_null_order_status_order_id",
+        *[f"PASSED {e}" for e in extra],
+        hint,
+    ]
+    assert fake.calls[0][1] == repo / "dbt"
+
+
+def test_mutate_run_prints_no_hint_after_another_error(repo, capsys):
+    g = _probe(repo)
+    fake = DbtTest({OPEN: ("error", "error", V1_BAD_SQL)})
+    cfg = _cfg(g, ["."])
+    assert (
+        g.mutate_run(
+            repo,
+            cfg,
+            "models/order_status.sql",
+            ["order_status_open"],
+            False,
+            None,
+            run=fake,
+        )
+        == []
+    )
+    assert not any(
+        ln.startswith("hint:") for ln in capsys.readouterr().out.splitlines()
+    )
+
+
+def test_mutate_run_hint_for_a_v1_mesh_project_names_the_resolver(repo, capsys):
+    project(repo, "mkt", "mkt", upstream=["core_platform"])
+    (repo / "mkt/dbt_loom.config.yml").write_text("manifests: []\n")
+    g = gates(repo)
+    cfg = _cfg(g, ["mkt"])
+    fake = DbtTest({OPEN: ("error", "error", V1_NO_PARENT)})
+    ids = ["order_status_open"]
+    assert g.mutate_run(repo, cfg, "mkt/models/m.sql", ids, False, None, run=fake) == []
+    hint = capsys.readouterr().out.splitlines()[-1]
+    loom = shlex.quote(str((repo / "mkt/dbt_loom.config.yml").resolve()))
+    dbt = shlex.join(g.dbt_argv(cfg, True))
+    assert "dbt-loom==0.9.6" in dbt
+    assert hint.startswith(
+        "hint: if the parents of order_status are missing in the target, build them empty:"
+        f" cd mkt && DBT_LOOM_CONFIG={loom} {dbt} build --select"
+    ), hint
+
+
+@pytest.mark.parametrize("where", ["env", "dbt_project"])
+def test_mutate_run_deletes_and_reads_run_results_in_the_target_path(
+    repo, monkeypatch, capsys, where
+):
+    """dbt writes run_results.json to DBT_TARGET_PATH, else to target-path of dbt_project.yml."""
+    g = _probe(repo)
+    monkeypatch.delenv("DBT_TARGET_PATH", raising=False)
+    if where == "env":
+        monkeypatch.setenv("DBT_TARGET_PATH", "out_env")
+        folder = repo / "out_env"
+    else:
+        (repo / "dbt_project.yml").write_text(
+            yaml.safe_dump(
+                {"name": "probe", "profile": "probe", "target-path": "out_yml"}
+            )
+        )
+        folder = repo / "out_yml"
+    folder.mkdir()
+    stale = {
+        "results": [{"unique_id": PAID, "status": "fail", "message": "an old diff"}]
+    }
+    (folder / "run_results.json").write_text(json.dumps(stale))
+    seen = []
+
+    def run(argv, cwd, env):
+        seen.append((folder / "run_results.json").exists())  # deleted before dbt runs
+        fresh = {
+            "results": [{"unique_id": PAID, "status": "fail", "message": "this run"}]
+        }
+        (folder / "run_results.json").write_text(json.dumps(fresh))
+        return subprocess.CompletedProcess(argv, 1, _q007(PAID, "fail"), "")
+
+    cfg = _cfg(g, ["."])
+    ids = ["order_status_paid"]
+    assert (
+        g.mutate_run(repo, cfg, "models/order_status.sql", ids, False, None, run=run)
+        == []
+    )
+    assert seen == [False]
+    assert capsys.readouterr().out.splitlines() == [
+        "FAILED order_status_paid - this run"
+    ]
+
+
+def test_a_uv_lock_hint_reaches_the_core_whole(repo, capsys):
+    """Hardening 45: a uv.lock that pins dbt adds --with extras, so the hint passes the core's 300-character cut.
+    The core's _tail keeps a hint line whole and shows it even after 20 more lines."""
+    g, cfg = _locked_cfg(repo)
+    assert cfg.extra_with  # presence: the lock adds --with extras
+    fake = DbtTest({OPEN: ("error", "error", V1_NO_PARENT)})
+    ids = ["order_status_open"]
+    assert (
+        g.mutate_run(repo, cfg, "models/order_status.sql", ids, False, "ci", run=fake)
+        == []
+    )
+    out = capsys.readouterr().out
+    (hint,) = [ln for ln in out.splitlines() if ln.startswith("hint:")]
+    assert len(hint) > 300 and hint.endswith("--resource-type model"), hint
+    mutate = load_module(
+        REPO / "template/project/scripts/scaffold/mutate.py", "mutate_for_dbt_hint"
+    )
+    filler = "\n".join(f"uv: line {i}" for i in range(20))
+    assert f"  {hint}" in mutate._tail(f"{out}{filler}\n")
+
+
+def test_mutate_run_passes_the_target_only_when_set(repo):
+    g = _probe(repo)
+    cfg = _cfg(g, ["."])
+    for target, tail in (
+        (None, ["--select", "t"]),
+        ("prod_like", ["--select", "t", "--target", "prod_like"]),
+    ):
+        fake = DbtTest({})
+        g.mutate_run(repo, cfg, "models/m.sql", ["t"], False, target, run=fake)
+        ((argv, _, _),) = fake.calls
+        assert argv[-len(tail) :] == tail and argv.count("--target") == (
+            1 if target else 0
+        ), argv
+
+
+def test_mutate_run_outside_any_project_is_an_error(repo):
+    g = _probe(repo, "dbt")
+    fake = DbtTest({})
+    errors = g.mutate_run(
+        repo, _cfg(g, ["dbt"]), "src/calc.sql", ["t"], False, None, run=fake
+    )
+    refusal = (
+        "src/calc.sql is in no dbt project of scripts/scaffold/dbt.yml; name a file inside a dbt project, or add a"
+        " runner line for these ids to docs/scaffold/mutate-runner.lines"
+    )
+    assert errors == [refusal]
+    assert fake.calls == []
+
+
+def test_mutate_run_names_a_dbt_run_that_ran_no_test(repo):
+    """dbt stops before any test (a compile error of the project): the error carries dbt's last lines."""
+    g = _probe(repo)
+    fake = DbtTest({}, code=2, extra="Compilation Error in model order_status")
+    errors = g.mutate_run(
+        repo, _cfg(g, ["."]), "models/order_status.sql", ["t"], False, None, run=fake
+    )
+    assert len(errors) == 1 and errors[0].startswith(
+        ".: dbt test ran no test (exit 2): "
+    ), errors
+    assert "Compilation Error in model order_status" in errors[0]
+
+
+def test_mutate_run_with_every_name_unknown_prints_nothing(repo, capsys):
+    g = _probe(repo)
+    fake = DbtTest({}, code=0)
+    assert (
+        g.mutate_run(
+            repo,
+            _cfg(g, ["."]),
+            "models/m.sql",
+            ["no_such_test"],
+            False,
+            None,
+            run=fake,
+        )
+        == []
+    )
+    assert capsys.readouterr().out == ""
+
+
+def test_mutate_run_on_v2_oss_refuses_a_mesh_project(repo):
+    project(repo, "mkt", "mkt", upstream=["core_platform"])
+    (repo / "mkt/dbt_loom.config.yml").write_text("manifests: []\n")
+    g = gates(repo)
+    fake = DbtTest({})
+    errors = g.mutate_run(
+        repo,
+        _cfg(g, ["mkt"], engine="v2-oss"),
+        "mkt/models/m.sql",
+        ["t"],
+        False,
+        None,
+        run=fake,
+    )
+    # the message of parse(), unchanged
+    assert errors == [
+        "mkt: engine v2-oss cannot resolve cross-project refs (dbt-loom runs on v1 only): depends on core_platform"
+    ]
+    assert fake.calls == []
+
+
+def test_mutate_run_on_a_v1_mesh_project_runs_dbt_loom(repo, capsys):
+    project(repo, "mkt", "mkt", upstream=["core_platform"])
+    (repo / "mkt/dbt_loom.config.yml").write_text("manifests: []\n")
+    g = gates(repo)
+    fake = DbtTest({PAID: ("pass", "pass", None)})
+    cfg = _cfg(g, ["mkt"])
+    ids = ["order_status_paid"]
+    assert g.mutate_run(repo, cfg, "mkt/models/m.sql", ids, False, None, run=fake) == []
+    ((argv, _, env),) = fake.calls
+    assert argv[: len(g.dbt_argv(cfg, True))] == g.dbt_argv(cfg, True)
+    assert env["DBT_LOOM_CONFIG"] == str((repo / "mkt/dbt_loom.config.yml").resolve())
+
+
+def test_parse_messages_are_unchanged_after_the_mesh_env_extract(repo):
+    """mesh_env holds the mesh part of parse(); parse adds PARSE_ENV itself, and its messages stay as they were."""
+    project(repo, "core", "core")
+    project(repo, "mkt", "mkt", upstream=["core_platform"])
+    project(repo, "two", "two", upstream=["a", "b"])
+    g = gates(repo)
+    v1 = _cfg(g, ["core", "mkt", "two"])
+    assert g.mesh_env(repo, v1, "core") == (g.ENV, [])
+    assert g.mesh_env(repo, v1, "mkt") == (
+        {},
+        [
+            "mkt: depends on project core_platform but has no dbt_loom.config.yml (the mesh resolver)"
+        ],
+    )
+    assert g.mesh_env(repo, v1, "two")[1] == [
+        "two: depends on projects a, b but has no dbt_loom.config.yml (the mesh resolver)"
+    ]
+    (repo / "mkt/dbt_loom.config.yml").write_text("manifests: []\n")
+    env, errors = g.mesh_env(repo, v1, "mkt")
+    assert errors == [] and "DBT_PARTIAL_PARSE" not in env
+    assert env == {
+        **g.ENV,
+        "DBT_LOOM_CONFIG": str((repo / "mkt/dbt_loom.config.yml").resolve()),
+    }
+    fake = Fake()
+    assert g.typecheck(repo, _cfg(g, ["core", "mkt"]), run=fake) == []
+    ((argv, env),) = [
+        (a, e) for a, c, e in fake.calls if "parse" in a and c == repo / "mkt"
+    ]
+    assert env["DBT_PARTIAL_PARSE"] == "false" and env["DBT_LOOM_CONFIG"].endswith(
+        "mkt/dbt_loom.config.yml"
+    )
+    assert "dbt-loom==0.9.6" in argv
+
+
+def test_main_mutate_run_takes_the_target_from_the_environment(
+    repo, monkeypatch, capsys
+):
+    project(repo, ".", "jaffle")
+    _dbt_yml(repo)
+    monkeypatch.chdir(repo)
+    g = gates(repo)
+    seen = []
+
+    def spy(root, cfg, file, ids, full, target, run=None):
+        seen.append((file, ids, full, target))
+        return ["boom"] if ids == ["fail"] else []
+
+    monkeypatch.setattr(g, "mutate_run", spy)
+    monkeypatch.setenv("SCAFFOLD_MUTATE_DBT_TARGET", "")
+    assert g.main(["mutate-run", "--file", "models/m.sql", "a", "b"]) == 0
+    monkeypatch.setenv("SCAFFOLD_MUTATE_DBT_TARGET", "dev")
+    assert g.main(["mutate-run", "--file", "models/m.sql", "--full"]) == 0
+    assert g.main(["mutate-run", "--file", "models/m.sql", "fail"]) == 1
+    assert seen == [
+        ("models/m.sql", ["a", "b"], False, None),
+        ("models/m.sql", [], True, "dev"),
+        ("models/m.sql", ["fail"], False, "dev"),
+    ]
+    assert capsys.readouterr().out == "scaffold-dbt-mutate-run: boom\n"
+    for bad in (
+        ["mutate-run", "--file", "m.sql"],
+        ["mutate-run", "--file", "m.sql", "--full", "a"],
+    ):
+        with pytest.raises(SystemExit) as usage:
+            g.main(bad)
+        assert usage.value.code == 2
+
+
+DBT_RUNNER_ID = r"^(?!.*\.py(::|$))\S+$"
+DBT_NAMED = "uv run --python 3.12 --script scripts/scaffold/dbt_gates.py mutate-run --file {file} {ids}"
+DBT_FULL = "uv run --python 3.12 --script scripts/scaffold/dbt_gates.py mutate-run --file {file} --full"
+RESULT = r"^(?P<kind>PASSED|FAILED|ERROR) (?P<id>[^\s\[]+(?:\[.*?\])?)(?: - (?P<message>.*))?$"
+
+
+@pytest.mark.parametrize(
+    "packs", [["dbt"], ["python", "dbt"]], ids=["dbt", "python-dbt"]
+)
+def test_a_dbt_render_has_a_runner_line_that_owns_a_dbt_name(tmp_path, packs):
+    p = render(tmp_path / "p", sync=True, **{**DBT_ANSWERS, "packs": packs})
+    mutate = load_module(p / "scripts/scaffold/mutate.py", "mutate_for_dbt_runner")
+    owned = "scripts/scaffold/mutate-runner.lines"
+    lines, errors = mutate.parse_runner((p / owned).read_text(), owned)
+    assert errors == [] and len(lines) == len(packs)
+    line = mutate.owner(lines, "order_status_paid")
+    assert (line.pattern.pattern, line.named, line.full) == (
+        DBT_RUNNER_ID,
+        DBT_NAMED,
+        DBT_FULL,
+    )
+    assert line.result.pattern == RESULT
+    # the one result format: a dbt result line reads as the core reads every pack's lines
+    hit = line.result.search("FAILED order_status_paid - warn: Got 1 result")
+    assert (hit["kind"], hit["id"], hit["message"]) == (
+        "FAILED",
+        "order_status_paid",
+        "warn: Got 1 result",
+    )
+    assert (
+        line.result.search("hint: if the parents of order_status are missing") is None
+    )
+    if "python" in packs:
+        assert mutate.owner(lines, "tests/t.py::test_a").named.startswith(
+            "uv run --locked pytest"
+        )
+        assert mutate.owner(lines, "tests/t.py::test_a") is not line
+    else:
+        assert mutate.owner(lines, "tests/t.py::test_a") is None

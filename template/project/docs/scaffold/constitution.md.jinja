@@ -6,7 +6,7 @@ Every rule names what enforces it; `scripts/scaffold/guard.py` checks that each 
 
 ## Rules
 - **Nothing is done until `make scaffold-ci` is green on the final state.** A change that has not passed every gate is unproven. Enforced by: gate(make scaffold-ci).
-- **Every plan task names the mutation its test must be seen red against.** Code in the slim paths of `docs/scaffold/slim-paths.lines` needs none. A test never seen red proves nothing about the code. Enforced by: review.
+- **Every plan task names the mutation its test must be seen red against.** Code in the slim paths of `docs/scaffold/slim-paths.lines` needs none. The plan writes each break as a file, the old text, the new text and the tests it turns red. So `make scaffold-mutate` can run it, and a plan review checks the exact text. A test never seen red proves nothing about the code. Enforced by: review.
 - **Every absence assertion has a presence sibling.** "Not in the result" also passes when the feature is broken or the input is empty. Enforced by: review.
 - **Guard, parity and canary files are load-bearing; never delete one.** They have no feature, and they are what keeps the rest honest. Enforced by: review.
 - **Decisions go in `{{ decisions_dir }}/`; reversed decisions are marked superseded, never deleted.** The reason for a reversal is the most valuable part of the record. Enforced by: review.
@@ -22,7 +22,7 @@ Every rule names what enforces it; `scripts/scaffold/guard.py` checks that each 
 
 ## Deliberate omissions
 - **No coverage gate.** A line that ran is not a line that was checked; mutation evidence does that work. Trigger to revisit: a team that cannot review mutation evidence.
-- **No mutation-testing tool.** Mutation is performed and recorded per task. Trigger: a codebase where manual mutation stops scaling.
+- **No tool that generates breaks.** `make scaffold-mutate` runs the breaks that a plan names. Trigger to revisit: a team that wants generated mutants as a report.
 - **No multi-agent audit (`/sweep`).** Separate sub-project. Trigger: a milestone such as handover or go-live.
 {{- omissions(packs) }}
 {%- for p in packs %}

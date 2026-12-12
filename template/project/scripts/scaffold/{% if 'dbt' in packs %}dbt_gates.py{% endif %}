@@ -7,7 +7,8 @@ and lint-files (the pre-commit entry). deps-upgrade is the weekly deps workflow'
 Each reads scripts/scaffold/dbt.yml (and the dbt versions of uv.lock, v0.8.0), runs the pinned tools through uvx, and
 prints every error as `scaffold-dbt-<gate>: <project>: <message>`. Exit 1 on any error. Under dbt platform
 orchestration, audit also runs dbt-jobs-as-code validate (v0.4.2). duckdb-version prints the DuckDB of the dbt env
-for the make line of the billed tier."""
+for the make line of the billed tier. mutate-run is the dbt runner of make scaffold-mutate: it prints one result line
+per test in the core's result format."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import importlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -483,28 +485,40 @@ def ensure_deps(
     return []
 
 
+def mesh_env(root: Path, cfg: Config, proj: str) -> tuple[dict[str, str], list[str]]:
+    """The env of a dbt run in the project: ENV, plus DBT_LOOM_CONFIG for a mesh project. dbt-loom reads that file to
+    resolve the upstream projects. Or the errors that stop a mesh project: engine v2-oss has no dbt-loom, and a mesh
+    project needs its resolver. PARSE_ENV is not here: parse adds it, and mutate-run keeps dbt's partial parse."""
+    d = root / proj
+    upstream = _upstream(d)
+    if upstream and cfg.engine == "v2-oss":
+        names = ", ".join(upstream)
+        return {}, [
+            f"{proj}: engine v2-oss cannot resolve cross-project refs (dbt-loom runs on v1 only): depends on {names}"
+        ]
+    env = dict(ENV)
+    if upstream:
+        resolver = d / LOOM_CONFIG
+        if not resolver.is_file():
+            noun = "project" if len(upstream) == 1 else "projects"
+            return {}, [f"{proj}: depends on {noun} {', '.join(upstream)} but has no {LOOM_CONFIG} (the mesh resolver)"]
+        env["DBT_LOOM_CONFIG"] = str(resolver.resolve())
+    return env, []
+
+
 def parse(root: Path, cfg: Config, proj: str, profiles: Path, run: Runner) -> list[str]:
     """dbt parse in the project folder: every ref and source resolves, in models and in tests (PARSE_FLAGS). A mesh
     project resolves its upstream projects through dbt-loom, which reads DBT_LOOM_CONFIG; its manifest paths resolve
     against the project folder (0005 P4)."""
     d = root / proj
-    env = {**ENV, **PARSE_ENV}
-    upstream = _upstream(d)
-    if upstream and cfg.engine == "v2-oss":
-        names = ", ".join(upstream)
-        return [
-            f"{proj}: engine v2-oss cannot resolve cross-project refs (dbt-loom runs on v1 only): depends on {names}"
-        ]
-    if upstream:
-        resolver = d / LOOM_CONFIG
-        if not resolver.is_file():
-            noun = "project" if len(upstream) == 1 else "projects"
-            return [f"{proj}: depends on {noun} {', '.join(upstream)} but has no {LOOM_CONFIG} (the mesh resolver)"]
-        env["DBT_LOOM_CONFIG"] = str(resolver.resolve())
+    env, errors = mesh_env(root, cfg, proj)
+    if errors:
+        return errors
+    env = {**env, **PARSE_ENV}
     errors = ensure_deps(root, cfg, proj, profiles, run)
     if errors:
         return errors
-    r = run([*dbt_argv(cfg, bool(upstream)), *PARSE_FLAGS, "parse", "--profiles-dir", str(profiles)], d, env)
+    r = run([*dbt_argv(cfg, _mesh(root, proj)), *PARSE_FLAGS, "parse", "--profiles-dir", str(profiles)], d, env)
     if r.returncode:
         if clash := _resolution_error(cfg, r):
             return [f"{proj}: {clash}"]
@@ -924,6 +938,131 @@ def deps_upgrade(root: Path, cfg: Config, report: Path, run: Runner = RUN) -> li
     return errors
 
 
+# --- mutate-run: the dbt runner of make scaffold-mutate (scripts/scaffold/mutate-runner.lines) ---
+# Mutation helper probe, 2026-12-12 (dbt-core 1.12.7, dbt-oss 2.0.11): dbt-oss writes a failed unit test as status
+# error, message "Error", in run_results.json. So the status of each test comes from its LogTestResult event (Q007) in
+# the JSON log, which says fail on both engines, and only the message comes from run_results.json.
+MUTATE_TARGET = "SCAFFOLD_MUTATE_DBT_TARGET"  # the dbt target of the test run; empty means the profile's default
+# warn: the test found rows, and its severity is a deploy choice, so the break turned it red
+RESULT_KIND = {"pass": "PASSED", "fail": "FAILED", "warn": "FAILED", "error": "ERROR"}
+V2_FAILED = "test failed (dbt-oss records no row diff; see logs/dbt.log)"
+# A unit test reads the columns of each relation in its given: inputs, so a parent that is missing in the target
+# errors. The message tells this apart from a real error: dbt-core 1.x, then dbt-oss 2.x.
+MISSING_PARENT = (
+    "Not able to get columns for unit test",
+    "while fetching schema for unit test upstream relation from",
+)
+
+
+def _test_name(uid: str) -> str:
+    """The name a test has in tests: and in --select. unit_test.<project>.<model>.<name> gives <name>, and
+    test.<project>.<name>.<hash> gives <name> (a singular test has no hash)."""
+    parts = uid.split(".")
+    return parts[2] if parts[0] == "test" and len(parts) > 2 else parts[-1]
+
+
+def _one_line(message: object) -> str:
+    return " ".join(str(message).split()) if message is not None else ""
+
+
+def _run_results(path: Path) -> dict[str, str]:
+    """unique_id -> its message on one line, from dbt's run_results.json. Empty when dbt wrote none."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    rows = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {str(r["unique_id"]): _one_line(r.get("message")) for r in rows if isinstance(r, dict) and "unique_id" in r}
+
+
+def _result_line(name: str, status: str, message: str) -> str | None:
+    """One line in the core's result format: `PASSED <name>`, `FAILED <name> - <message>` or `ERROR <name> -
+    <message>`. None for skipped and any other status: no line, so the core reports that it cannot tell."""
+    kind = RESULT_KIND.get(status)
+    if kind is None:
+        return None
+    if kind == "PASSED":
+        return f"PASSED {name}"
+    if status == "fail" and message == "Error":
+        message = V2_FAILED
+    if status == "warn":
+        message = f"warn: {message}".rstrip()
+    return f"{kind} {name} - {message}" if message else f"{kind} {name}"
+
+
+def _parents_hint(cfg: Config, proj: str, env: dict[str, str], model: str, target: str | None) -> str:
+    """The command that builds the parents of a model empty, with the dbt that runs the unit tests: the same dbt and
+    the same adapter write relations that the test run can read. --empty loads seeds with no rows and builds models
+    with no rows. The two --resource-type flags keep the parents' data tests out, as a test that fails on an empty
+    table would fail the command. The target comes right after the verb: the core cuts no hint line, but a user who
+    copies only part of it still gets the target, not the profile's default."""
+    cd = "" if proj == "." else f"cd {shlex.quote(proj)} && "
+    loom = f"DBT_LOOM_CONFIG={shlex.quote(env['DBT_LOOM_CONFIG'])} " if "DBT_LOOM_CONFIG" in env else ""
+    dbt = shlex.join(dbt_argv(cfg, bool(loom)))
+    flag = f" --target {shlex.quote(target)}" if target else ""
+    build = f'build{flag} --select "+{model}" --exclude {model} --empty --resource-type seed --resource-type model'
+    return f"hint: if the parents of {model} are missing in the target, build them empty: {cd}{loom}{dbt} {build}"
+
+
+def _target_path(d: Path) -> Path:
+    """Where dbt writes run_results.json: DBT_TARGET_PATH, else target-path of dbt_project.yml, else target/."""
+    path = os.environ.get("DBT_TARGET_PATH") or _yaml(d / "dbt_project.yml").get("target-path") or "target"
+    return d / str(path)
+
+
+def mutate_run(
+    root: Path, cfg: Config, file: str, ids: list[str], full: bool, target: str | None, run: Runner = RUN
+) -> list[str]:
+    """dbt test in the project that holds `file`, with the team's own profile (no --profiles-dir) and `target` when
+    set. It prints one result line per test in the core's result format and returns its errors. Named mode prints a
+    test under the name it was given, and only a given name. A given name with no result prints nothing: dbt matched
+    nothing, and the core reports that it cannot tell. Full mode runs every unit test of the project."""
+    rel = Path(file).as_posix()
+    proj = _owner(rel, cfg.projects)
+    if proj is None:
+        return [
+            f"{rel} is in no dbt project of {CONFIG.as_posix()}; name a file inside a dbt project, or add a runner"
+            " line for these ids to docs/scaffold/mutate-runner.lines"
+        ]
+    env, errors = mesh_env(root, cfg, proj)
+    if errors:
+        return errors
+    d = root / proj
+    results = _target_path(d) / "run_results.json"
+    results.unlink(missing_ok=True)  # a file of an earlier run would give its messages to this run's tests
+    select = ["test_type:unit"] if full else ids
+    # --log-format before the verb, as deps_upgrade has it: proven there on both engines
+    argv = [*dbt_argv(cfg, _mesh(root, proj)), "--log-format", "json", "test", "--select", *select]
+    r = run([*argv, "--target", target] if target else argv, d, env)
+    events = _events(_output(r))
+    tested = [
+        (str(data["node_info"].get("unique_id", "")), str(data.get("status", "")))
+        for info, data in events
+        if (info.get("code") == "Q007" or info.get("name") == "LogTestResult")
+        and isinstance(data.get("node_info"), dict)
+    ]
+    if not tested and r.returncode:
+        tail = "\n".join([m for m in (str(info.get("msg", "")) for info, _ in events) if m.strip()][-PARSE_TAIL:])
+        return [f"{proj}: dbt test ran no test (exit {r.returncode}): {tail}"]
+    messages = _run_results(results)
+    hints: dict[str, str] = {}  # model -> its hint, printed after every result line so the core's tail keeps them
+    for uid, status in tested:
+        name = _test_name(uid)
+        if not full and name not in ids:
+            continue
+        message = messages.get(uid, "")
+        if line := _result_line(name, status, message):
+            print(line)
+        unit = uid.split(".")
+        if status == "error" and unit[0] == "unit_test" and len(unit) > 3 and any(m in message for m in MISSING_PARENT):
+            hints.setdefault(unit[2], _parents_hint(cfg, proj, env, unit[2], target))
+    for hint in hints.values():
+        print(hint)
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dbt_gates.py", description=__doc__)
     sub = ap.add_subparsers(dest="gate", required=True)
@@ -936,7 +1075,13 @@ def main(argv: list[str] | None = None) -> int:
         "--report", required=True, help="the markdown file for the releases that packages.yml blocks"
     )
     sub.add_parser("duckdb-version", help="print the DuckDB of the dbt env (the warehouse make line installs it)")
+    mutate = sub.add_parser("mutate-run", help="the dbt runner of make scaffold-mutate: one result line per test")
+    mutate.add_argument("--file", required=True, help="the mutated file, as a path from the repository root")
+    mutate.add_argument("--full", action="store_true", help="run every unit test of the file's dbt project")
+    mutate.add_argument("ids", nargs="*", help="the test names, as tests: in .review/mutations.md names them")
     a = ap.parse_args(argv)
+    if a.gate == "mutate-run" and a.full == bool(a.ids):
+        ap.error("mutate-run takes test names or --full: give one of the two")
     root = Path.cwd()
     if a.gate == "duckdb-version":
         # R-AC, Hardening 45: make reads stdout with $(...), so stdout holds the version and nothing else
@@ -955,6 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
         "lint": lambda cfg: lint(root, cfg, before),
         "lint-files": lambda cfg: lint_files(root, cfg, a.files),
         "deps-upgrade": lambda cfg: deps_upgrade(root, cfg, Path(a.report)),
+        "mutate-run": lambda cfg: mutate_run(root, cfg, a.file, a.ids, a.full, os.environ.get(MUTATE_TARGET) or None),
     }
     try:
         errors = gates[a.gate](load_config(root))

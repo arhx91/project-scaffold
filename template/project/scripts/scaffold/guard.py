@@ -46,6 +46,10 @@ EXEMPT_FILE = Path("scripts/scaffold/guard-exempt.lines")
 RULES_FILE = Path("scripts/scaffold/guard-suppressions.lines")
 EVIDENCE_FILE = Path("scripts/scaffold/guard-evidence.lines")
 EVIDENCE = Path(".review/evidence.md")
+# The mutation helper writes this lock before it breaks a file and removes it after the restore. While it exists, the
+# break can still be in the code, so the guard fails.
+MUTATE_LOCK = Path(".review/mutate.lock")
+RESTORE = "make scaffold-mutate-restore"
 SLIM_FILE = Path("docs/scaffold/slim-paths.lines")
 TEST_PATHS_FILE = Path("scripts/scaffold/guard-test-paths.lines")
 # These variables change how git reads a pathspec: GIT_LITERAL_PATHSPECS=1 turns the :(glob) magic off without a word.
@@ -378,15 +382,20 @@ def check_evidence(
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     *,
     base_branch: str | None = None,
+    text: str | None = None,
 ) -> tuple[list[str], str]:
     """Validate .review/evidence.md (Hardening 18, 43 d and e): the block format, then each id against the pack line
     that owns it, then the diff. A block with `superseded:` is checked for its keys only. Returns the errors and one
     status line. `base` is the commit the change is diffed against. None leaves the diff unchecked. `base_branch` is
-    the branch `base` was resolved from: with a branch but no base, the status says the branch was not found."""
-    f = root / EVIDENCE
-    if not f.exists():
-        return [], f"evidence: not checked (no {EVIDENCE})"
-    blocks, errors = _evidence_blocks(f.read_text())
+    the branch `base` was resolved from: with a branch but no base, the status says the branch was not found. `text`
+    is checked in place of the file, so the mutation helper can check one block before it writes it. The file need
+    not exist then: the first block a project writes has no file yet."""
+    if text is None:
+        f = root / EVIDENCE
+        if not f.exists():
+            return [], f"evidence: not checked (no {EVIDENCE})"
+        text = f.read_text()
+    blocks, errors = _evidence_blocks(text)
     live = [b for b in blocks if "superseded" not in b.keys]
     head = f"evidence: {len(blocks)} blocks ({len(blocks) - len(live)} superseded)"
     checks = id_checks(root)
@@ -909,6 +918,21 @@ def ratchet(
     return True, f"ratchet: {now} {noun} (base: {was})"
 
 
+def check_mutation_lock(root: Path) -> list[str]:
+    """One error while the mutation lock exists: a break that was never restored must not pass the guard. The lock
+    names the broken file. A lock the guard cannot read still fails, and the error names the lock."""
+    try:
+        data = json.loads((root / MUTATE_LOCK).read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:  # ValueError covers bad JSON and bytes that are not UTF-8
+        return [f"cannot read {MUTATE_LOCK} ({type(e).__name__}); a mutation is likely still applied ({RESTORE})"]
+    file = data.get("file") if isinstance(data, dict) else None
+    if not isinstance(file, str) or not file:
+        return [f"{MUTATE_LOCK} names no file; a mutation is likely still applied ({RESTORE})"]
+    return [f"a mutation is still applied in {file} ({RESTORE})"]
+
+
 def check_conflicts(root: Path) -> list[str]:
     grep = subprocess.run(
         ["git", "grep", "--untracked", "-z", "-nIE", CONFLICT_PATTERN],
@@ -968,7 +992,14 @@ def main(argv: list[str] | None = None) -> int:
     print(evidence_status)
     for line in tier_lines:
         print(line)
-    errors = check_rules(root) + evidence_errors + tier_errors + check_suppressions(root) + check_conflicts(root)
+    errors = (
+        check_rules(root)
+        + evidence_errors
+        + tier_errors
+        + check_suppressions(root)
+        + check_conflicts(root)
+        + check_mutation_lock(root)
+    )
     if args.base_branch:
         ok, message = ratchet(root, args.base_branch, args.before or None)
         if ok:

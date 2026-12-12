@@ -9,7 +9,7 @@ SCAFFOLD_AUDIT_TARGETS := scaffold-core-audit
 {% include pathjoin('template', 'packs', p, 'make.mk.jinja') %}
 {% endfor %}
 {{- make_targets(packs) }}
-.PHONY: scaffold-help scaffold-hooks scaffold-lint scaffold-typecheck scaffold-test scaffold-guard scaffold-guard-baseline scaffold-guard-prune scaffold-core-audit scaffold-audit scaffold-ci
+.PHONY: scaffold-help scaffold-hooks scaffold-lint scaffold-typecheck scaffold-test scaffold-guard scaffold-guard-baseline scaffold-guard-prune scaffold-mutate scaffold-mutate-restore scaffold-core-audit scaffold-audit scaffold-ci
 
 scaffold-help: ## List the scaffold's targets
 	@grep -hE '^scaffold-[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "%-28s %s\n", $$1, $$2}' | sort
@@ -32,6 +32,12 @@ scaffold-guard-baseline: ## Create .scaffold/guard.baseline once (adopt runs it;
 
 scaffold-guard-prune: ## Remove fixed debt from .scaffold/guard.baseline (the only command that shrinks it)
 	uv run --script scripts/scaffold/guard.py --prune
+
+scaffold-mutate: ## Run the breaks SCAFFOLD_MUTATE names in .review/mutations.md and write their evidence blocks
+	uv run --script scripts/scaffold/mutate.py run --names "$(SCAFFOLD_MUTATE)" --full "$(SCAFFOLD_MUTATE_FULL)" --timeout "$(SCAFFOLD_MUTATE_TIMEOUT)" --base-branch {{ base_branch }}
+
+scaffold-mutate-restore: ## Put back a break that is still applied (SCAFFOLD_MUTATE_DROP=1 only clears the lock)
+	uv run --script scripts/scaffold/mutate.py restore --drop "$(SCAFFOLD_MUTATE_DROP)"
 
 scaffold-core-audit: ## Secret scan of the working tree
 	@uv run --script scripts/scaffold/inputs.py gitleaks .

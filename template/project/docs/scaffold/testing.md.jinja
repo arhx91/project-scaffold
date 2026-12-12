@@ -1,7 +1,27 @@
 # Testing doctrine
 
 ## From commit one
-- **Mutation prediction.** Each plan task names the break its test must go red against. Perform it, see red, restore, see green, attach the red output as evidence. Write one block per mutation in `.review/evidence.md`: `### test: <ids>` names every test the one break turned red, and the `red:` line holds the red output without line numbers, so it still matches after the code moves. Write each id exactly as the test runner prints it, escapes included, and separate ids with commas (a comma inside `[...]` belongs to the id). Each block names at least one test from a file the change touches. A fix round marks a block it made stale with `superseded: <why>`. The evidence file is local (git ignores `.review/`), so CI prints `evidence: not checked`.
+- **Mutation prediction.** Each plan task names the break its test must go red against. The plan writes each break as a file, the old text, the new text and the tests it turns red. So a plan review checks the exact text. Perform it, see red, restore, see green, attach the red output as evidence. Write one block per mutation in `.review/evidence.md`: `### test: <ids>` names every test the one break turned red, and the `red:` line holds the red output without line numbers, so it still matches after the code moves. Write each id exactly as the test runner prints it, escapes included, and separate ids with commas (a comma inside `[...]` belongs to the id). Each block names at least one test from a file the change touches. A fix round marks a block it made stale with `superseded: <why>`. The evidence file is local (git ignores `.review/`), so CI prints `evidence: not checked`.
+- **The mutation helper.** Copy the plan's breaks into `.review/mutations.md` and run `make scaffold-mutate SCAFFOLD_MUTATE=<name>`. Separate several names with commas: the helper runs them in order and stops at the first one that writes no block. It performs the loop and writes the block. It applies the break, runs the named tests, puts the original text back, and runs them again. It needs three things to write the block. Every named test went red with the break. Every named test passed after the restore. The guard accepts the block. Otherwise it writes nothing, says why, and exits 1. Hand-written blocks stay valid. `SCAFFOLD_MUTATE_FULL=1` runs the full test command of every runner line instead, to find every test the break turns red. The block names the red tests that the guard accepts, and the helper prints the others with the reason it left each out. Each test command stops after 1800 seconds, or the number of seconds in `SCAFFOLD_MUTATE_TIMEOUT`.
+- **Runner lines.** A runner line tells the helper how to run tests and how to read one result per test. Each pack ships its lines in `scripts/scaffold/mutate-runner.lines`. A line in `docs/scaffold/mutate-runner.lines` wins over the pack lines for the ids its pattern matches. In full mode, every runner line runs its full command. A line there with the same id pattern as a pack line, character for character, replaces the whole pack line, its full command included. A narrower pattern leaves the pack line in place, so full mode runs the pack's full command once and the full command of your line as well. When the pack's full command already runs the tests of your line, write `-` as the full command of your line.
+- **The mutation file.** `.review/mutations.md` holds one section per break and nothing else. A name holds only letters, digits, `_`, `-` and `.`, and it is unique in the file. `tests:` lists the ids as an evidence block writes them. The old text occurs exactly once in the file. A fence of four backticks lets the text hold a fence of three. Start every line in column 0, as in this example:
+
+````markdown
+### mutation: m1
+file: <path from the repository root>
+tests: <id>, <id>
+broken: <what the break does, for the broken: line of the block>
+old:
+```
+<the text to break, exactly as in the file>
+```
+new:
+```
+<the broken text>
+```
+````
+
+- **After a stop.** A killed run can leave a break in the file. `make scaffold-guard` then fails, and `make scaffold-mutate` does not start. Run `make scaffold-mutate-restore`: it puts the original text back from the backup in `.review/mutate-backup/`. If the file holds neither its original nor its broken text, the restore writes nothing and names the backup. Compare the two. Once you decide what the file holds, run `make scaffold-mutate-restore SCAFFOLD_MUTATE_DROP=1`. It removes the lock and the backup only, and it refuses while a plain restore still works. `SCAFFOLD_MUTATE_FULL` and `SCAFFOLD_MUTATE_DROP` take `1` (on), or `0` or empty (off).
 - **Slim paths.** Code in the paths of `docs/scaffold/slim-paths.lines` needs no evidence block. The gates and the review still apply. A test file needs no block of its own, because the tests are the evidence. A plan that adds a new kind of low-risk code proposes a slim entry with its reason, and the human approves it with the plan. `make scaffold-guard` prints the tier of the changed files, for example `tier: 3 slim, 2 full, 4 test`.
 - **Presence siblings.** Every absence check gets a sibling that asserts the thing *is* there when it should be.
 - **Guard, parity and canary files are load-bearing.** Never delete one because it has no obvious feature.

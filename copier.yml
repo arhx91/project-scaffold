@@ -9,6 +9,7 @@ _answers_file: .copier-answers.scaffold.yml
 _skip_if_exists:
   - docs/scaffold/rules.project.md
   - docs/scaffold/slim-paths.lines
+  - docs/scaffold/mutate-runner.lines
   - .claude/rubric.project.md
   - "{{ decisions_dir | default('docs/decisions', true) }}/**"
   - docs/handovers/**

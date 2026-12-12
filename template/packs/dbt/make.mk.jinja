@@ -3,6 +3,7 @@ SCAFFOLD_TYPECHECK_TARGETS += scaffold-dbt-typecheck
 SCAFFOLD_TEST_TARGETS += scaffold-dbt-test
 SCAFFOLD_AUDIT_TARGETS += scaffold-dbt-audit
 SCAFFOLD_DBT := uv run --python 3.12 --script scripts/scaffold/dbt_gates.py
+export SCAFFOLD_MUTATE_DBT_TARGET
 .PHONY: scaffold-dbt-lint scaffold-dbt-typecheck scaffold-dbt-test scaffold-dbt-audit scaffold-dbt-bouncer-baseline
 scaffold-dbt-lint: ## {{ sql_formatter }} on changed SQL files
 	@uv run --script scripts/scaffold/inputs.py sql{% for p in dbt_projects %} ':(glob){{ '' if p == '.' else p ~ '/' }}**/*.sql'{% endfor %}
