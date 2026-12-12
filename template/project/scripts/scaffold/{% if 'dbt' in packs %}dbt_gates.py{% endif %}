@@ -1023,8 +1023,10 @@ def mutate_run(
     proj = _owner(rel, cfg.projects)
     if proj is None:
         return [
-            f"{rel} is in no dbt project of {CONFIG.as_posix()}; name a file inside a dbt project, or add a runner"
-            " line for these ids to docs/scaffold/mutate-runner.lines"
+            (
+                f"{rel} is in no dbt project of {CONFIG.as_posix()}; name a file inside a dbt project, or add a runner"
+                " line for these ids to docs/scaffold/mutate-runner.lines"
+            )
         ]
     env, errors = mesh_env(root, cfg, proj)
     if errors:
