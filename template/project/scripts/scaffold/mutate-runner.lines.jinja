@@ -1,0 +1,7 @@
+# Mutation runner lines (docs/scaffold/testing.md): how make scaffold-mutate runs tests and reads one result per test.
+# Four fields separated by one TAB: id pattern, named command, full command (or -), result regex.
+# The first line whose pattern matches a test id owns it. A line in docs/scaffold/mutate-runner.lines wins over these,
+# and a line there with the same id pattern replaces the pack line. Each selected pack adds its own lines.
+{%- for p in packs %}
+{% include pathjoin('template', 'packs', p, 'mutate-runner.lines') %}
+{%- endfor %}

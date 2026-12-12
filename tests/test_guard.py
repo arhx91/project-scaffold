@@ -299,6 +299,32 @@ def test_no_evidence_file_says_not_checked(proj):
     )
 
 
+def test_check_evidence_checks_given_text_not_the_file(proj):
+    """The mutation helper checks one block before it writes it, so the given text is checked in place of the file."""
+    g = load(proj)
+    _evidence(
+        proj, "### test: tests/a.py::t\nbroken: x\n", "python"
+    )  # the file has a format error
+    errors, _ = g.check_evidence(
+        proj, run=_exits_0, text=f"### test: tests/a.py::t\n{BLOCK}"
+    )
+    assert errors == []
+    errors, _ = g.check_evidence(
+        proj, run=_exits_0
+    )  # presence sibling: the file itself still fails
+    assert errors == ["evidence block at line 1: missing red"]
+
+
+def test_given_text_is_checked_when_no_evidence_file_exists(proj):
+    """The first block a project ever writes goes through this path: no evidence file yet, and the text still counts."""
+    g = load(proj)
+    assert not (proj / ".review/evidence.md").exists()
+    errors, _ = g.check_evidence(
+        proj, run=_exits_0, text="### test: tests/a.py::t\nbroken: x\n"
+    )
+    assert errors == ["evidence block at line 1: missing red"]
+
+
 def test_split_ids_respects_brackets(proj):
     ids = "tests/a.py::t[a, b], tests/a.py::u, tests/a.py::v[[br]]"
     assert load(proj).split_ids(ids) == [
@@ -574,11 +600,18 @@ def test_evidence_line_with_a_bad_exit_code_or_regex_raises(proj):
 
 
 def test_core_guard_names_no_pack_tool():
-    """S47: packs reach the core guard through lines files, so the guard's own source names no pack tool."""
-    source = (REPO / "template/project" / GUARD).read_text()
-    assert "def check_evidence" in source  # presence: this is the guard
-    for tool in ("pytest", "sqlfluff", "dbt ", "ruff"):
-        assert tool not in source, tool
+    """S47: packs reach the core guard and the mutation helper through lines files, so neither source names a pack
+    tool."""
+    scaffold = REPO / "template/project/scripts/scaffold"
+    sources = {
+        "guard.py": "def check_evidence",
+        "mutate.py": "def parse_mutations",
+    }
+    for script, marker in sources.items():
+        source = (scaffold / script).read_text()
+        assert marker in source, script  # presence: this is the script
+        for tool in ("pytest", "sqlfluff", "dbt ", "ruff"):
+            assert tool not in source, (script, tool)
 
 
 def _noqa() -> str:
@@ -1849,3 +1882,51 @@ def test_pattern_outside_the_repository_is_an_error(proj):
     errors, _ = load(proj).tier_status(proj, None, None)
     assert errors[0].startswith("slim-paths.lines:1: git refuses the pattern ../x:")
     assert errors[0].endswith("; write a path inside the repository")
+
+
+def _lock(proj: Path, text: str) -> None:
+    (proj / ".review").mkdir(exist_ok=True)
+    (proj / ".review/mutate.lock").write_text(text)
+
+
+def test_a_mutation_lock_fails_the_guard(proj):
+    g = load(proj)
+    assert g.check_mutation_lock(proj) == []
+    _lock(proj, '{"file": "src/x.py"}')
+    assert g.check_mutation_lock(proj) == [
+        "a mutation is still applied in src/x.py (make scaffold-mutate-restore)"
+    ]
+
+
+def test_an_unreadable_lock_still_fails_the_guard(proj):
+    # a lock the guard cannot read likely still means a break is in the code, so it fails and names the lock
+    _lock(proj, "not json")
+    errors = load(proj).check_mutation_lock(proj)
+    assert len(errors) == 1 and ".review/mutate.lock" in errors[0]
+
+
+def test_a_lock_that_names_no_file_still_fails_the_guard(proj):
+    # fail closed: a lock without a usable file still means a break is likely in the code
+    g = load(proj)
+    for text in ("{}", '{"file": ""}'):
+        _lock(proj, text)
+        errors = g.check_mutation_lock(proj)
+        assert len(errors) == 1 and ".review/mutate.lock" in errors[0], text
+
+
+def test_the_guard_cli_fails_while_a_lock_exists(proj, monkeypatch, capsys):
+    g = load(proj)
+    monkeypatch.chdir(proj)
+    g.main(
+        []
+    )  # presence sibling: no lock, so no GUARD line about the lock or a mutation
+    guard_lines = [
+        ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("GUARD:")
+    ]
+    assert not [ln for ln in guard_lines if "mutate.lock" in ln or "mutation" in ln]
+    _lock(proj, '{"file": "src/x.py"}')
+    assert g.main([]) == 1
+    assert (
+        "GUARD: a mutation is still applied in src/x.py (make scaffold-mutate-restore)"
+        in capsys.readouterr().out
+    )

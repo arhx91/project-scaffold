@@ -1,0 +1,4 @@
+# dbt: dbt test names (a unit test or a data test, as tests: names it). dbt_gates.py mutate-run runs dbt test in the
+# project that holds the file, with your own profile, and prints one result line per test. The full command runs
+# every unit test of that project. SCAFFOLD_MUTATE_DBT_TARGET picks the dbt target; empty means the profile's default.
+^(?!.*\.py(::|$))\S+$	uv run --python 3.12 --script scripts/scaffold/dbt_gates.py mutate-run --file {file} {ids}	uv run --python 3.12 --script scripts/scaffold/dbt_gates.py mutate-run --file {file} --full	^(?P<kind>PASSED|FAILED|ERROR) (?P<id>[^\s\[]+(?:\[.*?\])?)(?: - (?P<message>.*))?$

@@ -1,0 +1,7 @@
+# Mutation runner lines: how make scaffold-mutate runs tests and reads one result per test (docs/scaffold/testing.md).
+# A line here wins over the pack lines in scripts/scaffold/mutate-runner.lines for the ids its pattern matches.
+# Four fields separated by one TAB: id pattern, named command, full command (or -), result regex.
+# The named command holds {ids}. {file} is the path of the mutated file. Both are quoted for the shell.
+# The result regex reads one line per test, with the groups kind (PASSED, FAILED or ERROR), id and message.
+# A seed line with the same id pattern as a pack line replaces it whole, full command included.
+# A narrower pattern leaves the pack line in place: write - as its full command when the pack's full command already runs its tests.

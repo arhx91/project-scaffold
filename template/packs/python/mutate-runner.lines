@@ -1,0 +1,4 @@
+# python: pytest ids (path.py::Class::test[case]). -rA prints one PASSED, FAILED or ERROR line for every test.
+# -m "" -k "" clear any marker or keyword filter, so no named test is deselected.
+# The full command goes on past a collection error, so one broken test file does not hide the others.
+^[^\s:-][^\s:]*\.py(::|$)	uv run --locked pytest -q -rA --tb=no -p no:randomly -m "" -k "" {ids}	uv run --locked pytest -q -rA --tb=no -p no:randomly -m "" -k "" --continue-on-collection-errors	^(?P<kind>PASSED|FAILED|ERROR) (?P<id>[^\s\[]+(?:\[.*?\])?)(?: - (?P<message>.*))?$

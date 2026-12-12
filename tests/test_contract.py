@@ -80,6 +80,52 @@ def test_slim_paths_seed_renders_comments_only(tmp_path, answers):
     assert any("**/*.md" in ln for ln in lines)  # the header shows the any-depth form
 
 
+@pytest.mark.parametrize("answers", [{}, DBT_ANSWERS], ids=["python", "dbt"])
+def test_mutate_runner_seed_renders_comments_only(tmp_path, answers):
+    """The mutation runner seed holds no runner line, so the pack lines decide until the team adds one."""
+    p = render(tmp_path / "p", **answers)
+    lines = (p / "docs/scaffold/mutate-runner.lines").read_text().splitlines()
+    assert lines and all(ln.startswith("#") for ln in lines)
+    assert any(
+        "{ids}" in ln and "{file}" in ln for ln in lines
+    )  # the header names both tokens
+
+
+def test_the_runner_file_holds_every_pack_fragment(tmp_path):
+    """The owned runner file assembles the fragment of every selected pack, in a render with two packs: every line
+    of each fragment, its comments and its runner line, reaches the file."""
+    p = render(tmp_path / "p", **{**DBT_ANSWERS, "packs": ["python", "dbt"]})
+    owned = (p / "scripts/scaffold/mutate-runner.lines").read_text().splitlines()
+    checked = 0
+    for pack in ("python", "dbt"):
+        for line in (PACKS_DIR / pack / "mutate-runner.lines").read_text().splitlines():
+            assert line in owned, (pack, line)
+            checked += 1
+    assert checked >= 4  # the comments and the runner line of each of the two packs
+
+
+def test_scaffold_mk_has_the_mutate_targets(tmp_path):
+    mk = (render(tmp_path / "p", base_branch="main") / "scaffold.mk").read_text()
+    for line in (
+        (
+            "scaffold-mutate: ## Run the breaks SCAFFOLD_MUTATE names in .review/mutations.md and write their"
+            " evidence blocks"
+        ),
+        (
+            '\tuv run --script scripts/scaffold/mutate.py run --names "$(SCAFFOLD_MUTATE)"'
+            ' --full "$(SCAFFOLD_MUTATE_FULL)" --timeout "$(SCAFFOLD_MUTATE_TIMEOUT)" --base-branch main'
+        ),
+        (
+            "scaffold-mutate-restore: ## Put back a break that is still applied (SCAFFOLD_MUTATE_DROP=1 only"
+            " clears the lock)"
+        ),
+        '\tuv run --script scripts/scaffold/mutate.py restore --drop "$(SCAFFOLD_MUTATE_DROP)"',
+    ):
+        assert line in mk.splitlines(), line
+    phony = next(ln for ln in mk.splitlines() if ln.startswith(".PHONY: scaffold-help"))
+    assert {"scaffold-mutate", "scaffold-mutate-restore"} <= set(phony.split())
+
+
 def test_skip_if_exists_rendered_without_answers_stays_narrow(tmp_path):
     """Critical (Task 15 e2e): copier 9.18.2 (unchanged in 9.19.1) caches Worker.match_skip on its first call, which in an update can
     come before the answers load (files_removed, _main.py:1455). A templated pattern then renders with no
@@ -335,6 +381,7 @@ INCLUDED = {
     "guard-exempt.lines",
     "guard-suppressions.lines",
     "guard-test-paths.lines",
+    "mutate-runner.lines",
     "secret-scan-skip.lines",
     "rubric.md",
 }
@@ -1219,6 +1266,7 @@ OWNED_SCRIPTS = {
     "guard": ("guard.py", []),
     "inputs": ("inputs.py", []),
     "sync_blocks": ("sync_blocks.py", []),
+    "mutate": ("mutate.py", []),
     "dbt_gates": ("{% if 'dbt' in packs %}dbt_gates.py{% endif %}", []),
     # the warehouse clients are not in the dev environment; every other rule still applies
     "dbt_warehouse": (
