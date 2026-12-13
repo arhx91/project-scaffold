@@ -102,14 +102,15 @@ If the test file does not exist yet, `make scaffold-guard` fails with `GUARD: do
 
 ### 2. Guard tests and a type canary
 
-A guard test protects a rule of the project, not a feature. `make scaffold-guard` runs `scripts/scaffold/guard.py`, which does six things:
+A guard test protects a rule of the project, not a feature. `make scaffold-guard` runs `scripts/scaffold/guard.py`, which does seven things:
 
 1. It makes sure that each rule reference resolves, as described above.
 2. If `.review/evidence.md` exists, it makes sure that the file follows the evidence format (see practice 5). A pack can also check that each test id exists (`guard-evidence.lines`). The Python pack does this with pytest. An id that no pack knows fails. When the guard knows the base branch, each block must also name at least one test from a file that the change touches. The evidence file is local, so CI prints `evidence: not checked`.
 3. It checks `docs/scaffold/slim-paths.lines` and prints the tier of the changed files, for example `tier: 3 slim, 2 full, 4 test`. Each changed file is a test, slim or full, and a test path wins over a slim path. Code in a slim path needs no mutation evidence. A line without `why:`, an empty reason or a pattern that git refuses fails the guard.
 4. It makes sure that every suppression comment in a tracked or new file has `why:` and `until:` on the same line. The suppression comments are `noqa`, `type: ignore`, `ty: ignore` and `eslint-disable`. An `until:` that starts with a date (`YYYY-MM-DD`, or `YYYY-MM` for the month's last day) expires after that day (UTC), and the guard then fails. A value shaped like such a date that is no real date fails too. Any other `until:` names an event, and review checks it. A pack can add a stricter rule for its own file types (`guard-suppressions.lines`) and exempt its own paths (`guard-exempt.lines`). The Python pack exempts `tests/canary/`.
 5. It fails on every conflict marker that a template update left.
-6. It enforces the suppression baseline and its ratchet, described below.
+6. It fails while `.review/mutate.lock` exists, with `a mutation is still applied in <file> (make scaffold-mutate-restore)`. `make scaffold-mutate` writes the lock with each break and removes it when it restores the file. A lock stays only after a kill or a refused restore. CI has no `.review/` folder, so CI never sees the lock.
+7. It enforces the suppression baseline and its ratchet, described below.
 
 In an existing repository, old bare suppressions fail the guard on the first day. So adopt writes a baseline, `.scaffold/guard.baseline`: one line per file, rule and suppressed line, with a count. The baseline works like this:
 
@@ -132,10 +133,12 @@ A gate is a make target that must pass. `make scaffold-ci` is the definition of 
 | `scaffold-lint`, `scaffold-typecheck`, `scaffold-test` | Run that step for every pack. |
 | `scaffold-audit` | `scaffold-core-audit` plus the audit of each pack. |
 | `scaffold-help` | Lists the scaffold's targets. |
-| `scaffold-guard` | Constitution, evidence, suppression and conflict-marker guard. |
+| `scaffold-guard` | Constitution, evidence, suppression, conflict-marker and mutation-lock guard. |
 | `scaffold-hooks` | Installs the git pre-commit hooks. Run it once after cloning. |
 | `scaffold-guard-baseline` | Creates `.scaffold/guard.baseline` once. Adopt runs it. |
 | `scaffold-guard-prune` | Removes fixed debt from the baseline. |
+| `scaffold-mutate` | Runs the breaks that `SCAFFOLD_MUTATE` names in `.review/mutations.md` and writes their evidence blocks. |
+| `scaffold-mutate-restore` | Puts back a break that is still applied. |
 | `scaffold-core-audit` | Secret scan of the working tree with gitleaks. |
 
 Every pack has a real target for each of lint, typecheck, test and audit, or it lists the gate under `gates_na` in its `pack.yml`. For a listed gate, the scaffold generates a `scaffold-<pack>-<gate>-na` target that prints its reason and passes. It also adds a deliberate omission to the constitution. Without a pack, the core does the same for lint, typecheck and test (`scaffold-core-*-na`).
@@ -152,7 +155,7 @@ The scaffold also adds its blocks to `.github/dependabot.yml` and `.github/PULL_
 
 A false green is a test that passes but does not prove that the code works. `docs/scaffold/testing.md` describes these defenses, among others:
 
-- A mutation prediction. Before you trust a test, break the code on purpose and watch the test turn red. Then restore the code and watch it turn green.
+- A mutation prediction. Before you trust a test, break the code on purpose and watch the test turn red. Then restore the code and watch it turn green. `make scaffold-mutate` runs this loop for you (see practice 5).
 - A presence sibling. Every assertion that something is absent gets a second assertion that something is present. If the feature is broken or the input is empty, an absence test alone still passes.
 - Broken fixtures are built in `tmp_path` inside the test and are never committed.
 
@@ -176,7 +179,7 @@ The reviewer gets its input from `scripts/scaffold/review-diff.sh`. The script s
 - Each new untracked file that git does not ignore.
 - The evidence file `.review/evidence.md`. If the file is missing, the reviewer sees `NO EVIDENCE FILE`.
 
-Before you ask for a review, write one evidence block for each new or changed test of code outside the slim paths (`docs/scaffold/slim-paths.lines`):
+Before you ask for a review, add evidence for each new or changed test of code outside the slim paths (`docs/scaffold/slim-paths.lines`). Each break gets one block:
 
 ```markdown
 ### test: tests/test_orders.py::test_rejects_negative_amount
@@ -184,7 +187,9 @@ broken: removed the `amount < 0` check in src/demo/orders.py
 red: FAILED tests/test_orders.py::test_rejects_negative_amount - DID NOT RAISE ValueError
 ```
 
-The guard accepts only `### test:`, `broken:`, `red:` and `superseded:` lines in this file. Copy each test id exactly as the test runner prints it, escapes included. Separate ids with commas. A comma inside `[...]` belongs to the id. When a fix round makes a block stale, add `superseded: <why>` to it, and the guard then checks only its keys. The reviewer compares the evidence with the diff and ends with a verdict. Personal projects also get `/isolated-review-personal`. It is a copy of the skill that git ignores, and it runs the reviewer on the Fable model.
+You do not have to write the blocks by hand. Copy the breaks of the plan into `.review/mutations.md` and run `make scaffold-mutate SCAFFOLD_MUTATE=<name>`. For each break, the helper applies the break, runs the named tests, puts the original text back and runs the tests again. It writes the block only when every named test went red with the break and passed after the restore, and the guard accepts the block. Each pack adds the line that runs its tests to `scripts/scaffold/mutate-runner.lines`. A line in `docs/scaffold/mutate-runner.lines` wins over the pack lines for the ids that its pattern matches. A team adds its own runners there. `docs/scaffold/testing.md` gives the file format, the variables and the steps after a stopped run.
+
+The guard accepts only `### test:`, `broken:`, `red:` and `superseded:` lines in `.review/evidence.md`. Copy each test id exactly as the test runner prints it, escapes included. Separate ids with commas. A comma inside `[...]` belongs to the id. When a fix round makes a block stale, add `superseded: <why>` to it, and the guard then checks only its keys. The reviewer compares the evidence with the diff and ends with a verdict. Personal projects also get `/isolated-review-personal`. It is a copy of the skill that git ignores, and it runs the reviewer on the Fable model.
 
 ### 6. A decision ledger and handover documents
 
@@ -424,7 +429,7 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Every project: two new make targets. `make scaffold-mutate SCAFFOLD_MUTATE=<name>` runs the breaks that `.review/mutations.md` names. For each break, it applies the break and runs the named tests. Then it puts the original text back, runs the tests again, and writes the evidence block in `.review/evidence.md`. It needs three things to write a block. Every named test went red with the break. Every named test passed after the restore. The guard accepts the block. `make scaffold-mutate-restore` puts back the original text after a run that stopped. `docs/scaffold/testing.md` gives the file format and the variables: `SCAFFOLD_MUTATE_FULL=1` (run every full test command), `SCAFFOLD_MUTATE_TIMEOUT` (seconds per command, default 1800) and `SCAFFOLD_MUTATE_DROP=1` (on the restore target: remove the lock and the backup only).
 - Every project: the new owned script `scripts/scaffold/mutate.py` (standard library only) and the new owned file `scripts/scaffold/mutate-runner.lines`. The runner file holds one line per pack: the Python pack runs pytest ids, and the dbt pack runs dbt test names through `dbt_gates.py mutate-run`. A line has four fields separated by one TAB: the id pattern, the named command, the full command (or `-`) and the result regex.
 - Every project: the update adds the seed `docs/scaffold/mutate-runner.lines`. It has comments only, so the pack lines apply until the team adds a line. A line there wins over the pack lines for the ids that its pattern matches. A line with the same id pattern as a pack line, character for character, replaces that pack line whole, its full command included.
-- Every project: while `.review/mutate.lock` exists, the guard fails with `a mutation is still applied in <file> (make scaffold-mutate-restore)`. The lock exists only while a break is applied: during a run, or after a run that was killed or whose restore failed. CI has no `.review/` folder, so CI never sees it.
+- Every project: while `.review/mutate.lock` exists, the guard fails with `a mutation is still applied in <file> (make scaffold-mutate-restore)`. `make scaffold-mutate` writes the lock with each break and removes it when it restores the file. A lock stays only after a kill or a refused restore. CI has no `.review/` folder, so CI never sees it.
 - dbt projects: the runner uses the team's own dbt profile and runs small queries in its target. `SCAFFOLD_MUTATE_DBT_TARGET` names the target. When it is empty, dbt uses the profile's default target, and some teams point that at production. The runner does not build the parents. A parent of the tested model can be missing in the target. Then the runner prints a `hint:` line with a command that builds the parents with no rows.
 - Text changes. Constitution rule 2 says that a plan writes each break as a file, the old text, the new text and the tests. The omission "No mutation-testing tool" becomes "No tool that generates breaks". `docs/scaffold/testing.md` has three new bullets: the helper, the mutation file and what to do after a stop. The `CLAUDE.md` block asks to run `make scaffold-mutate`. The Python doctrine names the default runner, the narrow run and the parametrized ids. The dbt doctrine names the unit test runs, the target, the parents hint and the seed line. The add-a-pack checklist names a fifteenth fragment, `mutate-runner.lines`.
 
@@ -613,6 +618,7 @@ The repository has its own make targets:
   - an adopt with the dbt pack, and the refusal of dbt pins that do not install together
   - the dbt pack added to a core adopt with `update --add-pack dbt`
   - each dbt gate on a real dbt fixture (`tests/e2e/test_dbt_gates_e2e.py`): a clean run passes, and a planted defect fails
+  - the mutation helper (`tests/e2e/test_mutate_e2e.py`) in a rendered Python project, and in an adopted dbt fixture on dbt v1 and dbt v2-oss. `make scaffold-mutate` turns the named tests red, restores the file and writes a block that the guard accepts. On the dbt fixture, the parents of the tested model are missing at first. So the first run writes no block and prints the parents hint. The test runs the hint's command, and the second run writes the block.
 
 ## Troubleshooting
 
