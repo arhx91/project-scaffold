@@ -243,15 +243,15 @@ def test_empty_value_is_reported_as_empty(proj):
 
 
 def test_duplicate_broken_in_one_block_fails(proj):
-    """Hardening 18: each key once per block (superseded: at most once), so a second line cannot hide in a set."""
+    """Hardening 18: broken: once per block and superseded: at most once, so a second line cannot hide in a set.
+    red: can repeat (Hardening 56)."""
     (proj / ".review").mkdir()
     f = proj / ".review/evidence.md"
     block = "### test: tests/x.py::t\nbroken: a\nred: b\n"
-    for key in ("broken", "red"):
-        f.write_text(f"{block}{key}: d\n")
-        assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
-            f"evidence block at line 1: duplicate '{key}:'"
-        ]
+    f.write_text(f"{block}broken: d\n")
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
+        "evidence block at line 1: duplicate 'broken:'"
+    ]
     f.write_text(f"{block}superseded: c\nsuperseded: d\n")
     assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
         "evidence block at line 1: duplicate 'superseded:'"
@@ -259,6 +259,27 @@ def test_duplicate_broken_in_one_block_fails(proj):
     # presence sibling: one superseded: is allowed
     f.write_text(f"{block}superseded: c\n")
     assert load(proj).check_evidence(proj, run=_exits_0)[0] == []
+
+
+def test_red_can_repeat_in_one_block(proj):
+    """Hardening 56: red output of several lines has a red: prefix on each line. broken: stays unique, so a block
+    still holds one mutation."""
+    (proj / ".review").mkdir()
+    f = proj / ".review/evidence.md"
+    block = "### test: tests/x.py::t\nbroken: a\nred: b\nred: c\n"
+    f.write_text(block)
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == []
+    f.write_text(f"{block}superseded: d\n")
+    errors, status = load(proj).check_evidence(proj, run=_exits_0)
+    assert errors == [] and "1 blocks (1 superseded)" in status
+    f.write_text(f"{block}broken: d\nred: e\n")
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
+        "evidence block at line 1: duplicate 'broken:'"
+    ]
+    f.write_text(f"{block}red:\n")
+    assert load(proj).check_evidence(proj, run=_exits_0)[0] == [
+        "evidence line 5: empty value for 'red'"
+    ]
 
 
 EVIDENCE_LINES = Path("scripts/scaffold/guard-evidence.lines")
@@ -1734,6 +1755,16 @@ def test_slim_folder_pattern_covers_its_files(proj):
     _slim(proj, "docs/  why: prose\n")
     base = _on_feature(proj)
     _write(proj, "docs/scaffold/x.md")
+    errors, lines = _tier(proj, base)
+    assert errors == [] and lines[0] == "tier: 1 slim, 0 full, 0 test"
+
+
+def test_a_literal_pathspecs_variable_keeps_the_slim_globs_on(proj, monkeypatch):
+    """Hardening 57 (f): GIT_LITERAL_PATHSPECS=1 turns :(glob) off without a word, so glob_files drops it."""
+    _slim(proj, "docs/**  why: prose\n")
+    base = _on_feature(proj)
+    _write(proj, "docs/a.md")
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
     errors, lines = _tier(proj, base)
     assert errors == [] and lines[0] == "tier: 1 slim, 0 full, 0 test"
 

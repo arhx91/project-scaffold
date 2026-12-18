@@ -640,6 +640,31 @@ def test_reviewer_judges_only_blocks_without_superseded():
     )
 
 
+def test_reviewer_rates_evidence_by_whether_the_test_was_seen_red():
+    """Hardening 43 (h): a wrong detail on a test that was seen red is minor, so it starts no fix round. One red: line
+    stands for every named test, because the mutation helper writes only the first one's message."""
+    agent = (AGENT_DIR / "agents/scaffold-reviewer.md").read_text()
+    for sentence in (
+        "Evidence findings have a fixed severity.",
+        (
+            "A test was seen red when a block without `superseded:` names it, in `### test:` or in a `red:` line, and"
+            " shows red output, and the break in"
+            " `broken:` can turn that test red."
+        ),
+        "One `red:` line can stand for every test that the block names.",
+        "If a new or changed test of code in the full class was not seen red, the finding is important.",
+        (
+            "If it was seen red, a wrong detail in its evidence is minor, for example a stale `red:` line or a message"
+            " that does not match the break."
+        ),
+        (
+            "All `red:` lines of a block belong to its one break, so report a line that comes from another break or an"
+            " older run as minor."
+        ),
+    ):
+        assert sentence in agent, sentence
+
+
 def test_reviewer_stops_on_an_unresolved_base():
     script = (
         REPO / "template/project/scripts/scaffold/review-diff.sh.jinja"
@@ -665,6 +690,15 @@ def test_reviewer_stop_keys_on_the_review_diff_output():
     assert len(stop) == 1 and "first line of the `review-diff.sh` output" in stop[0]
     assert "DO NOT SHIP" in stop[0]
     assert "the input's first line" not in agent
+
+
+def test_evidence_texts_say_how_red_output_repeats(tmp_path):
+    """Hardening 56: finance found by trial that each line of red output needs its own red: prefix."""
+    p = render(tmp_path / "p", sync=True)
+    for rel in ("docs/scaffold/testing.md", "CLAUDE.md"):
+        text = (p / rel).read_text()
+        assert "The line with the assertion is enough." in text, rel
+        assert "If you copy more lines, start each one with `red:`." in text, rel
 
 
 def test_rules_texts_name_slim_paths(tmp_path):
