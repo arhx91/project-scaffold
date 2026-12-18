@@ -184,6 +184,19 @@ def test_tier_line_comes_first_with_a_base(repo):
     assert out[0] == "tier: 0 slim, 0 full, 0 test"
 
 
+def test_tier_notes_and_guard_errors_reach_the_reviewer(repo):
+    """Hardening 57 (l): the reviewer needs the note and the slim-file errors, not only the first line."""
+    (repo / "docs/scaffold/slim-paths.lines").write_text(
+        "docs/**\nnope/**  why: none yet\n"
+    )
+    out = run(repo).stdout.splitlines()
+    assert out[0].startswith("tier: ") and "not computed" not in out[0]
+    assert out[1:3] == [
+        "tier note: slim-paths.lines:2 matches no file yet",
+        "GUARD: slim-paths.lines:1: add why: <reason> after the pattern",
+    ]
+
+
 def test_a_failing_guard_gives_a_not_computed_line_and_exit_0(repo):
     # a guard that fails on purpose: the review input says so and the review goes on
     (repo / "scripts/scaffold/guard.py").write_text(

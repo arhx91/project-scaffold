@@ -101,7 +101,7 @@ def test_mutate_writes_a_block_the_guard_accepts(project: Path):
     assert evidence.count("### test:") == 1
     block = evidence.splitlines()
     assert block[:2] == [f"### test: {IDS}", "broken: add subtracts"], evidence
-    assert block[2].startswith("red: ") and block[2] != "red: ", evidence
+    assert block[2] == "red: assert -1 == 3", evidence
 
     guard = sh(["make", "scaffold-guard"], project)
     assert (

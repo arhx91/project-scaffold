@@ -249,8 +249,8 @@ def split_ids(text: str) -> list[str]:
 
 
 def _evidence_blocks(text: str) -> tuple[list[Block], list[str]]:
-    """The blocks of the evidence file and its format errors: each block has `broken:` and `red:` once each, and
-    `superseded:` at most once."""
+    """The blocks of the evidence file and its format errors: each block has `broken:` once, `red:` once or more (one
+    per line of output), and `superseded:` at most once."""
     required = {"broken", "red"}
     allowed = required | {"superseded"}
     blocks: list[Block] = []
@@ -279,7 +279,8 @@ def _evidence_blocks(text: str) -> tuple[list[Block], list[str]]:
             errors.append(f"evidence line {n}: only 'broken:', 'red:' and 'superseded:' lines are allowed: {line[:60]}")
             continue
         block = blocks[-1]
-        if key in block.keys:  # counted with or without a value: a second one is a duplicate
+        # counted with or without a value: a second one is a duplicate, except for red:
+        if key in block.keys and key != "red":
             errors.append(f"evidence block at line {block.start}: duplicate '{key}:'")
         elif value.strip():
             seen.add(key)
