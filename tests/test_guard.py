@@ -177,7 +177,7 @@ def test_review_only_count(proj):
 
 
 def test_evidence_block_may_name_several_tests(proj):
-    """Hardening 43 (a): one block per mutation; its heading names every test the one break turned red."""
+    """Hardening 43 (a): one block per mutation; its heading names the tests that the one break turned red."""
     (proj / ".review").mkdir()
     (proj / ".review/evidence.md").write_text(
         "### test: tests/x.py::test_a, tests/x.py::test_b\nbroken: flipped sign\nred: AssertionError\n"

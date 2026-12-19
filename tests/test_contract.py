@@ -737,6 +737,28 @@ def test_pack_doctrine_names_slim_path_candidates(tmp_path):
     assert "charts/**" not in dbt and "analyses/**" not in py
 
 
+def test_the_dbt_doctrine_explains_the_helper(tmp_path):
+    """Hardening 60 (a) and 61 (a), (c), (d): what finance had to find out on its first dbt mutation."""
+    text = (
+        render(tmp_path / "p", **DBT_ANSWERS) / "docs/scaffold/testing.md"
+    ).read_text()
+    for sentence in (
+        "A break in a model can also turn tests red that are not dbt tests.",
+        "name only the dbt tests in the block.",
+        "In a project with the Python pack, the guard refuses the block otherwise.",
+        "A data test reads the table or view that an earlier run built, so it does not see a break in that model.",
+        "Or write the block by hand, in a development target only:",
+        "build the model after the break, and build it again after the restore.",
+        "If dbt finds no profile, the helper prints a `hint:` line.",
+        "Set both variables to the same folder.",
+        "dbt-core 1.12 and dbt-oss read `DBT_ENGINE_PROFILES_DIR` first.",
+        "dbt-core 1.10 and 1.11 read only `DBT_PROFILES_DIR`.",
+    ):
+        assert sentence in text, sentence
+    # this advice sent a data test into "stayed green with the break"
+    assert "name a data test in `tests:`, and the named run selects it" not in text
+
+
 def _block_entries(p, source: str) -> list[dict]:
     sb = load_module(p / "scripts/scaffold/sync_blocks.py", "sb_contract")
     parts = sb.parse_source((p / sb.BLOCKS / (source + sb.SUFFIX)).read_text(), source)
