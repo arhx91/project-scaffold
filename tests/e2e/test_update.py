@@ -74,15 +74,21 @@ def test_update_from_v010_renames_skills_and_migrates_to_one_shape(tmp_path):
     commit_working_tree(clone)
     sh(["git", "tag", "-f", f"v{version}"], clone)
     update = [*SCAFFOLD, "update", "--dest", str(proj), "--base-branch", branch]
-    outside = tmp_path / "outside-env"
-    env = ENV | {
-        "UV_PROJECT_ENVIRONMENT": str(outside),
-        "UV_PROJECT": str(tmp_path / "other-project"),
-    }
+    # a real project: without the fix, the `uv add` of the pin migration changes its files. The folder has to
+    # exist: uv 0.14.0 refuses to start without it, and uv 0.11.8 does not
+    outside, other = tmp_path / "outside-env", tmp_path / "other-project"
+    other.mkdir()
+    other_toml = (
+        '[project]\nname = "other"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+    )
+    (other / "pyproject.toml").write_text(other_toml)
+    env = ENV | {"UV_PROJECT_ENVIRONMENT": str(outside), "UV_PROJECT": str(other)}
     state = ["git", "for-each-ref", "--format=%(refname) %(objectname)"]
     before = sh(state, proj).stdout
     dry = sh([*update, "--dry-run"], tmp_path, env=env)
     assert sh(state, proj).stdout == before and not outside.exists()
+    assert [p.name for p in other.iterdir()] == ["pyproject.toml"]
+    assert (other / "pyproject.toml").read_text() == other_toml
     assert sh(["git", "status", "--porcelain"], proj).stdout == ""
     assert "the update makes one commit: chore(scaffold)" in dry.stdout
     assert (
