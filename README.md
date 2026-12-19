@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.9.2) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.9.3) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -317,16 +317,19 @@ Your own `make ci` and your CI workflow do not change. `scaffold-ci.yml` runs ne
 
 1. The working tree must be clean (`git status --porcelain` shows nothing). Copier refuses to update a dirty tree, so commit or stash first.
 2. The skill asks whether to run `make scaffold-ci` afterwards. A yes approves the fix-and-rerun loop.
-3. It runs `scaffold.py update --dest .`. The script reads the template version of the project from `_commit` in `.copier-answers.scaffold.yml`. It compares that version with the plugin version (plugin version = template version). If the project is older, the script creates the branch `scaffold-update-<YYYYMMDD-HHMM>` and runs copier on it, with `--vcs-ref v<plugin version>`. If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on. This is a 3-way merge, and it can leave conflict markers in files.
+3. It runs `scaffold.py update --dest . --dry-run` and shows you what the update changes: the files, the versions in `pyproject.toml`, the permissions and the conflicts. It asks whether to run the update. On no, there is nothing to clean up.
+4. It runs `scaffold.py update --dest .`. The script reads the template version of the project from `_commit` in `.copier-answers.scaffold.yml`. It compares that version with the plugin version (plugin version = template version). If the project is older, the script creates the branch `scaffold-update-<YYYYMMDD-HHMM>` and runs copier on it, with `--vcs-ref v<plugin version>`. If an earlier run in the same minute kept that name, the run adds `-2`, `-3` and so on. This is a 3-way merge, and it can leave conflict markers in files.
 
    If adopt wrote the scaffold's pre-commit `exclude` and the new version adds a scaffold-owned path, the update refreshes the scaffold part of that line after copier. Your own alternatives in the line stay. The script reads the owned paths from two preview renders, of your version and of the new one. The output line `pre-commit exclude:` names the outcome: `refreshed`, `unchanged` or `not refreshed`. If the file has no top-level `exclude`, the update skips this step and prints no `pre-commit exclude:` line. If you changed the line so that the script does not find the adopt-day pattern, the script makes no edit, and the outcome is `not refreshed`. The output line also names each owned path that your own `exclude` does not cover, even after `unchanged`. Add these paths by hand if your hooks rewrite those files.
 
-4. The script ends with one of these exit codes:
+   At its end, the script prints the same summary as the preview.
+
+5. The script ends with one of these exit codes:
    - 0: the update is done. If the project is already at the plugin version and `--base-branch` gives no new name, it prints "nothing to update" and creates no branch. Update the plugin to get a newer template.
    - 1: the update left conflicts. The script lists each file and line. `make scaffold-guard` runs the same conflict scan and fails until you resolve every conflict.
    - 2: the script refused, and nothing changed. Most refusals come before the branch exists. Examples: the project is newer than the plugin, the answers file is missing, or `_commit` is unreadable. More examples: the tag of the plugin version cannot be reached, HEAD is detached, or the tree is dirty. Another one: no `base_branch` in the answers and no `origin/HEAD` (run again with `--base-branch <name>`). On a v0.1.x project, the script can also roll the branch back. If a git hook refuses the rename commit, or if `git mv` fails, it rolls back.
    - 3: copier, or a step after it, failed. You are on the update branch. To leave it, restore the tree (see below), then run `git switch -` and `git branch -D <branch>`.
-5. After you resolve every conflict, the skill finishes:
+6. After you resolve every conflict, the skill finishes:
    - If `.claude/skills/isolated-review-personal/` exists, it writes that folder again (`scaffold.py personal-skill --dest .`).
    - It runs `make scaffold-hooks`.
    - If you approved it, it runs `make scaffold-ci`.
@@ -336,7 +339,12 @@ If `detect` finds dbt projects and the project has no dbt pack, the skill offers
 
 `scaffold.py update` has three more options:
 
-- `--dry-run` changes nothing. It prints the copier command that the update runs. On a v0.1.x project, it also prints step 0: record the hashes, `git mv` of the answers file, and the commit. If the answers file has no `decisions_dir`, it also prints the decisions folder that it detected. If the update will refresh the scaffold `exclude` line, it prints that edit too, or the `not refreshed` line.
+- `--dry-run` shows what the update changes, and does not change your project. It runs the update in a temporary clone and prints a summary.
+  - It needs the network. It takes about 20 seconds, or up to a minute if adopt wrote the scaffold's pre-commit `exclude`.
+  - It reads the last commit. It leaves out changes that are not committed and files that git ignores. If `.copier-answers.scaffold.yml` itself has such changes, it stops with exit code 2.
+  - It does not run the git hooks of your team.
+  - It also ends with exit code 0 if the update leaves conflicts. Exit code 2 means that the preview failed or that the script refuses the update.
+  - `--add-pack` and `--answers` keep their own plan. They print no summary.
 - `--ref <tag>` updates to a specific release, even at the plugin version.
 - `--base-branch <name>` passes the base branch. If git does not know the default branch of the remote, use it for the first update. After your team renames that branch, run the update with the new name. The new name replaces the recorded answer.
 
@@ -422,6 +430,13 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating to v0.9.3
+
+- No pin moves, so the update runs no migration. No check gets stricter. In your project, only the template version changes.
+- The preview comes with the plugin. So it also works for an update from an older template version.
+- `scaffold.py update --dry-run` no longer prints the copier command. A script that reads it from there has to change.
+- Projects with the dbt pack: the summary names a dbt-bouncer or SQL formatter version that is older than the pin of the scaffold, with the command that changes it. A pin of your team is a good reason to keep the old one. A newer dbt-bouncer can report failures that `.dbt-bouncer-baseline.json` does not hold.
 
 ### Updating to v0.9.2
 
@@ -617,7 +632,7 @@ The CI runner image is pinned to `ubuntu-24.04`, in this repository and, for gen
 
 The repository has its own make targets:
 
-- `make lint` runs ruff on the repository and a line-length check (120) on the template scripts. It also runs a format check on the scripts, the tests and the template scripts.
+- `make lint` runs ruff on the repository and a line-length check (120) on the template scripts. It also reads the scripts as Python 3.11, the oldest version that they declare, and runs a format check on the scripts, the tests and the template scripts.
 - `make test` runs the unit, contract and render tests, plus actionlint, zizmor and a pre-commit configuration check. It runs them in parallel (pytest-xdist). `make test-serial` runs the same tests in one process.
 - `make audit` runs a secret scan of this repository.
 - `make matrix` runs the render matrix. `make ci` runs it with lint, test and audit.

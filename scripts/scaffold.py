@@ -9,6 +9,7 @@ The skills only interview and call this."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -17,10 +18,12 @@ import keyword
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -2137,8 +2140,7 @@ def update_exclude_refresh(
     before: str, regexes: tuple[str, str, list[str], list[str]], ref: str
 ) -> tuple[str, str | None, str]:
     """Hardening 4 for update: the team file after the refresh, the edit line (None unless `refreshed`) and the
-    outcome line. The dry run and the real run both build their lines here, so the plan line matches the line of
-    the real run (review Minor 6)."""
+    outcome line."""
     old, new, new_owned, owned = regexes
     after, outcome = refresh_precommit_exclude(before, old, new)
     edit = (
@@ -2150,17 +2152,6 @@ def update_exclude_refresh(
         outcome, new_owned, f"template {ref}", before=before, after=after, owned=owned
     )
     return after, edit, line
-
-
-def update_exclude_preview(
-    text: str, regexes: tuple[str, str, list[str], list[str]], ref: str
-) -> str | None:
-    """Hardening 6 for update: the plan line of the refresh, from the same edit on the team file in memory. None
-    when nothing changes and the team's line misses no owned path."""
-    _, edit, line = update_exclude_refresh(text, regexes, ref)
-    if edit:
-        return edit
-    return None if line == "unchanged" else f"pre-commit exclude: {line}"
 
 
 TOP_REPOS = re.compile(r"^repos:", re.MULTILINE)
@@ -3051,6 +3042,325 @@ def _exclude_regexes(
         return None
 
 
+@dataclass(frozen=True)
+class UpdateRun:
+    """What update() decided before it changes anything: the real run and the preview share it."""
+
+    recorded: dict
+    data: dict[str, str]
+    target: str
+    src: str
+    legacy: bool
+    migrating: bool
+    refresh: bool
+    # the name in the commit before the update: a v0.1.x update renames the file
+    answers_name: str
+
+
+# a git hook or `git rebase -x` sets these: git in the clone would then write to the real repository
+# UV_PROJECT and UV_WORKING_DIR* send the `uv add` of a migration to another project
+PREVIEW_UNSET = (
+    "UV_PROJECT",
+    "UV_PROJECT_ENVIRONMENT",
+    "UV_WORKING_DIR",
+    "UV_WORKING_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+)
+# the lines of the scripts that an update runs
+OWN_OUTPUT = ("sync_blocks: ", "migrate ", "bump_tools: ")
+CLONE_CONFIG = (
+    "core.hooksPath=/dev/null",
+    "user.name=scaffold preview",
+    "user.email=preview@localhost",
+    "commit.gpgsign=false",
+    "maintenance.auto=false",
+    "gc.auto=0",
+)
+
+
+@contextlib.contextmanager
+def preview_env():
+    """No `uv add` of a migration installs the project (UV_PROJECT_ENVIRONMENT can name a real environment)."""
+    saved = dict(os.environ)
+    for name in PREVIEW_UNSET:
+        os.environ.pop(name, None)
+    os.environ["UV_NO_SYNC"] = "1"
+    # a timeout of an agent's shell sends SIGTERM, which ends Python before the temporary folder is deleted
+    old = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def preview_update(dest: Path, run: UpdateRun) -> int:
+    """Hardening 51: the real update in a temporary clone of the last commit. Exit 0, or 2 when it failed."""
+    if git(dest, "rev-parse", "--show-prefix").stdout.strip():
+        print(
+            f"the preview needs the top folder of the repository, and {dest} is a subfolder",
+            file=sys.stderr,
+        )
+        return 2
+    committed = git(dest, "show", f"HEAD:{run.answers_name}", check=False)
+    if (
+        committed.returncode
+        or committed.stdout != (dest / run.answers_name).read_text()
+    ):
+        print(
+            f"{run.answers_name} has changes that are not committed: commit the file first (the preview reads the"
+            " last commit)",
+            file=sys.stderr,
+        )
+        return 2
+    if git(dest, "status", "--porcelain").stdout.strip():
+        print(
+            "note: the preview leaves out the changes that are not committed. Commit or stash them before the"
+            " update itself."
+        )
+    with preview_env(), tempfile.TemporaryDirectory(prefix="scaffold-preview-") as tmp:
+        clone = Path(tmp) / dest.name
+        config = [arg for pair in CLONE_CONFIG for arg in ("-c", pair)]
+        made = git(
+            Path(tmp), "clone", "-q", *config, str(dest), str(clone), check=False
+        )
+        if made.returncode:
+            print(
+                f"the preview could not clone {dest}; nothing was changed:\n{made.stderr}",
+                file=sys.stderr,
+            )
+            return 2
+        exclude = Path(
+            git(
+                dest,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ).stdout.strip()
+        )
+        if exclude.is_file():  # local ignore rules are not part of a clone
+            (clone / ".git/info").mkdir(exist_ok=True)
+            shutil.copy(exclude, clone / ".git/info/exclude")
+        print(
+            "preview: the update runs in a temporary clone. Your project does not change.",
+            flush=True,
+        )
+        rc = run_update(clone, run, preview=True)
+    if rc not in (0, 1):
+        print(f"the preview failed; nothing was changed in {dest}", file=sys.stderr)
+        return 2
+    return 0
+
+
+SETTINGS = ".claude/settings.json"
+# "Updating to vX" is for each project below X. "Updating a vX project" is for a project at X or below: its steps
+# are the ones that an old project has to take by hand
+UPDATING = re.compile(
+    r"^### (Updating (to|a) v(\d+\.\d+\.(?:\d+|x))\b.*)$", re.MULTILINE
+)
+REQUIREMENT = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)"
+)
+
+
+def _at(dest: Path, base: str, path: str) -> str | None:
+    shown = git(dest, "show", f"{base}:./{path}", check=False)
+    return None if shown.returncode else shown.stdout
+
+
+def _now(dest: Path, path: str) -> str | None:
+    return (dest / path).read_text() if (dest / path).is_file() else None
+
+
+def untracked(dest: Path) -> frozenset[str]:
+    out = git(dest, "ls-files", "-o", "--exclude-standard", "-z").stdout
+    return frozenset(filter(None, out.split("\0")))
+
+
+def changed_files(
+    dest: Path, base: str, known: frozenset[str] = frozenset()
+) -> list[tuple[str, str, int, int]]:
+    """(A, M or D, path, lines added, lines removed) against the commit before the update. `known`: untracked files
+    from before it, which git hides from the clean-tree check with status.showUntrackedFiles=no."""
+    before = set(
+        git(dest, "ls-tree", "-r", "--name-only", "-z", base).stdout.split("\0")
+    )
+    rows = []
+    for rec in filter(
+        None,
+        git(
+            dest, "diff", "--numstat", "--no-renames", "--relative", "-z", base
+        ).stdout.split("\0"),
+    ):
+        plus, minus, path = rec.split("\t", 2)
+        kind = (
+            "D" if not os.path.lexists(dest / path) else "M" if path in before else "A"
+        )
+        rows.append(
+            (
+                kind,
+                path,
+                int(plus) if plus != "-" else 0,
+                int(minus) if minus != "-" else 0,
+            )
+        )
+    for path in untracked(dest) - known:
+        file = dest / path
+        plain = file.is_file() and not file.is_symlink()
+        rows.append(("A", path, len(file.read_bytes().splitlines()) if plain else 0, 0))
+    return sorted(set(rows), key=lambda r: r[1])
+
+
+def _requirements(text: str | None) -> dict[str, str]:
+    data = tomllib.loads(text or "")
+    project = data.get("project", {})
+    lists = [
+        project.get("dependencies", []),
+        *project.get("optional-dependencies", {}).values(),
+    ]
+    lists += data.get("dependency-groups", {}).values()
+    found: dict[str, set[str]] = {}
+    for spec in (s for specs in lists for s in specs if isinstance(s, str)):
+        if m := REQUIREMENT.match(spec):
+            found.setdefault(_dist(m[1]), set()).add(m[2].strip())
+    # two groups can name one tool, one of them without a version
+    return {name: " or ".join(sorted(v - {""})) for name, v in found.items()}
+
+
+def _permissions(text: str | None) -> set[tuple[str, str]]:
+    perms = json.loads(text or "{}").get("permissions", {})
+    return {
+        (lst, e)
+        for lst, entries in perms.items()
+        if isinstance(entries, list)
+        for e in entries
+    }
+
+
+def old_scaffold_paths() -> list[str]:
+    """Paths that an older template owned (template/migrations.yml). A moved seed and project.mk are the team's."""
+    ownership = yaml.safe_load((ROOT / "template/ownership.yml").read_text())
+    owned = _seed_spec(ownership["owned"])
+    entries = yaml.safe_load((ROOT / "template/migrations.yml").read_text())
+    return [".claude/skills/review/**"] + [
+        e["path"]
+        for e in entries
+        if e["action"] == "delete"
+        or (e["action"] == "move" and owned.match_file(e["to"]))
+    ]
+
+
+def old_tool_lines(answers: dict) -> list[str]:
+    """Hardening 62 (a): a stored tool version below the scaffold's pin, with the command that changes it."""
+    if "dbt" not in (answers.get("packs") or []):
+        return []
+    formatter = answers.get("sql_formatter")
+    lines = []
+    for tool, key, pin_key in (
+        ("dbt-bouncer", "dbt_bouncer_version", "dbt_bouncer_pin"),
+        (formatter, "sql_formatter_version", f"{formatter}_pin"),
+    ):
+        if pin_key not in PINS or (stored := _pin(answers.get(key))) is None:
+            continue
+        pin = PINS[pin_key]["default"]
+        if _version(stored) < _version(pin):
+            lines.append(
+                f"  {tool} {stored}, the scaffold pins {pin}: uvx {COPIER} update --vcs-ref=:current:"
+                f" -a {ANSWERS_FILE} --trust --defaults -d {key}={pin}"
+            )
+    return lines
+
+
+def update_summary(
+    dest: Path,
+    base: str,
+    answers_name: str,
+    target: str,
+    known: frozenset[str] = frozenset(),
+) -> list[str]:
+    """What the update changed, read from git and the files, never from what the run meant to do."""
+    old = yaml.safe_load(_at(dest, base, answers_name) or "") or {}
+    try:
+        new = yaml.safe_load(_now(dest, ANSWERS_FILE) or "") or {}
+    except yaml.YAMLError:
+        new = None
+    # conflict markers in the answers file give an error, or one long string
+    if not isinstance(new, dict):
+        new = {**old, "_commit": target}
+    out = ["", f"template {old.get('_commit')} -> {new.get('_commit')}"]
+    try:
+        low, high = (parse_template_version(str(a.get("_commit"))) for a in (old, new))
+    except ValueError:
+        low = high = (0, 0, 0)
+    sections = []
+    for title, kind, text in UPDATING.findall((ROOT / "README.md").read_text()):
+        version = _version(text.replace("x", "9999"))
+        if low < version <= high if kind == "to" else low <= version < high:
+            sections.append(f"  {title}")
+    if sections:
+        out += ["read these sections of the scaffold README:", *sections]
+    spec = _seed_spec(
+        yaml.safe_load((ROOT / "template/ownership.yml").read_text())["owned"]
+        + old_scaffold_paths()
+    )
+    rows = changed_files(dest, base, known)
+    for title, mine in (
+        ("files of the scaffold", True),
+        ("files of your team, or shared with the scaffold", False),
+    ):
+        part = [r for r in rows if spec.match_file(r[1]) is mine]
+        out.append(f"{title}: {len(part)}")
+        out += [
+            f"  {kind} {path} (+{plus} -{minus})" for kind, path, plus, minus in part
+        ]
+    try:
+        was, now = (
+            _requirements(_at(dest, base, "pyproject.toml")),
+            _requirements(_now(dest, "pyproject.toml")),
+        )
+        moved = [
+            f"  {n} {was[n]} -> {v}"
+            for n, v in sorted(now.items())
+            if n in was and was[n] != v
+        ]
+    # conflict markers, another encoding or an odd shape
+    except (ValueError, TypeError, AttributeError):
+        moved = ["  not read: pyproject.toml"]
+    if moved:
+        out += ["versions in pyproject.toml:", *moved]
+    if git(dest, "check-ignore", "-q", SETTINGS, check=False).returncode == 0:
+        out.append(f"permissions: not listed, because git ignores {SETTINGS}")
+    else:
+        try:
+            had, has = (
+                _permissions(_at(dest, base, SETTINGS)),
+                _permissions(_now(dest, SETTINGS)),
+            )
+            perms = [f"  + {lst}: {e}" for lst, e in sorted(has - had)] + [
+                f"  - {lst}: {e}" for lst, e in sorted(had - has)
+            ]
+        except (ValueError, TypeError, AttributeError):
+            perms = [f"  not read: {SETTINGS}"]
+        if perms:
+            out += [f"permissions in {SETTINGS}:", *perms]
+    if tools := old_tool_lines(new):
+        out += [
+            (
+                "tool versions older than the scaffold's. A pin of your team is a good reason to keep one. A newer"
+                " dbt-bouncer can report failures that the baseline does not hold. Commit the update first:"
+            ),
+            *tools,
+        ]
+    return out
+
+
 def update(
     dest: Path, ref: str | None, dry_run: bool, base_branch: str | None = None
 ) -> int:
@@ -3137,7 +3447,6 @@ def update(
         print(err, file=sys.stderr)
         return 2
     target = ref or f"v{PLUGIN_VERSION}"
-    cmd = update_argv(target, data)
     # by version, not by answers-file name: a rerun after an aborted run already has the rename committed
     migrating = project < ONE_SHAPE
     # Hardening 4: a version bump refreshes the adopt-day exclude. A renamed base branch adds no owned path.
@@ -3149,28 +3458,9 @@ def update(
         and (dest / PRECOMMIT).is_file()
         and TOP_EXCLUDE.search((dest / PRECOMMIT).read_bytes().decode()) is not None
     )
-    regexes = preview = None
-    if dry_run:
-        if refresh:
-            if (regexes := _exclude_regexes(recorded, data, target, src)) is None:
-                return 2
-            precommit = (dest / PRECOMMIT).read_bytes().decode()
-            preview = update_exclude_preview(precommit, regexes, target)
-        if legacy:
-            print(
-                dest,
-                f"(v0.1.x step 0) record pristine hashes; git mv {LEGACY_ANSWERS_FILE} {ANSWERS_FILE}; git commit",
-            )
-        if "decisions_dir" in data:
-            print(
-                f"decisions_dir is not in the answers file; detected {data['decisions_dir']} (a best guess)"
-            )
-        if "base_branch" in data:
-            print(f"base_branch: passing {data['base_branch']}")
-        if preview:
-            print(preview)
-        print(dest, " ".join(cmd))
-        return 0
+    run = UpdateRun(
+        recorded, data, target, src, legacy, migrating, refresh, answers_file.name
+    )
     top = git(dest, "rev-parse", "--absolute-git-dir", check=False)
     if top.returncode:
         print(f"{dest} is not a git repository: {top.stderr.strip()}", file=sys.stderr)
@@ -3182,6 +3472,8 @@ def update(
             file=sys.stderr,
         )
         return 2
+    if dry_run:
+        return preview_update(dest, run)
     # early: a dirty tree is refused before the slow render (the late check below is for the reset window)
     if git(dest, "status", "--porcelain").stdout.strip():
         print(
@@ -3189,6 +3481,17 @@ def update(
             file=sys.stderr,
         )
         return 2
+    return run_update(dest, run)
+
+
+def run_update(dest: Path, run: UpdateRun, preview: bool = False) -> int:
+    """The update itself, from the branch to the summary. `preview`: dest is the temporary clone, so the lines that
+    name the branch, or how to leave it, stay out."""
+    recorded, data, target, src = run.recorded, run.data, run.target, run.src
+    legacy, migrating, refresh = run.legacy, run.migrating, run.refresh
+    base, known = git(dest, "rev-parse", "HEAD").stdout.strip(), untracked(dest)
+    cmd = update_argv(target, data)
+    regexes = None
     # an aborted earlier run may have left these; after() must see only this run's hashes and list, and a left
     # marker would defer copier's sync task on a later update
     state = git_dir(dest)
@@ -3233,7 +3536,8 @@ def update(
             f"could not create branch {branch} (git refused the name)", file=sys.stderr
         )
         return 2
-    print(f"created branch {branch}")
+    if not preview:
+        print(f"created branch {branch}", flush=True)
     if legacy:
         # The one commit the tooling makes (spec §5.1 step 0): copier refuses a dirty tree, and a staged rename
         # counts as dirty. The team's hooks run normally (R2); a failing hook rolls everything back.
@@ -3250,10 +3554,22 @@ def update(
                 file=sys.stderr,
             )
             return 2
-        print(f"committed on {branch}: {RENAME_COMMIT_MSG}")
+        print(
+            f"the update makes one commit: {RENAME_COMMIT_MSG}"
+            if preview
+            else f"committed on {branch}: {RENAME_COMMIT_MSG}",
+            flush=True,
+        )
     try:
-        rc = subprocess.run(cmd, cwd=dest, check=False).returncode
+        # the preview holds copier's output back: copier and uv print progress lines that say nothing about the change
+        ran = subprocess.run(
+            cmd, cwd=dest, check=False, capture_output=preview, text=preview
+        )
+        rc = ran.returncode
     except OSError as e:
+        if preview:
+            print(f"could not run {cmd[0]} ({e})", file=sys.stderr)
+            return COPIER_FAILED
         print(
             f"could not run {cmd[0]} ({e}) after creating branch {branch}. To leave: `git switch -` and"
             f" `git branch -D {branch}`",
@@ -3261,6 +3577,12 @@ def update(
         )
         return COPIER_FAILED
     if rc:
+        if preview:
+            print(
+                f"{ran.stdout or ''}{ran.stderr or ''}\ncopier failed (exit {rc}); its output is above",
+                file=sys.stderr,
+            )
+            return COPIER_FAILED
         renamed = " (it holds the answers-file rename commit)" if legacy else ""
         print(
             f"copier failed (exit {rc}) after creating branch {branch}{renamed}; its output is above."
@@ -3269,6 +3591,10 @@ def update(
             file=sys.stderr,
         )
         return COPIER_FAILED
+    if preview:
+        for ln in (ran.stdout or "").splitlines():
+            if ln.startswith(OWN_OUTPUT):
+                print(ln)
     # after() wrote this list (the stale one is gone): shown even when conflicts are left
     if (legacy_targets := git_dir(dest) / LEGACY_TARGETS_FILE).is_file():
         print(f"{LEFTOVERS_HEADER}\n{legacy_targets.read_text()}")
@@ -3280,9 +3606,21 @@ def update(
             (dest / PRECOMMIT).write_bytes(text.encode())
             print(edit)
         print(f"pre-commit exclude: {line}")
-    if hits := conflict_scan(dest):
+    hits = conflict_scan(dest)
+    try:
+        print("\n".join(update_summary(dest, base, run.answers_name, target, known)))
+    except Exception as e:  # noqa: BLE001 the update is done: a summary never hides its conflicts or its exit code
         print(
-            "the update left conflicts; resolve them, then run make scaffold-guard:",
+            f"the summary failed ({type(e).__name__}: {e}): read git status and git diff",
+            file=sys.stderr,
+        )
+        if preview:
+            return COPIER_FAILED
+    if hits:
+        print(
+            "the update leaves conflicts in these places:"
+            if preview
+            else "the update left conflicts; resolve them, then run make scaffold-guard:",
             *hits,
             sep="\n  ",
         )
