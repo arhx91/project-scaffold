@@ -170,6 +170,94 @@ def test_parse_disables_partial_parse_and_errors_on_a_dropped_node(repo, engine)
     assert env["DBT_PARTIAL_PARSE"] == "false"
 
 
+@pytest.mark.parametrize(
+    ("engine", "version", "off"),
+    [
+        ("v1", "1.12.5", True),
+        ("v1", "1.12.0rc1", True),
+        ("v1", "1.13.0", True),
+        ("v1", "1.11.2", False),
+        ("v1", "1.9.4", False),
+        ("v1", "main", False),  # no two numbers: no crash
+        ("v2-oss", "2.0.11", False),
+    ],
+)
+def test_parse_turns_the_v2_parser_off_only_where_dbt_knows_it(
+    repo, engine, version, off
+):
+    """Hardening 59 (a): the v2 parser of dbt-core 1.12 reports a missing model as a warning of its own, so a broken
+    ref passes. Older dbt-core and dbt-oss print a note about the variable, and strict warnings make it an error."""
+    project(repo, ".", "jaffle")
+    g = gates(repo)
+    adapter = "" if engine == "v2-oss" else "1.11.0"
+    cfg = _cfg(g, ["."], engine=engine, dbt_version=version, adapter_version=adapter)
+    fake = Fake()
+    assert g.typecheck(repo, cfg, run=fake) == []
+    ((_, _, env),) = fake.calls
+    assert env.get("DBT_ENGINE_USE_V2_PARSER") == ("false" if off else None)
+    assert env["DBT_PARTIAL_PARSE"] == "false"
+
+
+WARN_ERROR_CLASH = "dbt.cli.exceptions.DbtUsageException: warn_error_options: not allowed with argument warn_error"
+DROPPED = "Test 'test.p.t' (tests/t.sql) depends on a node named 'nope' in package '' which was not found"
+
+
+def _event(name: str, msg: str) -> str:
+    return json.dumps({"info": {"name": name, "msg": msg}, "data": {}})
+
+
+@pytest.mark.parametrize(
+    ("code", "log", "expected"),
+    [
+        (0, _event("ParseInfo", "Performance info: x"), []),
+        (
+            0,
+            f"{_event('NodeNotFoundOrDisabled', DROPPED)}\n{_event('NodeNotFoundOrDisabled', 'second')}",
+            [f".: dbt parse failed: {DROPPED}\nsecond"],
+        ),
+        (
+            2,
+            f"{_event('MainReportVersion', 'Running with dbt')}\n{_event('MainEncounteredError', DROPPED)}",
+            [f".: dbt parse failed: Running with dbt\n{DROPPED}"],
+        ),
+    ],
+    ids=["healthy", "warn_error-false", "warn_error-true"],
+)
+def test_parse_works_next_to_warn_error(repo, code, log, expected):
+    """Hardening 59 (c): dbt-core refuses --warn-error-options when the team sets warn_error, true or false. The gate
+    parses again without the option. With false, dbt only warns and exits 0, so the gate reads the event."""
+    project(repo, ".", "jaffle")
+    g = gates(repo)
+    fake = Fake(
+        fail={
+            "--warn-error-options": (2, WARN_ERROR_CLASH),
+            "--log-format": (code, log),
+        }
+    )
+    assert g.typecheck(repo, _cfg(g, ["."]), run=fake) == expected
+    (first, _, env), (second, _, env_again) = fake.calls
+    i = second.index("parse")
+    assert second[i - 6 : i] == [
+        "--no-partial-parse",
+        "--log-format",
+        "json",
+        "--log-level",
+        "info",
+        "--no-quiet",
+    ]
+    assert env_again == env and second[i:] == first[first.index("parse") :]
+
+
+def test_parse_runs_once_after_another_failure(repo):
+    project(repo, ".", "jaffle")
+    g = gates(repo)
+    fake = Fake(fail={"parse": (2, "Compilation Error in model x")})
+    assert g.typecheck(repo, _cfg(g, ["."]), run=fake) == [
+        ".: dbt parse failed: Compilation Error in model x"
+    ]
+    assert len(fake.calls) == 1
+
+
 # probe-deps3.log and probe-deps4.log (plan F2, F3), cut to the fields the parser reads
 V1_EVENTS = [
     '{"info": {"name": "MainReportVersion", "msg": "Running with dbt=1.12.5"}, "data": {}}',
@@ -2076,7 +2164,7 @@ def test_mutate_run_outside_any_project_is_an_error(repo):
     assert fake.calls == []
 
 
-def test_mutate_run_names_a_dbt_run_that_ran_no_test(repo):
+def test_mutate_run_names_a_dbt_run_that_ran_no_test(repo, capsys):
     """dbt stops before any test (a compile error of the project): the error carries dbt's last lines."""
     g = _probe(repo)
     fake = DbtTest({}, code=2, extra="Compilation Error in model order_status")
@@ -2087,6 +2175,32 @@ def test_mutate_run_names_a_dbt_run_that_ran_no_test(repo):
         ".: dbt test ran no test (exit 2): "
     ), errors
     assert "Compilation Error in model order_status" in errors[0]
+    assert capsys.readouterr().out == ""  # no hint: the profile is not the cause
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Error: Invalid value for '--profiles-dir': Path '/home/x/.dbt' does not exist.",
+        "Runtime Error\n  Could not find profile named 'shop'",
+        '[error] [InvalidConfig (dbt1005)]: no profiles.yml found (searched: ["/x/profiles.yml"])',
+        "[error] [InvalidConfig (dbt1005)]: No profiles.yml found at `/nope/profiles.yml`.",
+        "[error] [IoError (dbt1001)]: Profile 'shop' not found in profiles.yml",
+    ],
+)
+def test_mutate_run_hints_at_a_missing_profile(repo, capsys, message):
+    """Hardening 61 (b): without the hint, the last line sends the reader to the ids in tests:, the wrong cause."""
+    g = _probe(repo)
+    fake = DbtTest({}, code=2, extra=_event("MainEncounteredError", message))
+    errors = g.mutate_run(
+        repo, _cfg(g, ["."]), "models/order_status.sql", ["t"], False, None, run=fake
+    )
+    assert len(errors) == 1 and "dbt test ran no test" in errors[0]
+    hint = (
+        "hint: dbt found no profile. Set DBT_PROFILES_DIR and DBT_ENGINE_PROFILES_DIR to the folder that holds"
+        " your profiles.yml (docs/scaffold/testing.md, the dbt section)"
+    )
+    assert capsys.readouterr().out.splitlines() == [hint]
 
 
 def test_mutate_run_with_every_name_unknown_prints_nothing(repo, capsys):

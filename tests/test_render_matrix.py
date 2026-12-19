@@ -735,12 +735,14 @@ def test_dbt_yml_header_keeps_the_template_version(dbt_proj):
 def _says_one_block_per_mutation(text: str) -> None:
     assert "one block per mutation" in text
     assert "`### test: <ids>`" in text
+    assert "names the tests that the one break turned red" in text
     assert "without line numbers" in text
     # Hardening 43 (d, e): both core texts give the id, diff and superseded rules in the same words
     assert (
         "Write each id exactly as the test runner prints it, escapes included, and separate ids with commas"
         " (a comma inside `[...]` belongs to the id). Each block names at least one test from a file the change"
-        " touches. A fix round marks a block it made stale with `superseded: <why>`. The evidence file is local"
+        " touches. A fix round marks a block it made stale with `superseded: <why>`. When no other block names"
+        " a test of the retired block, write a new block for that test. The evidence file is local"
         " (git ignores `.review/`), so CI prints `evidence: not checked`."
     ) in text
 

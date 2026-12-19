@@ -55,6 +55,8 @@ A Mesh project on v1 resolves its upstream projects through dbt-loom. The gate r
 
 A `ref` that does not resolve gives `which was not found` on v1 and `DependencyNotFound` on v2-oss. In a test, it gives `depends on a node named '<name>' in package ''` on v1 and `NodeNotFoundOrDisabled` on v2-oss.
 
+The gate turns the v2 parser of dbt-core 1.12 or later off for its own parse, because that parser lets a broken `ref` in a test pass. If your project sets `warn_error`, dbt-core refuses the gate's `--warn-error-options`. The gate then parses a second time without that option, and a broken `ref` still fails.
+
 On success, the gate prints one line per project. The line names the tools and the file of their versions. An example: `scaffold-dbt-typecheck: .: dbt parse passed (dbt-core 1.12.7, dbt-duckdb 1.11.0 (versions from dbt.yml))`.
 
 ### scaffold-dbt-lint
@@ -875,3 +877,23 @@ Not tested. The probes ran on an Enterprise account, not on a trial. After the 1
 ### How do I switch from the platform back to self-hosted?
 
 Run `/scaffold:update-project` with `{"orchestration": "self-hosted"}`. Copier then removes `.github/workflows/scaffold-dbt-jobs.yml` and `scripts/scaffold/dbt_jobs.py`, and the two platform targets. The audit no longer checks `jobs/*.yml`. The jobs stay in dbt platform, and nothing syncs them any more. Delete them in the platform UI, or keep them and edit them there. The `jobs/` folders and the platform egress record stay in the repository, because the team owns them. Remove the platform secrets and the environment `scaffold-dbt-jobs` in GitHub.
+
+### Can I use `make scaffold-mutate` without a committed dbt profile?
+
+Yes. If your profile is in `~/.dbt`, you need no extra step. If you have no profile there, add this to your own `Makefile`. It writes a profile into a temporary folder before each run. `ci/profiles.yml` stands for your own source. Replace the `cp` line with the command that writes your profile. Point the profile at a development target or at test data.
+
+```make
+ifneq (,$(filter scaffold-mutate,$(MAKECMDGOALS)))
+override DBT_PROFILES_DIR := $(shell mktemp -d)
+override DBT_ENGINE_PROFILES_DIR := $(DBT_PROFILES_DIR)
+export DBT_PROFILES_DIR DBT_ENGINE_PROFILES_DIR
+.PHONY: mutate-profile
+scaffold-mutate: mutate-profile
+mutate-profile:
+	@cp ci/profiles.yml "$(DBT_PROFILES_DIR)/"
+endif
+```
+
+- `override` wins over a value from the shell or the command line. So the test runs of the helper do not use a profile from outside.
+- A `dbt build ... --empty` command from a `hint:` line runs outside make. Set both variables yourself before you run it.
+- Each run leaves its temporary folder behind, with the profile and any password in it.

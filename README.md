@@ -15,7 +15,7 @@ The project has two parts in one git repository:
 
 The same repository is also the plugin marketplace `arhx91-scaffold`. Claude Code installs the plugin from it.
 
-This release (v0.9.1) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
+This release (v0.9.2) ships the core, the Python pack and the dbt pack. A pack adds the tools of one stack. You can adopt the core into an existing repository. The Python pack is for new projects only. The dbt pack is for existing dbt repositories only: add it at adopt, or later with `/scaffold:update-project`.
 
 Pack guides: [Python](docs/packs/python.md), [dbt](docs/packs/dbt.md).
 
@@ -422,6 +422,14 @@ The update to v0.5.0 adds four keys to `scripts/scaffold/dbt.yml`: `fabric_sql_h
 - Run the scaffold update (`/scaffold:update-project`) before you run the gates. The new `dbt_gates.py` needs only `duckdb_version`. The other three keys belong to the warehouse script `dbt_warehouse.py` of the billed tier. A half-applied update stops with `run the scaffold update to render it`. Without `duckdb_version`, every dbt gate stops. Without one of the other keys, the targets of the billed tier stop. For example, a resolved conflict can drop a new line of `dbt.yml`.
 - A BigQuery project with the billed tier needs no manual step after the update. Its egress record has no `**Adapter:**` line, and the scaffold reads such a record as BigQuery.
 - A project on the `duckdb` adapter, on engine v1, now pins DuckDB 1.5.6 in its dbt env. This applies with or without the billed tier.
+
+### Updating to v0.9.2
+
+- No pin moves, so the update runs no migration.
+- Projects with the dbt pack: the typecheck and test gates and the target `scaffold-dbt-bouncer-baseline` can turn red on a `ref` that is broken today. That happens when dbt's v2 parser is on, in the variable `DBT_ENGINE_USE_V2_PARSER`, in `dbt_project.yml` or in `~/.dbt/user_settings.yml`. The gates now turn that parser off for their own parse. Fix the `ref`.
+- Projects with the dbt pack that set `warn_error`: the typecheck and test gates and the target `scaffold-dbt-bouncer-baseline` were always red since v0.8.0 on dbt-core, and now work.
+- Projects with the dbt pack: `make scaffold-mutate` prints a `hint:` line when dbt finds no profile. The dbt section of `docs/scaffold/testing.md` says how to set one, and when a data test is the wrong test for a break.
+- Text changes. `docs/scaffold/testing.md` and the managed `CLAUDE.md` block say that `### test:` names the tests that the one break turned red. They also say when a retired block needs a new one.
 
 ### Updating to v0.9.1
 

@@ -58,6 +58,32 @@ def test_typecheck_fails_on_a_test_with_an_unresolved_ref(tmp_path, engine):
     assert P7_TEST_UNRESOLVED_REF[engine] in out
 
 
+def test_typecheck_fails_on_an_unresolved_ref_with_the_v2_parser_on(tmp_path):
+    """Hardening 59 (a): the developer's terminal turns dbt's v2 parser on. The gate turns it off for its parse."""
+    fx = adopted_dbt_repo(tmp_path)
+    env = ENV | {"DBT_ENGINE_USE_V2_PARSER": "true"}
+    sh(["make", "scaffold-dbt-typecheck"], fx, env=env)
+    (fx / "tests/t.sql").write_text("select * from {{ ref('no_such_model') }}\n")
+    r = sh(["make", "scaffold-dbt-typecheck"], fx, ok=False, env=env)
+    assert r.returncode != 0, r.stdout + r.stderr
+    assert P7_TEST_UNRESOLVED_REF["v1"] in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_typecheck_works_in_a_project_that_sets_warn_error(tmp_path, value):
+    """Hardening 59 (c): dbt-core refuses the gate's option next to warn_error, with either value."""
+    fx = adopted_dbt_repo(tmp_path)
+    with (fx / "dbt_project.yml").open("a") as f:
+        f.write(f"\nflags:\n  warn_error: {value}\n")
+    sh(["make", "scaffold-dbt-typecheck"], fx)
+    (fx / "tests/t.sql").write_text("select * from {{ ref('no_such_model') }}\n")
+    r = sh(["make", "scaffold-dbt-typecheck"], fx, ok=False)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, out
+    assert "scaffold-dbt-typecheck: .: dbt parse failed" in out
+    assert P7_TEST_UNRESOLVED_REF["v1"] in out
+
+
 def test_lint_flags_a_changed_file_and_ignores_unchanged_debt(tmp_path):
     fx = adopted_dbt_repo(tmp_path, sql_formatter="sqlfluff")
     clean = sh(
