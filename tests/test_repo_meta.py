@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -268,6 +269,41 @@ def test_make_lint_checks_the_line_length_of_template_scripts():
         and "template/project/scripts" in ln
         and "$(PACK_SCRIPTS)" not in ln
     ] == []
+
+
+def test_make_lint_reads_each_script_as_its_oldest_python(tmp_path):
+    """Hardening 63: the scripts declare Python 3.11 and this repository runs a newer one, so `make lint` accepted a
+    backslash inside an f-string expression, which 3.11 refuses."""
+    shown = subprocess.run(
+        ["make", "-n", "lint"], cwd=REPO, capture_output=True, text=True, check=True
+    ).stdout
+    (line,) = (ln for ln in shown.splitlines() if "--target-version py311" in ln)
+    args = shlex.split(line)
+    named = {a for a in args if a.endswith(("scripts", "}"))}
+    scripts = [
+        p.relative_to(REPO)
+        for folder in ("scripts", "template/project/scripts")
+        for p in (REPO / folder).rglob("*.py*")
+        if p.is_file()
+        and p.suffix != ".pyc"
+        and 'requires-python = ">=3.11"' in p.read_text()
+    ]
+    assert len(scripts) >= 10
+    # ruff walks a folder for .py files only, so a brace-named pack script has to be an argument
+    assert [
+        str(p)
+        for p in scripts
+        if str(p) not in named
+        and not (p.suffix == ".py" and any(str(p).startswith(f"{n}/") for n in named))
+    ] == []
+    ruff = [a for a in args if a not in named]
+    planted = tmp_path / "planted.py"
+    for text, code in (("print(f\"{'\\n'.join([])}\")\n", 1), ('print(f"{[]}")\n', 0)):
+        planted.write_text(text)
+        ran = subprocess.run(
+            [*ruff, str(planted)], cwd=REPO, capture_output=True, text=True, check=False
+        )
+        assert ran.returncode == code, ran.stdout + ran.stderr
 
 
 def test_make_ci_still_runs_the_render_matrix():

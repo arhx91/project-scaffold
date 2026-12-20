@@ -5,10 +5,14 @@ import json
 
 import pytest
 from helpers import REPO
-from support import commit_working_tree, sh
+from support import ENV, SCAFFOLD, commit_working_tree, sh
 
 pytestmark = pytest.mark.e2e
 V010_SHA = "321f19d734cf5baa27f9f3705ff17a4d2bf4041c"  # the v0.1.0 release commit
+
+
+def summary(r) -> str:
+    return r.stdout[r.stdout.index("\ntemplate ") :]
 
 
 def test_update_from_v010_renames_skills_and_migrates_to_one_shape(tmp_path):
@@ -69,20 +73,33 @@ def test_update_from_v010_renames_skills_and_migrates_to_one_shape(tmp_path):
 
     commit_working_tree(clone)
     sh(["git", "tag", "-f", f"v{version}"], clone)
-    out = sh(
-        [
-            "uv",
-            "run",
-            "--script",
-            str(REPO / "scripts/scaffold.py"),
-            "update",
-            "--dest",
-            str(proj),
-            "--base-branch",
-            branch,
-        ],
-        tmp_path,
+    update = [*SCAFFOLD, "update", "--dest", str(proj), "--base-branch", branch]
+    # a real project: without the fix, the `uv add` of the pin migration changes its files. The folder has to
+    # exist: uv 0.14.0 refuses to start without it, and uv 0.11.8 does not
+    outside, other = tmp_path / "outside-env", tmp_path / "other-project"
+    other.mkdir()
+    other_toml = (
+        '[project]\nname = "other"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
     )
+    (other / "pyproject.toml").write_text(other_toml)
+    env = ENV | {"UV_PROJECT_ENVIRONMENT": str(outside), "UV_PROJECT": str(other)}
+    state = ["git", "for-each-ref", "--format=%(refname) %(objectname)"]
+    before = sh(state, proj).stdout
+    dry = sh([*update, "--dry-run"], tmp_path, env=env)
+    assert sh(state, proj).stdout == before and not outside.exists()
+    assert [p.name for p in other.iterdir()] == ["pyproject.toml"]
+    assert (other / "pyproject.toml").read_text() == other_toml
+    assert sh(["git", "status", "--porcelain"], proj).stdout == ""
+    assert "the update makes one commit: chore(scaffold)" in dry.stdout
+    assert (
+        "scaffold-update-" not in dry.stdout
+        and "copier@" not in summary(dry).split("tool versions")[0]
+    )
+    out = sh(update, tmp_path)
+    assert "  ruff " in summary(
+        dry
+    )  # presence sibling: the update crossed v0.7.2, whose migration runs uv add
+    assert summary(dry) == summary(out)
     assert "created branch scaffold-update-" in out.stdout
     assert (
         f"_commit: v{version}\n" in (proj / ".copier-answers.scaffold.yml").read_text()

@@ -1385,3 +1385,14 @@ def test_owned_patterns_are_append_only():
     assert "scripts/scaffold/**" in old  # presence sibling: the released list is read
     assert [p for p in old if p not in new] == [], f"owned patterns of {prev} missing"
     assert _is_subsequence(old, new), f"owned patterns of {prev} changed order"
+
+
+def test_the_update_skill_previews_before_it_updates():
+    """Hardening 51: a person sees what changes, and says yes, before the update makes a branch."""
+    text = (REPO / "skills/update-project/SKILL.md").read_text()
+    step = text.split("\n8. ", 1)[1].split("\n9. ", 1)[0]
+    command = "scaffold.py update --dest ."
+    preview = step.index(f"{command} --dry-run`")
+    question = step.index("Run this update?")
+    real = step.index(f"{command}`")
+    assert preview < step.index("nothing to update") < question < real

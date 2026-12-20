@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import signal
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -494,24 +495,25 @@ PRE_ONE_SHAPE = "v0.1.9"
 
 
 def test_update_older_project_runs_copier_at_the_plugin_version(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, copier_spy
 ):
     calls = _fake_ls_remote(monkeypatch, 0)
-    proj = _project(tmp_path, _older(PLUGIN_V))
+    proj = _committed(_project(tmp_path, _older(PLUGIN_V)))
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
-    out = capsys.readouterr().out.strip().splitlines()
     copier_cmd = f"uvx {sc.COPIER} update --trust --defaults -a .copier-answers.scaffold.yml --vcs-ref v{PLUGIN_V}"
-    assert out == [f"{proj} {copier_cmd}"]  # cwd is the project
+    assert [" ".join(c) for c in copier_spy] == [copier_cmd]
     assert calls == [
         ("https://github.com/arhx91/project-scaffold.git", f"refs/tags/v{PLUGIN_V}")
     ]
 
 
-def test_update_describe_form_of_older_version_updates(tmp_path, monkeypatch, capsys):
+def test_update_describe_form_of_older_version_updates(
+    tmp_path, monkeypatch, copier_spy
+):
     _fake_ls_remote(monkeypatch, 0)
-    proj = _project(tmp_path, _older(PLUGIN_V) + "-2-gc94f9a5")
+    proj = _committed(_project(tmp_path, _older(PLUGIN_V) + "-2-gc94f9a5"))
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
-    assert f"--vcs-ref v{PLUGIN_V}" in capsys.readouterr().out
+    assert copier_spy == [sc.update_argv(f"v{PLUGIN_V}", {})]
 
 
 def test_update_equal_version_has_nothing_to_do(tmp_path, capsys):
@@ -558,19 +560,19 @@ def test_update_missing_tag_refused(tmp_path, monkeypatch, capsys):
     assert MISSING_TAG in captured.err and "copier@" not in captured.out
 
 
-def test_update_local_src_skips_the_tag_check(tmp_path, capsys):
-    proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
+def test_update_local_src_skips_the_tag_check(tmp_path, copier_spy):
+    proj = _committed(_project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone")))
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
-    assert f"--vcs-ref v{PLUGIN_V}" in capsys.readouterr().out
+    assert copier_spy == [sc.update_argv(f"v{PLUGIN_V}", {})]
 
 
 def test_update_explicit_ref_runs_copier_at_that_ref_and_skips_the_tag_check(
-    tmp_path, capsys
+    tmp_path, copier_spy
 ):
-    proj = _project(tmp_path, f"v{PLUGIN_V}")
+    proj = _committed(_project(tmp_path, f"v{PLUGIN_V}"))
     argv = ["update", "--dest", str(proj), "--ref", "HEAD", "--dry-run"]
     assert sc.main(argv) == 0
-    assert "--vcs-ref HEAD" in capsys.readouterr().out
+    assert copier_spy == [sc.update_argv("HEAD", {})]
 
 
 def _git(*args: str, cwd) -> None:
@@ -1481,14 +1483,22 @@ def offline_preview(monkeypatch):
     monkeypatch.setattr(sc, "timestamp", lambda: "20260930-1200")
 
 
+class _CopierCalls(list):
+    """The commands, and an optional hook that stands in for copier: it gets the folder and the environment, and can
+    return its own result."""
+
+    on_call = None
+
+
 @pytest.fixture
 def copier_spy(monkeypatch):
-    real, calls = subprocess.run, []
+    real, calls = subprocess.run, _CopierCalls()
 
     def spy(cmd, **kw):
         if any("copier@" in str(c) for c in cmd):
             calls.append([str(c) for c in cmd])
-            return subprocess.CompletedProcess(cmd, 0)
+            ran = calls.on_call and calls.on_call(Path(kw["cwd"]), dict(sc.os.environ))
+            return ran or subprocess.CompletedProcess(cmd, 0)
         return real(cmd, **kw)
 
     monkeypatch.setattr(sc.subprocess, "run", spy)
@@ -1895,7 +1905,7 @@ def _committed(proj):
 
 
 def test_update_passes_a_detected_decisions_dir_only_when_the_answers_lack_it(
-    tmp_path, capsys
+    tmp_path, copier_spy
 ):
     proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
     (proj / ".copier-answers.scaffold.yml").write_text(
@@ -1903,27 +1913,26 @@ def test_update_passes_a_detected_decisions_dir_only_when_the_answers_lack_it(
     )
     (proj / "adr").mkdir()
     (proj / "adr/0001-x.md").write_text("# x\n")
+    _committed(proj)
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
-    assert "--data decisions_dir=adr" in capsys.readouterr().out
+    assert "decisions_dir=adr" in copier_spy.pop()
     (proj / ".copier-answers.scaffold.yml").write_text(
         f"_commit: {_older(PLUGIN_V)}\n_src_path: {tmp_path / 'clone'}\ndecisions_dir: adr\nbase_branch: main\n"
     )
+    _git("commit", "-qam", "record it", cwd=proj)
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
     assert (
-        "--data" not in capsys.readouterr().out
+        "--data" not in copier_spy.pop()
     )  # sibling: a recorded answer is never overridden
 
 
-def test_legacy_dry_run_announces_step_0(tmp_path, capsys):
-    proj = _project(
-        tmp_path, _older(PLUGIN_V), src=str(tmp_path / "project-scaffold"), legacy=True
-    )
+def test_legacy_dry_run_announces_step_0(tmp_path, copier_spy, stub_render, capsys):
+    src = str(tmp_path / "project-scaffold")
+    proj = _committed(_project(tmp_path, PRE_ONE_SHAPE, src=src, legacy=True))
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert (
-        "git mv .copier-answers.yml .copier-answers.scaffold.yml" in out
-        and "-a .copier-answers.scaffold.yml" in out
-    )
+    assert f"the update makes one commit: {sc.RENAME_COMMIT_MSG}" in out
+    assert len(copier_spy) == 1
     assert (proj / ".copier-answers.yml").is_file()  # dry run: nothing moved
 
 
@@ -2489,7 +2498,7 @@ def test_new_takes_the_unborn_branch_of_its_own_git_init(
 
 
 def test_update_passes_a_detected_base_branch_only_when_the_answers_lack_it(
-    tmp_path, capsys
+    tmp_path, copier_spy
 ):
     proj = _committed(
         _project(
@@ -2498,16 +2507,15 @@ def test_update_passes_a_detected_base_branch_only_when_the_answers_lack_it(
     )
     _origin_head(proj, "develop")
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
-    assert "--data base_branch=develop" in capsys.readouterr().out
+    assert "base_branch=develop" in copier_spy.pop()
     af = proj / ".copier-answers.scaffold.yml"
     af.write_text(af.read_text() + "base_branch: main\n")
+    _git("commit", "-qam", "record it", cwd=proj)
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
-    assert (
-        "base_branch=" not in capsys.readouterr().out
-    )  # sibling: a recorded answer is kept
+    assert "--data" not in copier_spy.pop()  # sibling: a recorded answer is kept
 
 
-def test_update_without_a_base_branch_names_the_flag(tmp_path, capsys):
+def test_update_without_a_base_branch_names_the_flag(tmp_path, copier_spy, capsys):
     proj = _committed(
         _project(
             tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"), base_branch=None
@@ -2521,23 +2529,21 @@ def test_update_without_a_base_branch_names_the_flag(tmp_path, capsys):
     )  # sibling
 
 
-def test_update_base_branch_flag_overrides_the_recorded_answer(tmp_path, capsys):
+def test_update_base_branch_flag_overrides_the_recorded_answer(tmp_path, copier_spy):
     """Review Focus 4: the team renamed its default branch after adoption."""
-    proj = _project(
-        tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone")
+    proj = _committed(
+        _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
     )  # records base_branch: main
     assert (
         sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "trunk"])
         == 0
     )
-    assert "--data base_branch=trunk" in capsys.readouterr().out
+    assert "base_branch=trunk" in copier_spy.pop()
     assert (
         sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "main"])
         == 0
     )
-    assert (
-        "base_branch=" not in capsys.readouterr().out
-    )  # sibling: an equal answer passes nothing
+    assert "--data" not in copier_spy.pop()  # sibling: an equal answer passes nothing
     assert (
         sc.main(
             ["update", "--dest", str(proj), "--dry-run", "--base-branch", "bad name"]
@@ -2584,11 +2590,12 @@ def test_update_records_the_base_branch_the_answers_file_lacked(tmp_path, monkey
 
 @pytest.mark.parametrize("recorded", ["1.10", "true", "bad name"])
 def test_update_refuses_a_recorded_base_branch_that_is_not_a_branch_name(
-    tmp_path, capsys, recorded
+    tmp_path, copier_spy, capsys, recorded
 ):
     """An unquoted 1.10 in hand-edited YAML loads as the float 1.1: never pass on a changed name."""
-    proj = _project(
-        tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"), base_branch=recorded
+    src = str(tmp_path / "clone")
+    proj = _committed(
+        _project(tmp_path, _older(PLUGIN_V), src=src, base_branch=recorded)
     )
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
     assert "--base-branch" in capsys.readouterr().err
@@ -2597,7 +2604,7 @@ def test_update_refuses_a_recorded_base_branch_that_is_not_a_branch_name(
         sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "1.10"])
         == 0
     )
-    assert "--data base_branch=1.10" in capsys.readouterr().out
+    assert "base_branch=1.10" in copier_spy.pop()
 
 
 # --- v0.2.1: framework files — guard baseline and adoption record (spec §2.2 practices 2 and 6, R7-R9, R17) ---
@@ -3671,21 +3678,18 @@ def test_the_record_rules_are_one_rule_with_migrate_py(tmp_path, monkeypatch):
 
 
 def test_update_base_branch_at_the_plugin_version_is_not_nothing_to_do(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, monkeypatch, copier_spy
 ):
     """Review Focus 4 at the same version: the rename runs at the project's own `_commit`, not an early exit."""
-    proj = _project(
-        tmp_path, f"v{PLUGIN_V}", src=str(tmp_path / "clone"), base_branch="master"
-    )
+    src = str(tmp_path / "clone")
+    proj = _committed(_project(tmp_path, f"v{PLUGIN_V}", src=src, base_branch="master"))
     assert (
         sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "main"])
         == 0
     )
     out = capsys.readouterr().out
-    assert (
-        f"--data base_branch=main --vcs-ref v{PLUGIN_V}" in out
-        and "nothing to update" not in out
-    )
+    assert copier_spy.pop() == sc.update_argv(f"v{PLUGIN_V}", {"base_branch": "main"})
+    assert "nothing to update" not in out
     assert (
         sc.main(["update", "--dest", str(proj), "--dry-run", "--base-branch", "master"])
         == 0
@@ -3695,7 +3699,7 @@ def test_update_base_branch_at_the_plugin_version_is_not_nothing_to_do(
     )  # sibling: an equal answer keeps the early exit and says so
     assert (
         "nothing to update. The base branch is already master." in out
-        and "copier@" not in out
+        and copier_spy == []
     )
     assert (
         sc.main(
@@ -3711,8 +3715,7 @@ def test_update_base_branch_at_the_plugin_version_is_not_nothing_to_do(
         sc.main(["update", "--dest", str(remote), "--dry-run", "--base-branch", "main"])
         == 2
     )
-    out = capsys.readouterr().out
-    assert calls and "copier@" not in out
+    assert calls and copier_spy == []
 
 
 def test_update_at_the_plugin_version_records_a_renamed_base_branch(
@@ -5484,49 +5487,59 @@ STALE = [
 
 
 @pytest.mark.parametrize(
-    ("precommit", "new_files", "old_files", "line"),
+    ("precommit", "new_files", "old_files", "lines"),
     [
-        (f"exclude: '{OLD_RX}'\nrepos: []\n", STALE, UPDATE_OLD, REFRESHED_PLAN),
+        (
+            f"exclude: '{OLD_RX}'\nrepos: []\n",
+            STALE,
+            UPDATE_OLD,
+            [
+                REFRESHED_PLAN,
+                f"pre-commit exclude: refreshed with the owned paths of template v{PLUGIN_V}",
+            ],
+        ),
         # no line (declined, or a `new` project): review Minor 5, no render and no line (the next test)
-        ("repos: []\n", STALE, UPDATE_OLD, None),
+        ("repos: []\n", STALE, UPDATE_OLD, []),
         (  # edited by the team: the adopt-day pattern is gone; the line names what the team's line misses
             "exclude: '^scripts/'\nrepos: []\n",
             STALE,
             UPDATE_OLD,
-            (
-                "pre-commit exclude: not refreshed: the top-level exclude does not hold the adopt-day pattern"
-                " (declined at adopt, or changed by the team). Add `.copier-answers.scaffold.yml`,"
-                f" `.github/workflows/scaffold-ci.yml`, `{NEW_OWNED}`, `scaffold.mk` to it by hand"
-            ),
+            [
+                (
+                    "pre-commit exclude: not refreshed: the top-level exclude does not hold the adopt-day pattern"
+                    " (declined at adopt, or changed by the team). Add `.copier-answers.scaffold.yml`,"
+                    f" `.github/workflows/scaffold-ci.yml`, `{NEW_OWNED}`, `scaffold.mk` to it by hand"
+                )
+            ],
         ),
         (
             f"exclude: '{OLD_RX}'\nrepos: []\n",
             UPDATE_OLD,
             UPDATE_OLD,
-            None,
+            ["pre-commit exclude: unchanged"],
         ),  # no new owned path
         (  # review Minor 1: both regexes are equal, but the team's line was already stale
             f"exclude: '{OLD_RX}'\nrepos: []\n",
             STALE,
             STALE,
-            f"pre-commit exclude: unchanged. The line does not cover `{NEW_OWNED}`. If the team's hooks rewrite these files, add",
+            [
+                f"pre-commit exclude: unchanged. The line does not cover `{NEW_OWNED}`. If the team's hooks rewrite these files, add"
+            ],
         ),
     ],
 )
 def test_update_dry_run_names_the_exclude_outcome(
-    tmp_path, monkeypatch, capsys, precommit, new_files, old_files, line
+    tmp_path, monkeypatch, copier_spy, capsys, precommit, new_files, old_files, lines
 ):
-    """Hardening 4 and 6: the dry run renders both versions and prints what the real run will do."""
+    """Hardening 4 and 6: the dry run prints the lines of the real run, which renders both versions."""
     _update_renders(monkeypatch, new_files, old_files)
     proj = _update_project(tmp_path, precommit)
     assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert (proj / ".pre-commit-config.yaml").read_text() == precommit
     excludes = [ln for ln in out.splitlines() if "exclude" in ln]
-    if line is None:
-        assert excludes == []
-    else:
-        assert len(excludes) == 1 and excludes[0].startswith(line), excludes
+    assert len(excludes) == len(lines), excludes
+    assert all(got.startswith(want) for got, want in zip(excludes, lines, strict=True))
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -5543,8 +5556,7 @@ def test_update_leaves_a_declined_exclude_alone(
     assert sc.main(argv) == 0
     assert (proj / ".pre-commit-config.yaml").read_text() == "repos: []\n"
     out = capsys.readouterr().out
-    # presence sibling: the update ran (the dry run prints the copier command, the real run calls it)
-    assert ("copier@" in out) if dry_run else copier_spy
+    assert len(copier_spy) == 1  # presence sibling: the update ran
     assert calls == []
     assert "exclude" not in out
 
@@ -5560,6 +5572,481 @@ def test_update_refuses_before_any_change_when_the_exclude_render_fails(
     assert sc.main(["update", "--dest", str(proj)]) == 2
     assert "nothing was changed" in capsys.readouterr().err
     assert copier_spy == [] and _git_out(proj, "branch", "--show-current") == "main"
+
+
+# --- v0.9.3: the update summary and the preview in a temporary clone (Hardening 51 and 62 (a)) ---
+
+ANSWERS = ".copier-answers.scaffold.yml"
+CONFLICT = "<<<<<<< before updating\na = 1\n=======\na = 2\n>>>>>>> after updating\n"
+
+
+def _write(root: Path, files: dict) -> None:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            (root / rel).unlink()
+        else:
+            (root / rel).write_bytes(text if isinstance(text, bytes) else text.encode())
+
+
+def _summary(
+    tmp_path, before, after, ignore="", commit="v0.9.1", now="v0.9.2"
+) -> list[str]:
+    """The summary of an update that leaves the files of `after` (None: deleted) in a project with those of `before`."""
+    proj = _project(tmp_path, commit)
+    _write(proj, {".gitignore": ignore, **before})
+    _committed(proj)
+    _write(proj, after)
+    return sc.update_summary(proj, _git_out(proj, "rev-parse", "HEAD"), ANSWERS, now)
+
+
+def _lists(out: list[str]) -> tuple[list[str], list[str]]:
+    """The file lines of the scaffold and those of the team."""
+    i = next(n for n, ln in enumerate(out) if ln.startswith("files of the scaffold: "))
+    j = next(n for n, ln in enumerate(out) if ln.startswith("files of your team, or "))
+    rest = [n for n in range(j + 1, len(out)) if not out[n].startswith("  ")]
+    return out[i + 1 : j], out[j + 1 : rest[0] if rest else None]
+
+
+def test_update_summary_splits_scaffold_files_from_team_files(tmp_path):
+    before = {
+        "scaffold.mk": "a\nb\n",
+        "CLAUDE.md": "x\n",
+        "scripts/scaffold/old.py": "1\n",
+        "team.py": "t\n",
+        "logo.bin": b"\x00\x01",
+    }
+    after = {
+        "scaffold.mk": "a\nc\nd\n",
+        "CLAUDE.md": "x\ny\n",
+        "scripts/scaffold/old.py": None,
+        "scripts/scaffold/new é.py": "1\n2\n",
+        "logo.bin": b"\x00\x02",
+    }
+    assert _lists(_summary(tmp_path, before, after)) == (
+        [
+            "  M scaffold.mk (+2 -1)",
+            "  A scripts/scaffold/new é.py (+2 -0)",
+            "  D scripts/scaffold/old.py (+0 -1)",
+        ],
+        ["  M CLAUDE.md (+1 -0)", "  M logo.bin (+0 -0)"],
+    )
+
+
+def test_update_summary_counts_a_v01_move_as_scaffold_files(tmp_path):
+    scaffold = [
+        ".claude/skills/review/SKILL.md",
+        "docs/constitution.md",
+        "scripts/sync_gitignore.py",
+    ]
+    team = ["docs/rules.project.md", "project.mk"]
+    out = _summary(
+        tmp_path,
+        dict.fromkeys(scaffold + team, "x\n"),
+        dict.fromkeys(scaffold + team, None),
+    )
+    assert _lists(out) == (
+        [f"  D {p} (+0 -1)" for p in scaffold],
+        [f"  D {p} (+0 -1)" for p in team],
+    )
+
+
+def test_update_summary_lists_links_and_skips_known_files(tmp_path):
+    proj = _project(tmp_path, "v0.9.1")
+    (proj / "a.txt").write_text("1\n")
+    _committed(proj)
+    (proj / "mine.txt").write_text("1\n")
+    known = sc.untracked(proj)
+    (proj / "a.txt").unlink()
+    (proj / "a.txt").symlink_to("gone")
+    (proj / "dir").symlink_to(tmp_path)
+    rows = sc.changed_files(proj, _git_out(proj, "rev-parse", "HEAD"), known)
+    assert [r[:2] for r in rows] == [("M", "a.txt"), ("A", "dir")]
+
+
+def test_update_summary_names_moved_pins_only(tmp_path):
+    text = (
+        '[project]\ndependencies = ["httpx>=1"]\n'
+        '[dependency-groups]\ndev = ["ruff==0.16.9", "pytest"]\n'
+    )
+    out = _summary(
+        tmp_path,
+        {"pyproject.toml": text},
+        {"pyproject.toml": text.replace("0.16.9", "0.17.6")},
+    )
+    i = out.index("versions in pyproject.toml:")
+    assert out[i + 1 :] == ["  ruff ==0.16.9 -> ==0.17.6"]
+
+
+def test_update_summary_names_permission_changes(tmp_path):
+    def settings(allow):
+        return json.dumps({"permissions": {"allow": [allow], "deny": ["Read(x)"]}})
+
+    out = _summary(
+        tmp_path,
+        {sc.SETTINGS: settings("Bash(a)")},
+        {sc.SETTINGS: settings("Bash(b)")},
+    )
+    i = out.index("permissions in .claude/settings.json:")
+    assert out[i + 1 :] == ["  + allow: Bash(b)", "  - allow: Bash(a)"]
+
+
+def test_update_summary_with_an_ignored_settings_file(tmp_path):
+    settings = {sc.SETTINGS: '{"permissions": {"allow": ["Bash(b)"]}}'}
+    out = _summary(tmp_path, {}, settings, ignore=".claude/settings.json\n")
+    assert "permissions: not listed, because git ignores .claude/settings.json" in out
+    assert not any("Bash(b)" in ln for ln in out)
+
+
+def test_update_summary_reads_conflicted_files(tmp_path):
+    files = {"pyproject.toml": "[project]\n", sc.SETTINGS: "{}"}
+    out = _summary(tmp_path, files, dict.fromkeys([*files, ANSWERS], CONFLICT))
+    assert "template v0.9.1 -> v0.9.2" in out
+    assert "  not read: pyproject.toml" in out
+    assert "  not read: .claude/settings.json" in out
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        '{"permissions": null}',
+        "[1]",
+        '{"permissions": {"allow": [{"a": 1}]}}',
+        b'{"permissions": {"allow": ["\xe9"]}}',
+    ],
+)
+def test_update_summary_survives_odd_settings(tmp_path, odd):
+    out = _summary(tmp_path, {}, {"scaffold.mk": "x\n", sc.SETTINGS: odd})
+    assert "  not read: .claude/settings.json" in out
+    assert "  A scaffold.mk (+1 -0)" in out
+
+
+def test_update_summary_lists_the_readme_sections_between_the_versions(tmp_path):
+    proj = _project(tmp_path, "v0.7.1")
+    text = (proj / ANSWERS).read_text()
+    _committed(proj)
+    (proj / ANSWERS).write_text(text.replace("v0.7.1", "v0.9.1"))
+    out = sc.update_summary(proj, _git_out(proj, "rev-parse", "HEAD"), ANSWERS, "x")
+    assert "template v0.7.1 -> v0.9.1" in out
+    titles = [ln.strip() for ln in out if ln.startswith("  Updating to ")]
+    assert "Updating to v0.9.0: slim paths" in titles
+    assert "Updating to v0.9.0: the mutation helper" in titles
+    assert titles[0] == "Updating to v0.9.1" and titles[-1] == "Updating to v0.7.2"
+
+
+@pytest.mark.parametrize(
+    ("commit", "old"),
+    [
+        ("v0.1.2", ["v0.1.x", "v0.2.0", "v0.2.1", "v0.4.x", "v0.5.0"]),
+        ("v0.2.1", ["v0.2.1", "v0.4.x", "v0.5.0"]),
+        ("v0.4.1", ["v0.4.x", "v0.5.0"]),
+        ("v0.5.1", []),
+    ],
+)
+def test_update_summary_lists_the_readme_sections_for_the_old_version(
+    tmp_path, commit, old
+):
+    """The migration steps of an old project are in sections named after the version that it comes from."""
+    out = _summary(tmp_path, {}, {ANSWERS: "_commit: v0.9.1\n"}, commit=commit)
+    titles = [ln.strip() for ln in out if ln.startswith("  Updating a")]
+    assert sorted(ln.split()[2] for ln in titles) == old
+    assert any("Updating to v0.9.1" in ln for ln in out)  # presence sibling
+
+
+def test_update_summary_names_a_pin_that_two_groups_share(tmp_path):
+    text = '[dependency-groups]\ndev = ["ruff==0.16.9"]\nlint = ["ruff"]\n'
+    after = {"pyproject.toml": text.replace("0.16.9", "0.17.6")}
+    out = _summary(tmp_path, {"pyproject.toml": text}, after)
+    assert "  ruff ==0.16.9 -> ==0.17.6" in out
+
+
+def test_update_summary_in_a_subfolder_of_a_repository(tmp_path):
+    """Adopt refuses this layout, but update accepts it."""
+    proj = _project(tmp_path, "v0.9.1")
+    _write(proj, {"CLAUDE.md": "x\n", sc.SETTINGS: '{"permissions": {"allow": ["a"]}}'})
+    _committed(tmp_path)
+    _write(proj, {"CLAUDE.md": "x\ny\n"})
+    out = sc.update_summary(proj, _git_out(proj, "rev-parse", "HEAD"), ANSWERS, "x")
+    assert "template v0.9.1 -> v0.9.1" in out
+    assert _lists(out) == ([], ["  M CLAUDE.md (+1 -0)"])
+
+
+@pytest.mark.parametrize(
+    ("stored", "lines"),
+    [
+        ("4.0.0", 1),
+        (sc.PINS["dbt_bouncer_pin"]["default"], 0),
+        ("99.0.0", 0),
+        ("4.0.0rc1", 0),
+    ],
+)
+def test_old_tool_lines(stored, lines):
+    """Hardening 62 (a): a project keeps the tool versions of its adoption, and nothing said so."""
+    answers = {
+        "packs": ["dbt"],
+        "dbt_bouncer_version": stored,
+        "sql_formatter": "none",
+    }
+    got = sc.old_tool_lines(answers)
+    assert len(got) == lines
+    pin = sc.PINS["dbt_bouncer_pin"]["default"]
+    assert all(
+        ln.endswith(f"-d dbt_bouncer_version={pin}") and ":current:" in ln for ln in got
+    )
+    assert sc.old_tool_lines({**answers, "packs": []}) == []
+
+
+def test_old_tool_lines_names_the_formatter_of_the_project():
+    answers = {"packs": ["dbt"], "sql_formatter": "sqlfmt"}
+    (line,) = sc.old_tool_lines({**answers, "sql_formatter_version": "0.1.0"})
+    assert line.startswith("  sqlfmt 0.1.0, the scaffold pins ")
+
+
+def _older_project(tmp_path, **kw):
+    src = str(tmp_path / "clone")
+    return _committed(_project(tmp_path, _older(PLUGIN_V), src=src, **kw))
+
+
+def _leave_a_conflict(folder: Path, env: dict) -> None:
+    _write(folder, {"docs/scaffold/about.md": CONFLICT})
+
+
+def test_update_prints_the_summary_before_the_conflicts(tmp_path, copier_spy, capsys):
+    proj = _older_project(tmp_path)
+    copier_spy.on_call = _leave_a_conflict
+    assert sc.main(["update", "--dest", str(proj)]) == 1
+    out = capsys.readouterr().out
+    assert "  A docs/scaffold/about.md (+5 -0)" in out
+    assert out.index("files of the scaffold: 1") < out.index("left conflicts")
+
+
+def test_a_failed_summary_keeps_the_conflicts_and_the_exit_code(
+    tmp_path, monkeypatch, copier_spy, capsys
+):
+    """The update is done when the summary runs: its failure never hides what the user has to resolve."""
+
+    def broken(*args):
+        raise TypeError("odd")
+
+    monkeypatch.setattr(sc, "update_summary", broken)
+    proj = _older_project(tmp_path)
+    copier_spy.on_call = _leave_a_conflict
+    assert sc.main(["update", "--dest", str(proj)]) == 1
+    said = capsys.readouterr()
+    assert "docs/scaffold/about.md:1: conflict marker" in said.out
+    assert "the summary failed (TypeError: odd)" in said.err
+
+
+def _state(proj: Path) -> tuple:
+    files = {
+        p.relative_to(proj).as_posix(): p.read_bytes()
+        for p in proj.rglob("*")
+        if p.is_file() and ".git" not in p.relative_to(proj).parts
+    }
+    if not (proj / ".git").exists():
+        return (files,)
+    refs = _git_out(proj, "for-each-ref", "--format=%(refname) %(objectname)")
+    head = (proj / ".git/HEAD").read_text()
+    return files, _git_out(proj, "status", "--porcelain"), refs, head
+
+
+@pytest.fixture
+def dry_run(tmp_path, monkeypatch):
+    """`update --dry-run`. After each run, the project is as before and no temporary folder is left."""
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(sc.tempfile, "tempdir", str(temp))
+
+    def run(proj, *extra) -> int:
+        before = _state(proj)
+        try:
+            return sc.main(["update", "--dest", str(proj), "--dry-run", *extra])
+        finally:
+            assert _state(proj) == before
+            assert list(temp.iterdir()) == []
+
+    return run
+
+
+def test_dry_run_updates_a_clone_and_not_the_project(
+    tmp_path, dry_run, copier_spy, capsys
+):
+    proj, folders = _older_project(tmp_path), []
+
+    def note(folder, env):
+        folders.append(folder)
+        _write(folder, {"scaffold.mk": "x\n"})
+
+    copier_spy.on_call = note
+    assert dry_run(proj) == 0
+    assert copier_spy == [sc.update_argv(f"v{PLUGIN_V}", {})]
+    assert len(folders) == 1 and folders[0] != proj and folders[0].name == proj.name
+    out = capsys.readouterr().out
+    assert "Your project does not change" in out and "  A scaffold.mk (+1 -0)" in out
+    assert "scaffold-update-" not in out and "copier@" not in out
+
+
+def test_dry_run_environment(tmp_path, monkeypatch, dry_run, copier_spy):
+    """UV_PROJECT sends the `uv add` of a migration to another project, and GIT_DIR git to the real repository."""
+    proj, seen = _older_project(tmp_path), {}
+    outside = {
+        "UV_PROJECT": "other",
+        "UV_WORKING_DIR": "other",
+        "UV_PROJECT_ENVIRONMENT": "env",
+        "GIT_DIR": str(proj / ".git"),
+    }
+    copier_spy.on_call = lambda folder, env: seen.update(env)
+    with monkeypatch.context() as m:
+        for name, value in outside.items():
+            m.setenv(name, value)
+        assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 0
+        assert {k: sc.os.environ.get(k) for k in outside} == outside
+        assert "UV_NO_SYNC" not in sc.os.environ
+    assert seen["UV_NO_SYNC"] == "1" and not set(outside) & set(seen)
+    assert _git_out(proj, "branch", "--format=%(refname:short)") == "main"
+
+
+def test_dry_run_clone_config(tmp_path, monkeypatch, dry_run, copier_spy):
+    """The team's hooks, its signing key and its identity of the repository stay out of the clone."""
+    proj, seen = _older_project(tmp_path), {}
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "post-checkout").write_text(f"#!/bin/sh\ntouch '{tmp_path}/hook-ran'\n")
+    (hooks / "post-checkout").chmod(0o755)
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[core]\n\thooksPath = {hooks}\n[commit]\n\tgpgsign = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+
+    def note(folder, env):
+        for key in ("core.hooksPath", "commit.gpgsign", "user.email"):
+            seen[key] = _git_out(folder, "config", key)
+
+    copier_spy.on_call = note
+    assert dry_run(proj) == 0
+    assert seen == {
+        "core.hooksPath": "/dev/null",
+        "commit.gpgsign": "false",
+        "user.email": "preview@localhost",
+    }
+    assert not (tmp_path / "hook-ran").exists()
+    _git("switch", "-q", "-c", "other", cwd=proj)  # presence sibling: the hook works
+    assert (tmp_path / "hook-ran").exists()
+
+
+def test_dry_run_keeps_the_local_ignore_rules(tmp_path, dry_run, copier_spy, capsys):
+    proj = _older_project(tmp_path)
+    (proj / ".git/info").mkdir(exist_ok=True)
+    (proj / ".git/info/exclude").write_text(".claude/\n")
+    settings = '{"permissions": {"allow": ["Bash(b)"]}}'
+    copier_spy.on_call = lambda folder, env: _write(folder, {sc.SETTINGS: settings})
+    assert dry_run(proj) == 0
+    out = capsys.readouterr().out
+    assert "permissions: not listed, because git ignores" in out
+    assert "Bash(b)" not in out
+
+
+def test_dry_run_with_uncommitted_changes(tmp_path, dry_run, copier_spy, capsys):
+    proj = _older_project(tmp_path)
+    (proj / "wip.txt").write_text("x\n")
+    assert dry_run(proj) == 0
+    out = capsys.readouterr().out
+    assert "leaves out the changes that are not committed" in out
+    assert "wip.txt" not in out and len(copier_spy) == 1
+    with (proj / ANSWERS).open("a") as f:
+        f.write("# edited\n")
+    assert dry_run(proj) == 2
+    assert "commit the file first" in capsys.readouterr().err
+    assert len(copier_spy) == 1
+
+
+def test_dry_run_refuses_what_the_update_refuses(tmp_path, dry_run, copier_spy, capsys):
+    proj = _project(tmp_path, _older(PLUGIN_V), src=str(tmp_path / "clone"))
+    assert dry_run(proj) == 2
+    assert "is not a git repository" in capsys.readouterr().err
+    _committed(proj)
+    _git("switch", "-q", "--detach", cwd=proj)
+    assert dry_run(proj) == 2
+    assert "HEAD is detached" in capsys.readouterr().err
+    assert copier_spy == []
+
+
+def test_dry_run_with_conflicts_exits_0(tmp_path, dry_run, copier_spy, capsys):
+    copier_spy.on_call = _leave_a_conflict
+    assert dry_run(_older_project(tmp_path)) == 0
+    out = capsys.readouterr().out
+    assert "the update leaves conflicts in these places:" in out
+    assert "docs/scaffold/about.md:1: conflict marker" in out
+
+
+def test_dry_run_reports_a_failed_copier_run(tmp_path, dry_run, copier_spy, capsys):
+    copier_spy.on_call = lambda folder, env: subprocess.CompletedProcess(
+        [], 1, None, "boom"
+    )
+    assert dry_run(_older_project(tmp_path)) == 2
+    err = capsys.readouterr().err
+    assert "boom" in err and "nothing was changed" in err
+    assert "git switch -" not in err and "None" not in err
+
+
+def test_dry_run_keeps_the_lines_of_the_scaffold_scripts(
+    tmp_path, dry_run, copier_spy, capsys
+):
+    said = "Updating to template version 1\nbump_tools: uv add --dev x\n"
+    copier_spy.on_call = lambda folder, env: subprocess.CompletedProcess([], 0, said)
+    assert dry_run(_older_project(tmp_path)) == 0
+    out = capsys.readouterr().out
+    assert "bump_tools: uv add --dev x" in out and "template version 1" not in out
+
+
+def test_dry_run_fails_when_the_summary_fails(
+    tmp_path, monkeypatch, dry_run, copier_spy, capsys
+):
+    """A preview without its summary says nothing, so it is no success."""
+    monkeypatch.setattr(sc, "changed_files", lambda *args: 1 / 0)
+    assert dry_run(_older_project(tmp_path)) == 2
+    assert "the summary failed (ZeroDivisionError" in capsys.readouterr().err
+
+
+def test_dry_run_names_a_failed_clone(
+    tmp_path, monkeypatch, dry_run, copier_spy, capsys
+):
+    monkeypatch.setattr(sc, "CLONE_CONFIG", ("not a key",))
+    assert dry_run(_older_project(tmp_path)) == 2
+    assert "the preview could not clone" in capsys.readouterr().err
+    assert copier_spy == []
+
+
+def test_dry_run_refuses_a_subfolder_of_a_repository(
+    tmp_path, dry_run, copier_spy, capsys
+):
+    (tmp_path / "repo").mkdir()
+    proj = _project(tmp_path / "repo", _older(PLUGIN_V), src=str(tmp_path / "clone"))
+    _committed(tmp_path / "repo")
+    assert sc.main(["update", "--dest", str(proj), "--dry-run"]) == 2
+    assert "the top folder of the repository" in capsys.readouterr().err
+    assert copier_spy == []
+
+
+def test_dry_run_stopped_by_sigterm(tmp_path, dry_run, copier_spy):
+    """The time limit of an agent's shell sends SIGTERM, which ends Python without any cleanup."""
+    before = signal.getsignal(signal.SIGTERM)
+    copier_spy.on_call = lambda folder, env: signal.raise_signal(signal.SIGTERM)
+    # a test process without the handler would die here: the first line of defence is a harmless one
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            dry_run(_older_project(tmp_path))
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert stopped.value.code == 143
+
+
+def test_dry_run_takes_the_base_branch_of_the_project(tmp_path, dry_run, copier_spy):
+    """origin/HEAD of a clone names the branch that is checked out in the project, so the clone cannot say it."""
+    proj = _older_project(tmp_path, base_branch=None)
+    _origin_head(proj, "develop")
+    assert dry_run(proj) == 0
+    assert copier_spy == [sc.update_argv(f"v{PLUGIN_V}", {"base_branch": "develop"})]
 
 
 DEPS = ".github/workflows/scaffold-dbt-deps.yml"

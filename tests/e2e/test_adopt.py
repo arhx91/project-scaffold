@@ -3,10 +3,11 @@ block-style pre-commit, .gitignore, a CI workflow, docs/, CLAUDE.md and .claude/
 
 import json
 import re
+import shutil
 
 import pytest
 from dbt_fixture import ADOPT_BASE, PINNED_DBT
-from helpers import MANAGED, REPO
+from helpers import MANAGED, REPO, load_module
 from support import SCAFFOLD, TEAM, _adopt, _fixture, commit_working_tree, sh
 
 pytestmark = pytest.mark.e2e
@@ -316,7 +317,7 @@ def test_adopt_refuses_dbt_pins_that_do_not_install_before_any_change(tmp_path):
     ]
 
 
-def test_plain_update_refreshes_the_adopt_day_exclude(tmp_path):
+def test_plain_update_refreshes_the_adopt_day_exclude(tmp_path, monkeypatch, capsys):
     """v0.6.0 Hardening 4: a version that adds an owned path refreshes the adopt-day exclude, through a real copier
     update. The team's hooks and its own text in the file stay."""
     template = tmp_path / "template"
@@ -341,12 +342,34 @@ def test_plain_update_refreshes_the_adopt_day_exclude(tmp_path):
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "owned"],
         template,
     )
-    dry = sh([*SCAFFOLD, "update", "--dest", ".", "--ref", "HEAD", "--dry-run"], fx)
+    sc = load_module(REPO / "scripts/scaffold.py", "scaffold")
+    kept, real = tmp_path / "kept", sc.run_update
+
+    def keep(dest, run, preview=False):
+        rc = real(dest, run, preview)
+        shutil.copytree(dest, kept)
+        return rc
+
+    monkeypatch.setattr(sc, "run_update", keep)
+    assert sc.main(["update", "--dest", str(fx), "--ref", "HEAD", "--dry-run"]) == 0
+    dry = capsys.readouterr()
     plan = "edit   .pre-commit-config.yaml: the scaffold exclude gains the owned paths of template HEAD"
-    assert plan in dry.stdout
+    assert plan in dry.out
     r = sh([*SCAFFOLD, "update", "--dest", ".", "--ref", "HEAD"], fx, ok=False)
     assert r.returncode == 0, r.stdout + r.stderr
     assert (fx / "tests/canary/README.md").is_file()
+    differ = sh(
+        ["diff", "-rq", "-x", ".git", "-x", "isolated-review-personal", kept, fx],
+        tmp_path,
+        ok=False,
+    )
+    listed = set(re.findall(r"^  ([AMD]) (.+) \(\+\d+ -\d+\)$", r.stdout, re.MULTILINE))
+    status = sh(["git", "status", "--porcelain", "-uall", "-z"], fx).stdout.split("\0")
+    changed = {("A" if x[:2] == "??" else x[:2].strip()[0], x[3:]) for x in status if x}
+    assert listed == changed and ("A", "tests/canary/README.md") in listed
+    trees = {p: (p / "scaffold.mk").is_file() for p in (kept, fx)}
+    assert all(trees.values())
+    assert differ.returncode == 0, differ.stdout
     assert (
         "pre-commit exclude: refreshed with the owned paths of template HEAD"
         in r.stdout

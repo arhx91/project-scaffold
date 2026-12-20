@@ -9,6 +9,9 @@ lint:
 	uv run ruff check $(wildcard scripts) .github/scripts template/project/scripts tests $(PACK_SCRIPTS)
 	# template scripts ship into projects whose ruff.toml sets line-length = 120: a long line fails here first
 	uv run ruff check --line-length 120 --extend-select E501 template/project/scripts $(PACK_SCRIPTS)
+	# the scripts declare Python 3.11, and this repository runs a newer one. E9 is syntax only: a full check for 3.11
+	# reports the noqa that the newer Python needs
+	uv run ruff check --select E9 --target-version py311 $(wildcard scripts) template/project/scripts $(PACK_SCRIPTS)
 	uv run ruff format --check $(wildcard scripts) .github/scripts tests
 	# template scripts ship into projects whose ruff.toml sets line-length = 120
 	uv run ruff format --check --line-length 120 template/project/scripts $(PACK_SCRIPTS)
