@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 
 [dependency-groups]
 dev = [
-  "copier==9.19.1",
+  "copier==9.19.2",
   "pytest>=9.2.0",
   "pytest-xdist>=3.6",
   "pyyaml>=6.0.4",
