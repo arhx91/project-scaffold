@@ -8,6 +8,11 @@ updates:
     directory: /
     schedule: {interval: weekly}
     cooldown: {default-days: 7}
+    # We're holding duckdb below 2, so that the lock keeps matching `duckdb_pin` (R-AC), whose files dbt-oss must
+    # read (Hardening 49). A comment on a pull request is not part of the history, therefore the hold lives here.
+    ignore:
+      - dependency-name: duckdb
+        update-types: ["version-update:semver-major"]
   # the hook revs of .pre-commit-config.yaml (SHA pins with a `# frozen:` tag comment). One group, so a rev and a
   # Go module pin of the same tool can come in one pull request. test_repo_meta.py checks that the two agree.
   - package-ecosystem: pre-commit
