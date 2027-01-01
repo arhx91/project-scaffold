@@ -18,7 +18,7 @@ dev = [
   "shellcheck-py>=0.11",
   "duckdb>=1.1",
   "ruff>=0.17.6",
-  "packaging>=24",
+  "packaging>=26.4",
 ]
 
 [tool.uv]
